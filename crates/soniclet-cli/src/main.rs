@@ -5,16 +5,25 @@ use soniclet_core::{
     CalibrationMode, DiagnosticLog, TransferFunction,
 };
 use soniclet_detect::{
-    compute_reef_snap_ecology, reef_ecology_to_csv, run_bled, run_ship_detector,
-    run_spice_batch_detector, run_spice_click_detector, run_vad_segmenter, BledConfig,
-    ShipDetectorConfig, SpiceBatchConfig, SpiceClickConfig, SpiceThresholdMode, VadConfig,
-    VetoConfig,
+    beamform_scan_response, chinese_whispers_cluster_clicks, classify_clicks_pamguard,
+    classify_encounter, compute_reef_snap_ecology, detect_and_mask_impulses,
+    estimate_sperm_whale_ipi, estimate_tdoa_bearing, extract_rocca_50_features,
+    generate_blue_whale_bcall_template, generate_fish_chorus_template, identify_click_trains,
+    localize_2d_tdoa, match_click_waveform_template, predict_whistle, reef_ecology_to_csv,
+    run_airgun_detector, run_bled, run_fin_whale_index, run_fish_chorus_detector, run_gpl_detector,
+    run_right_whale_upsweep_detector, run_ship_detector, run_spice_batch_detector,
+    run_spice_click_detector, run_template_match, run_vad_segmenter, run_whistle_and_moan,
+    train_rocca_rf, AirgunConfig, BledConfig, ClassifiedClick, DetectionEvent, FinWhaleConfig,
+    FishChorusConfig, FishChorusResult, GplConfig, Localization2D, PamGuardClickPreset,
+    ReefSnapEcology, RoccaFeatures, RoccaRandomForest, RoccaRfConfig, ShipDetectorConfig,
+    SpermIpiResult, SpiceBatchConfig, SpiceClickConfig, SpiceThresholdMode, TemplateMatchConfig,
+    VadConfig, VetoConfig, WhistleMoanConfig,
 };
 use soniclet_dsp::{
     compute_decidecade_bands, compute_ecoacoustic_indices, compute_ltsa_columns,
     compute_selection_metrics, compute_spectrogram, compute_trihyb_hms_batch,
-    compute_welch_psd_with_mode, export_trihyb_csv, LtsaConfig, SpectrogramConfig, WelchAveraging,
-    WindowKind,
+    compute_welch_psd_with_mode, decimate_signal, export_trihyb_csv, spectral_gate_wiener,
+    DenoiseConfig, LtsaConfig, SpectrogramConfig, WelchAveraging, WindowKind,
 };
 use soniclet_io::ltsa::Ltsa64Header;
 use soniclet_io::{
@@ -22,7 +31,7 @@ use soniclet_io::{
     UniversalAudioSource,
 };
 use soniclet_store::{
-    export_audacity_labels, export_csv, export_detection_clips, export_excel_xlsx, export_json,
+    export_audacity_labels, export_csv, export_detection_clips, export_excel_xlsx,
     export_pdf_report, export_raven_tsv, export_references_file, export_tpws_mat,
     export_verification_certificate_json, export_verification_certificate_pdf,
     format_references_bibtex, AnalysisReportBundle, ProjectDatabase, SelectionRecord, TpwsPayload,
@@ -32,6 +41,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Parser)]
 #[command(
@@ -54,15 +64,6 @@ enum MediumArg {
 enum WelchModeArg {
     Mean,
     Median,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum DetectMode {
-    Bled,
-    Click,
-    Ship,
-    Vad,
-    ReefSnap,
 }
 
 #[derive(Subcommand)]
@@ -112,27 +113,47 @@ enum Commands {
         pdf: Option<PathBuf>,
     },
 
-    /// Run physics detectors (BLED, SPICE Click, Ship, VAD, ReefSnap) and export Raven/Audacity/CSV/SQLite/Excel/PDF.
+    /// Run any of the 24 physics detectors in chunked O(1)-RAM streaming mode and export Raven/Audacity/CSV/JSON/SQLite/Excel/PDF.
     Detect {
         file: PathBuf,
-        #[arg(long, value_enum)]
-        mode: DetectMode,
+        /// Detector name (all 24 UI detectors: bled, spice, click_classifier, beaked, nbhf, click_template, cti,
+        /// chinese_whispers, whistle, rocca, gpl, airgun, fin_whale, ship, fish_chorus, sperm_ipi, right_whale,
+        /// xcorr, xcorr_blue_bcall, xcorr_fish, bearing, beamformer, reef_snap, vad).
+        #[arg(long)]
+        mode: String,
         #[arg(long, default_value_t = 0)]
         channel: usize,
-        /// Optional maximum duration in seconds to read from start of file (useful for rapid sweeps on huge files).
+        /// Optional start time in seconds (default 0.0).
+        #[arg(long)]
+        start_sec: Option<f64>,
+        /// Optional end time in seconds.
+        #[arg(long)]
+        end_sec: Option<f64>,
+        /// Scan entire file from 0.0 s to EOF in bounded O(1)-RAM chunks.
+        #[arg(long, default_value_t = false)]
+        full_file: bool,
+        /// Optional maximum duration in seconds to read from start of file (legacy alias for --end-sec).
         #[arg(long)]
         max_sec: Option<f64>,
-        /// Band low edge; default depends on mode (BLED 500, Click 10000, Ship 20 Hz).
+        /// Optional JSON parameter file path OR inline JSON string.
+        #[arg(long)]
+        params: Option<String>,
+        /// Enable snapping-shrimp impulse veto pre-cleaning.
+        #[arg(long, default_value_t = false)]
+        shrimp_veto: bool,
+        /// Enable Wiener spectral denoising pre-cleaning.
+        #[arg(long, default_value_t = false)]
+        denoise: bool,
+        /// Band low edge; default depends on mode.
         #[arg(long)]
         low_hz: Option<f64>,
-        /// Band high edge; default depends on mode (BLED 4000, Click 90000, Ship 500 Hz).
+        /// Band high edge; default depends on mode.
         #[arg(long)]
         high_hz: Option<f64>,
-        /// Threshold: SNR dB for BLED/Ship/VAD; TKEO MAD multiplier for Click.
-        /// Defaults: BLED 6, Ship 5, VAD 8 dB; Click multiplier 12.
+        /// Threshold: SNR dB / TKEO MAD multiplier / score depending on mode.
         #[arg(long)]
         snr_db: Option<f64>,
-        /// Rolling background window (s) for BLED/Ship.
+        /// Rolling background window (s) for BLED/Ship/ReefSnap.
         #[arg(long)]
         background_window_sec: Option<f64>,
         /// Minimum event duration (s) for BLED/Ship/VAD.
@@ -148,6 +169,7 @@ enum Commands {
         audacity: Option<PathBuf>,
         #[arg(long)]
         csv: Option<PathBuf>,
+        /// Export structured JSON to path (use `-` to emit JSON directly to stdout).
         #[arg(long)]
         json: Option<PathBuf>,
         #[arg(long)]
@@ -296,7 +318,13 @@ fn main() -> ExitCode {
             file,
             mode,
             channel,
+            start_sec,
+            end_sec,
+            full_file,
             max_sec,
+            params,
+            shrimp_veto,
+            denoise,
             low_hz,
             high_hz,
             snr_db,
@@ -312,9 +340,15 @@ fn main() -> ExitCode {
             pdf,
         } => cmd_detect(
             &file,
-            mode,
+            &mode,
             channel,
+            start_sec,
+            end_sec,
+            full_file,
             max_sec,
+            params.as_deref(),
+            shrimp_veto,
+            denoise,
             low_hz,
             high_hz,
             snr_db,
@@ -961,12 +995,188 @@ fn cmd_metrics(
     Ok(())
 }
 
+fn build_cli_rocca_reference_rf() -> RoccaRandomForest {
+    let classes = vec![
+        "Sousa_plumbea".to_string(),
+        "Tursiops_aduncus".to_string(),
+        "Stenella_longirostris".to_string(),
+        "Delphinus_delphis".to_string(),
+    ];
+    let centroids: [(f64, f64, f64, f64); 4] = [
+        (5500.0, 2800.0, 0.45, 400.0),
+        (9500.0, 6200.0, 0.65, 1800.0),
+        (13500.0, 7500.0, 0.55, 2800.0),
+        (11000.0, 8800.0, 0.75, 3500.0),
+    ];
+    let mut feats = Vec::with_capacity(48);
+    let mut ys = Vec::with_capacity(48);
+    for (ci, &(f_mean, f_rng, dur, slope)) in centroids.iter().enumerate() {
+        for k in 0..12usize {
+            let jitter = ((k as f64) - 5.5) * 0.04;
+            let mut v = [0.0_f64; 50];
+            v[0] = (f_mean - f_rng * 0.3) * (1.0 + jitter);
+            v[1] = (f_mean + f_rng * 0.3) * (1.0 + jitter);
+            v[2] = (f_mean - f_rng * 0.5).max(500.0) * (1.0 + jitter);
+            v[3] = (f_mean + f_rng * 0.5) * (1.0 + jitter);
+            v[4] = f_mean * (1.0 + jitter);
+            v[5] = f_mean * (1.0 + jitter * 0.8);
+            v[11] = f_rng * (1.0 + jitter);
+            v[18] = dur * (1.0 + jitter);
+            v[20] = slope * (1.0 + jitter);
+            feats.push(RoccaFeatures { values: v });
+            ys.push(ci);
+        }
+    }
+    train_rocca_rf(
+        &feats,
+        &ys,
+        classes,
+        &RoccaRfConfig {
+            num_trees: 16,
+            max_depth: 5,
+            seed: 2027,
+            ..RoccaRfConfig::default()
+        },
+    )
+}
+
+fn load_cli_params(params_arg: Option<&str>) -> Result<serde_json::Value, String> {
+    match params_arg {
+        None => Ok(serde_json::Value::Object(serde_json::Map::new())),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(serde_json::Value::Object(serde_json::Map::new()));
+            }
+            if trimmed.starts_with('{') {
+                serde_json::from_str::<serde_json::Value>(trimmed)
+                    .map_err(|e| format!("invalid inline --params JSON: {e}"))
+            } else {
+                let p = Path::new(trimmed);
+                let text = std::fs::read_to_string(p)
+                    .map_err(|e| format!("could not read --params file '{}': {e}", p.display()))?;
+                serde_json::from_str::<serde_json::Value>(&text)
+                    .map_err(|e| format!("invalid JSON in --params file '{}': {e}", p.display()))
+            }
+        }
+    }
+}
+
+fn cli_detector_defaults(mode_lc: &str) -> Result<(f64, f64, f64), String> {
+    match mode_lc {
+        "bled" => Ok((500.0, 4000.0, 6.0)),
+        "spice" | "spice_batch" | "spice_click" | "click" => Ok((10_000.0, 90_000.0, 12.0)),
+        "click_classifier" | "pamguard_click" | "click_template" | "cti" | "click_train"
+        | "chinese_whispers" | "cw_cluster" => Ok((10_000.0, 90_000.0, 6.0)),
+        "beaked" => Ok((25_000.0, 80_000.0, 6.0)),
+        "nbhf" => Ok((110_000.0, 150_000.0, 6.0)),
+        "whistle" | "whistle_moan" | "rocca" => Ok((2000.0, 20_000.0, 6.0)),
+        "gpl" => Ok((100.0, 4000.0, 4.0)),
+        "airgun" => Ok((10.0, 500.0, 6.0)),
+        "fin_whale" | "fin" => Ok((15.0, 30.0, 4.0)),
+        "ship" | "vessel" => Ok((20.0, 500.0, 5.0)),
+        "fish_chorus" | "fish" => Ok((100.0, 2000.0, 4.0)),
+        "sperm_ipi" | "sperm" => Ok((1000.0, 20_000.0, 6.0)),
+        "right_whale" | "upsweep" => Ok((50.0, 250.0, 6.0)),
+        "xcorr" | "template_match" | "xcorr_blue_bcall" | "xcorr_fish" => Ok((20.0, 4000.0, 8.0)),
+        "bearing" | "tdoa_bearing" | "beamformer" | "localize_2d" => Ok((500.0, 10_000.0, 6.0)),
+        "reef_snap" | "reef-snap" | "reef" | "shrimp" => Ok((2000.0, 20_000.0, 6.0)),
+        "vad" => Ok((50.0, 8000.0, 8.0)),
+        other => Err(format!(
+            "Unknown detector mode '{other}'. Supported modes: bled, spice, click_classifier, beaked, nbhf, click_template, cti, chinese_whispers, whistle, rocca, gpl, airgun, fin_whale, ship, fish_chorus, sperm_ipi, right_whale, xcorr, xcorr_blue_bcall, xcorr_fish, bearing, beamformer, reef_snap, vad"
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cli_zero_diagnostic(
+    mode: &str,
+    lo: f64,
+    hi: f64,
+    snr_db: f64,
+    pval: &serde_json::Value,
+    sr: f64,
+    num_channels: u16,
+    peak_db: f64,
+    rms_db: f64,
+) -> String {
+    let m = mode.trim().to_ascii_lowercase();
+    let nyq = sr * 0.5;
+    if m == "nbhf" && nyq < 110_000.0 {
+        return format!(
+            "NBHF Porpoise/Kogia requires Nyquist >= 110 kHz (110-150 kHz clicks), but this file has Nyquist {:.1} kHz (SR {:.0} Hz).",
+            nyq / 1000.0,
+            sr
+        );
+    }
+    if m == "beaked" && nyq < 25_000.0 {
+        return format!(
+            "Beaked Whale FM Sweep requires Nyquist >= 25 kHz (25-80 kHz clicks), but this file has Nyquist {:.1} kHz (SR {:.0} Hz).",
+            nyq / 1000.0,
+            sr
+        );
+    }
+    if matches!(
+        m.as_str(),
+        "bearing" | "tdoa_bearing" | "beamformer" | "localize_2d"
+    ) && num_channels < 2
+    {
+        return format!(
+            "{} requires >= 2 audio channels for TDOA/beamforming, but loaded file is mono (1 channel).",
+            mode
+        );
+    }
+    let peak_disp = if peak_db.is_finite() { peak_db } else { -120.0 };
+    let rms_disp = if rms_db.is_finite() { rms_db } else { -120.0 };
+    if rms_disp < -62.0 && peak_disp < -48.0 {
+        return format!(
+            "Signal RMS ({:.1} dBFS, peak {:.1} dBFS) is below minimum detection floor (-62.0 dBFS / peak -48.0 dBFS). Verify recording gain or signal presence.",
+            rms_disp, peak_disp
+        );
+    }
+    if matches!(m.as_str(), "spice" | "spice_batch" | "spice_click" | "click") {
+        let dbpp = pval
+            .get("db_pp_threshold")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(118.0);
+        let snr_eff = pval
+            .get("snr_threshold_db")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(snr_db.max(4.0));
+        return format!(
+            "0 clicks exceeded threshold (SNR >= {:.1} dB / dBpp >= {:.1}) across [{:.0}-{:.0} Hz] (file Nyquist {:.1} kHz, signal peak ~{:.1} dBFS, RMS ~{:.1} dBFS). Try lowering threshold or widening frequency band.",
+            snr_eff,
+            dbpp,
+            lo,
+            hi,
+            nyq / 1000.0,
+            peak_disp,
+            rms_disp
+        );
+    }
+    format!(
+        "0 events exceeded threshold (SNR >= {:.1} dB) across [{:.0}-{:.0} Hz] (file Nyquist {:.1} kHz, signal peak ~{:.1} dBFS, RMS ~{:.1} dBFS). Try lowering threshold or widening frequency band.",
+        snr_db,
+        lo,
+        hi,
+        nyq / 1000.0,
+        peak_disp,
+        rms_disp
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_detect(
     file: &Path,
-    mode: DetectMode,
+    mode_raw: &str,
     channel: usize,
+    start_sec_opt: Option<f64>,
+    end_sec_opt: Option<f64>,
+    full_file: bool,
     max_sec: Option<f64>,
+    params_arg: Option<&str>,
+    shrimp_veto: bool,
+    denoise: bool,
     low_hz: Option<f64>,
     high_hz: Option<f64>,
     snr_db: Option<f64>,
@@ -982,28 +1192,44 @@ fn cmd_detect(
     pdf_out: Option<&Path>,
     log: &DiagnosticLog,
 ) -> Result<(), String> {
-    // Mode-correct defaults: the previous single 500-4000 Hz / 6 dB default
-    // silently crippled Click (needs ~10-90 kHz, multiplier 12) and Ship
-    // (20-500 Hz) when the user passed no band/threshold.
-    let (def_low, def_high, def_snr) = match mode {
-        DetectMode::Bled => (500.0, 4000.0, 6.0),
-        DetectMode::Click => (10_000.0, 90_000.0, 12.0),
-        DetectMode::Ship => (20.0, 500.0, 5.0),
-        DetectMode::Vad => (0.0, 0.0, 8.0),
-        DetectMode::ReefSnap => (2_000.0, 20_000.0, 6.0),
+    let t0_all = Instant::now();
+    let mode_lc = mode_raw.trim().to_ascii_lowercase().replace('-', "_");
+    let (def_low, def_high, def_snr) = cli_detector_defaults(&mode_lc)?;
+    let pval = load_cli_params(params_arg)?;
+    let p_f64 = |key: &str, def: f64| -> f64 {
+        pval.get(key)
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
+            .unwrap_or(def)
     };
+    let p_bool = |key: &str, def: bool| -> bool {
+        pval.get(key).and_then(|v| v.as_bool()).unwrap_or(def)
+    };
+    let p_usize = |key: &str, def: usize| -> usize {
+        pval.get(key)
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(def)
+    };
+    let p_str = |key: &str| -> Option<&str> { pval.get(key).and_then(|v| v.as_str()) };
+
     let low_hz = low_hz.unwrap_or(def_low);
     let high_hz = high_hz.unwrap_or(def_high);
     let snr_db = snr_db.unwrap_or(def_snr);
     if !snr_db.is_finite() || snr_db < 0.0 {
         return Err(format!("--snr-db must be finite and >= 0, got {}", snr_db));
     }
+
+    let json_stdout = json_out
+        .and_then(|p| p.to_str())
+        .map(|s| s == "-")
+        .unwrap_or(false);
     for out in [
         db_out,
         raven_out,
         audacity_out,
         csv_out,
-        json_out,
+        if json_stdout { None } else { json_out },
         xlsx_out,
         pdf_out,
     ]
@@ -1012,254 +1238,998 @@ fn cmd_detect(
     {
         ensure_output_not_input(file, out)?;
     }
+
     let src = Arc::new(UniversalAudioSource::open(file, log).map_err(|e| e.to_string())?);
-    let total_frames = bounded_total_frames(&src, max_sec);
-    let pager = PagedAudioEngine::with_default_budgets(Arc::clone(&src));
     let fs = src.meta.sample_rate as f64;
+    let nyq = fs * 0.5;
+    let duration_sec = src.meta.duration_sec;
+    let num_ch = src.meta.num_channels;
+    let ch = channel.min(num_ch.saturating_sub(1) as usize);
+    let repr = src.meta.sample_repr;
     let cal = CalibrationMode::Uncalibrated;
+    let pager = PagedAudioEngine::with_default_budgets(Arc::clone(&src));
 
-    if matches!(mode, DetectMode::ReefSnap) {
-        let start_utc_hour = src.meta.start_utc.map(|dt| {
-            dt.hour() as f64 + dt.minute() as f64 / 60.0 + dt.second() as f64 / 3600.0
-        });
-        let win_sec = background_window_sec.unwrap_or(10.0);
-        let mut cursor = 0u64;
-        let mut all_ts = Vec::new();
-        let mut all_rates = Vec::new();
-        let mut spl_lin_sum = 0.0_f64;
-        let mut kurt_sum = 0.0_f64;
-        let mut chunks = 0.0_f64;
-        let mut last_eco: Option<soniclet_detect::ReefSnapEcology> = None;
-        while cursor < total_frames {
-            let take = (total_frames - cursor).min(CLI_CHUNK_FRAMES) as usize;
-            if take < 512 {
-                break;
-            }
-            let chunk_offset = cursor as f64 / fs;
-            let chunk_utc = start_utc_hour.map(|h| (h + chunk_offset / 3600.0) % 24.0);
-            let samples = pager
-                .read_cached_window(channel, cursor, take)
-                .map_err(|e| e.to_string())?;
-            let e = compute_reef_snap_ecology(&samples, fs, chunk_utc, win_sec, &VetoConfig::default());
-            for (&t, &r) in e.timestamps_sec.iter().zip(e.snaps_per_min_series.iter()) {
-                all_ts.push(t + chunk_offset);
-                all_rates.push(r);
-            }
-            spl_lin_sum += 10.0_f64.powf(e.reef_spl_2_20khz_db / 10.0);
-            kurt_sum += e.excess_kurtosis_2_20khz;
-            chunks += 1.0;
-            last_eco = Some(e);
-            cursor += take as u64;
-        }
-        let mut eco = last_eco.ok_or_else(|| "Audio too short for reef snap ecology".to_string())?;
-        if chunks > 1.0 {
-            eco.mean_snaps_per_min = if all_rates.is_empty() {
-                0.0
-            } else {
-                all_rates.iter().sum::<f64>() / all_rates.len() as f64
-            };
-            eco.reef_spl_2_20khz_db = 10.0 * (spl_lin_sum / chunks).max(1e-300).log10();
-            eco.excess_kurtosis_2_20khz = kurt_sum / chunks;
-            eco.timestamps_sec = all_ts;
-            eco.snaps_per_min_series = all_rates;
-        }
-        println!("=== Soniclet Reef Snap Ecology ({}) ===", file.display());
-        println!(
-            "Analyzed Duration:          {:.2} s ({} windows @ {:.1} s)",
-            total_frames as f64 / fs,
-            eco.timestamps_sec.len(),
-            win_sec
-        );
-        println!(
-            "Mean Snap Rate:             {:.1} snaps/min",
-            eco.mean_snaps_per_min
-        );
-        println!(
-            "Reef SPL (2-20 kHz):        {:.2} dB",
-            eco.reef_spl_2_20khz_db
-        );
-        println!(
-            "Excess Kurtosis (2-20 kHz): {:.2}",
-            eco.excess_kurtosis_2_20khz
-        );
-        if let Some(d) = eco.day_db {
-            println!("Day SPL (2-20 kHz):         {:.2} dB", d);
-        }
-        if let Some(n) = eco.night_db {
-            println!("Night SPL (2-20 kHz):       {:.2} dB", n);
-        }
-        println!(
-            "Day-Night Shift:            {:.2} dB",
-            eco.day_night_shift_db
-        );
-        println!(
-            "Crepuscular Index:          {:.3}",
-            eco.crepuscular_index
-        );
-        if let Some(p) = csv_out {
-            let csv = reef_ecology_to_csv(&eco);
-            std::fs::write(p, csv)
-                .map_err(|e| format!("could not write '{}': {}", p.display(), e))?;
-            println!("Saved Reef Ecology CSV -> {}", p.display());
-        }
-        if let Some(p) = json_out {
-            let text = serde_json::to_string_pretty(&eco)
-                .map_err(|e| format!("could not serialize reef ecology JSON: {}", e))?;
-            std::fs::write(p, text)
-                .map_err(|e| format!("could not write '{}': {}", p.display(), e))?;
-            println!("Saved Reef Ecology JSON -> {}", p.display());
-        }
-        return Ok(());
-    }
+    let scan_start = if full_file {
+        0.0
+    } else {
+        start_sec_opt.unwrap_or(0.0).clamp(0.0, duration_sec)
+    };
+    let scan_end = if full_file {
+        duration_sec
+    } else if let Some(es) = end_sec_opt {
+        es.clamp(scan_start, duration_sec)
+    } else if let Some(ms) = max_sec {
+        (scan_start + ms.max(0.05)).min(duration_sec)
+    } else {
+        duration_sec
+    };
+    let start_frame_global = (scan_start * fs).floor() as u64;
+    let end_frame_global = ((scan_end * fs).ceil() as u64)
+        .min(src.meta.total_frames)
+        .max(start_frame_global);
 
-    let overlap_frames = ((2.0 * fs) as u64).min(CLI_CHUNK_FRAMES / 4);
+    let lo = low_hz.clamp(1.0, (nyq * 0.95).max(2.0));
+    let hi = high_hz.clamp(lo + 1.0, (nyq * 0.99).max(lo + 1.0));
+    let max_chunk_sec = (CLI_CHUNK_FRAMES as f64 / fs).clamp(5.0, 60.0);
+    let overlap_sec = 0.5_f64.min(max_chunk_sec * 0.15);
+    let overlap_frames = ((overlap_sec * fs).round() as u64).min(CLI_CHUNK_FRAMES / 4);
     let step_frames = CLI_CHUNK_FRAMES.saturating_sub(overlap_frames).max(1);
-    let mut cursor = 0u64;
-    let mut events: Vec<soniclet_detect::DetectionEvent> = Vec::new();
-    while cursor < total_frames {
-        let take = (total_frames - cursor).min(CLI_CHUNK_FRAMES) as usize;
-        if take < 512 {
+
+    let start_utc_hour = src.meta.start_utc.map(|dt| {
+        dt.hour() as f64 + dt.minute() as f64 / 60.0 + dt.second() as f64 / 3600.0
+    });
+    let fs_scale = match repr {
+        soniclet_core::SampleRepresentation::RawAdcCounts { bits_per_sample } => {
+            (1u64 << bits_per_sample.saturating_sub(1).min(31)) as f64
+        }
+        soniclet_core::SampleRepresentation::NormalizedFullScale => 1.0,
+    };
+
+    let mut cursor = start_frame_global;
+    let mut chunks_run = 0usize;
+    let mut events: Vec<DetectionEvent> = Vec::new();
+    let mut last_reef: Option<ReefSnapEcology> = None;
+    let mut all_reef_ts: Vec<f64> = Vec::new();
+    let mut all_reef_rates: Vec<f64> = Vec::new();
+    let mut reef_spl_lin_sum = 0.0_f64;
+    let mut reef_kurt_sum = 0.0_f64;
+    let mut last_sperm: Option<SpermIpiResult> = None;
+    let mut last_fish: Option<FishChorusResult> = None;
+    let mut bearings_count = 0usize;
+    let mut last_loc: Option<Localization2D> = None;
+    let mut max_peak_db = f64::NEG_INFINITY;
+    let mut max_rms_db = f64::NEG_INFINITY;
+    let mut last_chunk_end_sec = scan_start;
+
+    while cursor < end_frame_global {
+        let take = (end_frame_global - cursor).min(CLI_CHUNK_FRAMES) as usize;
+        if take < 64 {
             break;
         }
         let t_off = cursor as f64 / fs;
-        let samples = pager
-            .read_cached_window(channel, cursor, take)
+        let mut samples = pager
+            .read_cached_window(ch, cursor, take)
             .map_err(|e| e.to_string())?;
-        let chunk_events = match mode {
-            DetectMode::Bled => {
-                let spec = compute_spectrogram(
-                    &samples,
-                    fs,
-                    &SpectrogramConfig::default(),
-                    &cal,
-                    src.meta.sample_repr,
-                )
-                .map_err(|e| e.to_string())?;
-                run_bled(
+        if shrimp_veto && samples.len() >= 64 {
+            samples = detect_and_mask_impulses(&samples, fs, &VetoConfig::default()).cleaned_samples;
+        }
+        if denoise && samples.len() >= 128 {
+            let dcfg = DenoiseConfig {
+                nfft: 1024.min(samples.len().next_power_of_two() / 2).max(64),
+                oversubtraction: 1.5,
+                ..DenoiseConfig::default()
+            };
+            samples = spectral_gate_wiener(&samples, fs, &dcfg);
+        }
+
+        let dur_sec = (samples.len() as f64 / fs).max(0.01);
+        last_chunk_end_sec = (t_off + dur_sec).min(scan_end);
+        chunks_run += 1;
+
+        let mut peak_abs = 0.0_f64;
+        let mut sum_sq = 0.0_f64;
+        for &s in &samples {
+            let a = s.abs();
+            if a > peak_abs {
+                peak_abs = a;
+            }
+            sum_sq += s * s;
+        }
+        let rms = (sum_sq / samples.len().max(1) as f64).sqrt();
+        let chunk_peak_db = 20.0 * (peak_abs / fs_scale).max(1e-6).log10();
+        let chunk_rms_db = 20.0 * (rms / fs_scale).max(1e-6).log10();
+        max_peak_db = max_peak_db.max(chunk_peak_db);
+        max_rms_db = max_rms_db.max(chunk_rms_db);
+
+        let spec_cfg = SpectrogramConfig {
+            nfft: 1024.min(samples.len().max(64)),
+            overlap_pct: 50.0,
+            window: WindowKind::TritonHanning,
+            detrend_mean: true,
+            window_len: None,
+        };
+
+        let mut chunk_events: Vec<DetectionEvent> = Vec::new();
+        let below_noise_floor = chunk_rms_db < -62.0 && chunk_peak_db < -48.0;
+        let is_scale_invariant_detector = matches!(
+            mode_lc.as_str(),
+            "click_classifier"
+                | "pamguard_click"
+                | "beaked"
+                | "nbhf"
+                | "click_template"
+                | "cti"
+                | "click_train"
+                | "chinese_whispers"
+                | "cw_cluster"
+                | "whistle"
+                | "whistle_moan"
+                | "rocca"
+                | "fin_whale"
+                | "fin"
+                | "sperm_ipi"
+                | "sperm"
+        );
+
+        if !(below_noise_floor && is_scale_invariant_detector) {
+            match mode_lc.as_str() {
+            "bled" => {
+                let spec = compute_spectrogram(&samples, fs, &spec_cfg, &cal, repr)
+                    .map_err(|e| e.to_string())?;
+                let b_snr = p_f64("snr_threshold_db", snr_db).max(1.0);
+                chunk_events = run_bled(
                     &spec,
                     &BledConfig {
-                        low_freq_hz: low_hz,
-                        high_freq_hz: high_hz,
-                        snr_threshold_db: snr_db,
+                        low_freq_hz: lo,
+                        high_freq_hz: hi,
+                        snr_threshold_db: b_snr,
                         background_window_sec: background_window_sec
-                            .unwrap_or_else(|| BledConfig::default().background_window_sec),
+                            .unwrap_or_else(|| p_f64("background_window_sec", 10.0))
+                            .max(0.5),
                         min_duration_sec: min_duration_sec
-                            .unwrap_or_else(|| BledConfig::default().min_duration_sec),
-                        ..Default::default()
+                            .unwrap_or_else(|| p_f64("min_duration_sec", 0.05))
+                            .max(0.01),
+                        max_duration_sec: p_f64("max_duration_sec", 30.0).max(0.1),
+                        merge_gap_sec: p_f64("merge_gap_sec", 0.15).max(0.0),
+                        ..BledConfig::default()
                     },
-                )
+                );
             }
-            DetectMode::Click => {
+            "spice" | "spice_batch" | "spice_click" | "click" => {
+                let thresh_mode = match p_str("threshold_mode") {
+                    Some("db_pp") | Some("dbpp") => SpiceThresholdMode::DbPp,
+                    _ => SpiceThresholdMode::SnrDb,
+                };
+                let scfg = SpiceBatchConfig {
+                    threshold_mode: thresh_mode,
+                    db_pp_threshold: p_f64("db_pp_threshold", 118.0),
+                    snr_threshold_db: p_f64("snr_threshold_db", snr_db.max(4.0)),
+                    bp_low_hz: lo,
+                    bp_high_hz: hi,
+                    min_dur_us: p_f64("min_dur_us", 30.0).max(5.0),
+                    max_dur_us: p_f64("max_dur_us", 1_200.0).max(50.0),
+                    cut_peak_below_khz: p_f64("cut_peak_below_khz", (lo / 1000.0).max(1.0)),
+                    cut_peak_above_khz: p_f64("cut_peak_above_khz", (hi / 1000.0).min(nyq / 1000.0)),
+                    d_ev_min: p_f64("d_ev_min", -0.5),
+                    d_ev_max: p_f64("d_ev_max", 0.9),
+                    clip_threshold: p_f64("clip_threshold", 0.98),
+                    rm_loner_clicks: p_bool("rm_loner_clicks", false),
+                    max_neighbor_sec: p_f64("max_neighbor_sec", 10.0).max(0.05),
+                    rm_echos: p_bool("rm_echos", false),
+                    lock_out_sec: p_f64("lock_out_sec", 0.001).max(0.0),
+                    filter_order: p_usize("filter_order", 5).clamp(1, 10),
+                    ts_win_samples: p_usize("ts_win_samples", 200).clamp(32, 1024),
+                    ..SpiceBatchConfig::default()
+                };
+                let bout = run_spice_batch_detector(&samples, fs, &cal, repr, &scfg)
+                    .map_err(|e| e.to_string())?;
+                chunk_events = bout.clicks.into_iter().map(|c| c.event).collect();
+            }
+            "click_classifier" | "pamguard_click" | "nbhf" | "beaked" => {
+                let nyq_ok = !((mode_lc == "nbhf" && nyq < 110_000.0)
+                    || (mode_lc == "beaked" && nyq < 25_000.0));
+                if nyq_ok {
+                    let preset = if mode_lc == "nbhf" {
+                        PamGuardClickPreset::NbhfPorpoiseKogia
+                    } else if mode_lc == "beaked" {
+                        PamGuardClickPreset::BeakedWhaleSweep
+                    } else {
+                        PamGuardClickPreset::Delphinid
+                    };
+                    let clicks = run_spice_click_detector(
+                        &samples,
+                        fs,
+                        &SpiceClickConfig {
+                            low_freq_hz: lo,
+                            high_freq_hz: hi,
+                            tkeo_mad_multiplier: snr_db.max(4.0),
+                            ..SpiceClickConfig::default()
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let mut cls = classify_clicks_pamguard(&samples, fs, &clicks, preset);
+                    let _ = identify_click_trains(&mut cls, 250.0, 0.35, 3);
+                    for cc in cls
+                        .into_iter()
+                        .filter(|cc| cc.species_class != "Unclassified_Click")
+                    {
+                        chunk_events.push(DetectionEvent {
+                            start_sec: (cc.click.peak_time_sec - 0.002).max(0.0),
+                            end_sec: cc.click.peak_time_sec + 0.002,
+                            low_freq_hz: lo,
+                            high_freq_hz: hi,
+                            peak_freq_hz: Some(cc.click.peak_freq_hz),
+                            snr_db: cc.click.event.snr_db,
+                            confidence: cc.click.event.confidence.clamp(0.0, 1.0),
+                            label: cc.species_class,
+                            detector: "PAMGuard_ClickClassifier".into(),
+                            notes: format!(
+                                "T/C {:.1} dB, Sweep {:.2} kHz/ms",
+                                cc.test_control_ratio_db, cc.sweep_rate_khz_per_ms
+                            ),
+                        });
+                    }
+                }
+            }
+            "click_template" => {
                 let clicks = run_spice_click_detector(
                     &samples,
                     fs,
                     &SpiceClickConfig {
-                        low_freq_hz: low_hz,
-                        high_freq_hz: high_hz,
-                        tkeo_mad_multiplier: snr_db,
-                        ..Default::default()
+                        low_freq_hz: lo,
+                        high_freq_hz: hi,
+                        tkeo_mad_multiplier: snr_db.max(4.0),
+                        ..SpiceClickConfig::default()
                     },
                 )
                 .map_err(|e| e.to_string())?;
-                clicks.into_iter().map(|c| c.event).collect()
-            }
-            DetectMode::Ship => {
-                let ltsa = compute_ltsa_columns(
+                let cls = classify_clicks_pamguard(
                     &samples,
                     fs,
+                    &clicks,
+                    PamGuardClickPreset::Delphinid,
+                );
+                if let Some(best) = cls
+                    .iter()
+                    .max_by(|a, b| a.click.event.snr_db.total_cmp(&b.click.event.snr_db))
+                {
+                    let tpl: Vec<f64> = best.waveform_snippet.iter().map(|&v| v as f64).collect();
+                    let min_corr = (snr_db / 12.0).clamp(0.45, 0.92);
+                    for cc in &cls {
+                        let wf: Vec<f64> = cc.waveform_snippet.iter().map(|&v| v as f64).collect();
+                        let corr = match_click_waveform_template(&wf, &tpl);
+                        if corr >= min_corr {
+                            chunk_events.push(DetectionEvent {
+                                start_sec: (cc.click.peak_time_sec - 0.002).max(0.0),
+                                end_sec: cc.click.peak_time_sec + 0.002,
+                                low_freq_hz: lo,
+                                high_freq_hz: hi,
+                                peak_freq_hz: Some(cc.click.peak_freq_hz),
+                                snr_db: cc.click.event.snr_db,
+                                confidence: corr.clamp(0.0, 1.0),
+                                label: "Matched_Template_Click".into(),
+                                detector: "PAMGuard_TemplateClick".into(),
+                                notes: format!("Waveform NCC={:.3} (thresh {:.2})", corr, min_corr),
+                            });
+                        }
+                    }
+                }
+            }
+            "cti" | "click_train" => {
+                let clicks = run_spice_click_detector(
+                    &samples,
+                    fs,
+                    &SpiceClickConfig {
+                        low_freq_hz: lo,
+                        high_freq_hz: hi,
+                        tkeo_mad_multiplier: snr_db.max(4.0),
+                        ..SpiceClickConfig::default()
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                let mut cls = classify_clicks_pamguard(
+                    &samples,
+                    fs,
+                    &clicks,
+                    PamGuardClickPreset::Delphinid,
+                );
+                let n_trains = identify_click_trains(&mut cls, 250.0, 0.35, 3);
+                for tid in 1..=n_trains {
+                    let members: Vec<&ClassifiedClick> =
+                        cls.iter().filter(|c| c.train_id == Some(tid)).collect();
+                    if let (Some(first), Some(last)) = (members.first(), members.last()) {
+                        let mean_f = members.iter().map(|c| c.click.peak_freq_hz).sum::<f64>()
+                            / members.len() as f64;
+                        chunk_events.push(DetectionEvent {
+                            start_sec: first.click.peak_time_sec,
+                            end_sec: (last.click.peak_time_sec + 0.01)
+                                .max(first.click.peak_time_sec + 0.02),
+                            low_freq_hz: lo,
+                            high_freq_hz: hi,
+                            peak_freq_hz: Some(mean_f),
+                            snr_db: members
+                                .iter()
+                                .map(|c| c.click.event.snr_db)
+                                .fold(0.0, f64::max),
+                            confidence: 0.9,
+                            label: format!("ClickTrain_#{tid}"),
+                            detector: "PAMGuard_CTI".into(),
+                            notes: format!("{} clicks", members.len()),
+                        });
+                    }
+                }
+            }
+            "chinese_whispers" | "cw_cluster" => {
+                let clicks = run_spice_click_detector(
+                    &samples,
+                    fs,
+                    &SpiceClickConfig {
+                        low_freq_hz: lo,
+                        high_freq_hz: hi,
+                        tkeo_mad_multiplier: snr_db.max(4.0),
+                        ..SpiceClickConfig::default()
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                let mut cls = classify_clicks_pamguard(
+                    &samples,
+                    fs,
+                    &clicks,
+                    PamGuardClickPreset::Delphinid,
+                );
+                let cap = cls.len().min(300);
+                let n_clusters = chinese_whispers_cluster_clicks(&mut cls[..cap], 0.75, 12);
+                for cid in 0..n_clusters {
+                    let members: Vec<&ClassifiedClick> = cls[..cap]
+                        .iter()
+                        .filter(|c| c.cluster_id == Some(cid))
+                        .collect();
+                    if let (Some(first), Some(last)) = (members.first(), members.last()) {
+                        let mean_f = members.iter().map(|c| c.click.peak_freq_hz).sum::<f64>()
+                            / members.len() as f64;
+                        chunk_events.push(DetectionEvent {
+                            start_sec: first.click.peak_time_sec,
+                            end_sec: (last.click.peak_time_sec + 0.01)
+                                .max(first.click.peak_time_sec + 0.02),
+                            low_freq_hz: lo,
+                            high_freq_hz: hi,
+                            peak_freq_hz: Some(mean_f),
+                            snr_db: members
+                                .iter()
+                                .map(|c| c.click.event.snr_db)
+                                .fold(0.0, f64::max),
+                            confidence: 0.85,
+                            label: format!("CW_Cluster_{}", cid + 1),
+                            detector: "ChineseWhispers".into(),
+                            notes: format!(
+                                "{} clicks, mean peak {:.1} kHz",
+                                members.len(),
+                                mean_f / 1000.0
+                            ),
+                        });
+                    }
+                }
+            }
+            "whistle" | "whistle_moan" | "rocca" => {
+                let spec = compute_spectrogram(&samples, fs, &spec_cfg, &cal, repr)
+                    .map_err(|e| e.to_string())?;
+                let contours = run_whistle_and_moan(
+                    &spec,
+                    &WhistleMoanConfig {
+                        low_freq_hz: lo,
+                        high_freq_hz: hi,
+                        snr_threshold_db: snr_db.max(2.0),
+                        ..WhistleMoanConfig::default()
+                    },
+                );
+                let mut evs: Vec<DetectionEvent> =
+                    contours.iter().map(|c| c.event.clone()).collect();
+                if mode_lc == "rocca" {
+                    let rf = build_cli_rocca_reference_rf();
+                    let feats: Vec<RoccaFeatures> =
+                        contours.iter().map(extract_rocca_50_features).collect();
+                    let _ = classify_encounter(&rf, &contours);
+                    for (ev, feat) in evs.iter_mut().zip(feats.iter()) {
+                        let pred = predict_whistle(&rf, feat);
+                        let conf = pred
+                            .probabilities
+                            .get(pred.class_index)
+                            .copied()
+                            .unwrap_or(0.5)
+                            .clamp(0.0, 1.0);
+                        ev.detector = "ROCCA_50Feat_RF".into();
+                        ev.label = pred.predicted_class.clone();
+                        ev.confidence = conf;
+                    }
+                }
+                chunk_events = evs;
+            }
+            "gpl" => {
+                let spec = compute_spectrogram(&samples, fs, &spec_cfg, &cal, repr)
+                    .map_err(|e| e.to_string())?;
+                chunk_events = run_gpl_detector(
+                    &spec,
+                    &GplConfig {
+                        low_freq_hz: lo,
+                        high_freq_hz: hi,
+                        threshold_multiplier: snr_db.max(2.0),
+                        ..GplConfig::default()
+                    },
+                );
+            }
+            "airgun" => {
+                chunk_events = run_airgun_detector(
+                    &samples,
+                    fs,
+                    &AirgunConfig {
+                        low_freq_hz: lo,
+                        high_freq_hz: hi,
+                        mad_multiplier: snr_db.max(3.0),
+                        ..AirgunConfig::default()
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            "fin_whale" | "fin" => {
+                let (lf_samples, lf_sr) = if fs > 4000.0 {
+                    let factor = ((fs / 2000.0).floor() as usize).clamp(2, 64);
+                    match decimate_signal(&samples, fs, factor) {
+                        Ok((dec, new_sr)) if dec.len() >= 256 => (dec, new_sr),
+                        _ => (samples.clone(), fs),
+                    }
+                } else {
+                    (samples.clone(), fs)
+                };
+                let lf_nfft = 1024usize.min(lf_samples.len().max(64));
+                let lf_nfft = if lf_nfft.is_multiple_of(2) {
+                    lf_nfft
+                } else {
+                    lf_nfft.saturating_sub(1).max(64)
+                };
+                let lf_dur = lf_samples.len() as f64 / lf_sr;
+                let tave = (lf_dur / 40.0).max(lf_nfft as f64 / lf_sr);
+                let ltsa = compute_ltsa_columns(
+                    &lf_samples,
+                    lf_sr,
                     &LtsaConfig {
-                        tave_sec: 5.0,
-                        nfft: 1024,
+                        tave_sec: tave,
+                        nfft: lf_nfft,
                         window: WindowKind::TritonHanning,
                         detrend_mean: true,
                     },
                     &cal,
-                    src.meta.sample_repr,
+                    repr,
                 )
                 .map_err(|e| e.to_string())?;
-                run_ship_detector(
+                let res = run_fin_whale_index(
+                    &ltsa,
+                    &FinWhaleConfig {
+                        threshold_db: snr_db.max(1.0),
+                        min_bout_sec: (dur_sec * 0.15).clamp(1.0, 15.0),
+                        ..FinWhaleConfig::default()
+                    },
+                );
+                chunk_events = res.bouts;
+            }
+            "ship" | "vessel" => {
+                let (lf_samples, lf_sr) = if fs > 4000.0 {
+                    let factor = ((fs / 2000.0).floor() as usize).clamp(2, 64);
+                    match decimate_signal(&samples, fs, factor) {
+                        Ok((dec, new_sr)) if dec.len() >= 256 => (dec, new_sr),
+                        _ => (samples.clone(), fs),
+                    }
+                } else {
+                    (samples.clone(), fs)
+                };
+                let lf_nfft = 1024usize.min(lf_samples.len().max(64));
+                let lf_nfft = if lf_nfft.is_multiple_of(2) {
+                    lf_nfft
+                } else {
+                    lf_nfft.saturating_sub(1).max(64)
+                };
+                let lf_dur = lf_samples.len() as f64 / lf_sr;
+                let tave = (lf_dur / 40.0).max(lf_nfft as f64 / lf_sr);
+                let ltsa = compute_ltsa_columns(
+                    &lf_samples,
+                    lf_sr,
+                    &LtsaConfig {
+                        tave_sec: tave,
+                        nfft: lf_nfft,
+                        window: WindowKind::TritonHanning,
+                        detrend_mean: true,
+                    },
+                    &cal,
+                    repr,
+                )
+                .map_err(|e| e.to_string())?;
+                let min_dur = min_duration_sec.unwrap_or_else(|| (dur_sec * 0.2).clamp(2.0, 120.0));
+                chunk_events = run_ship_detector(
                     &ltsa,
                     &ShipDetectorConfig {
-                        low_freq_hz: low_hz,
-                        high_freq_hz: high_hz,
-                        snr_threshold_db: snr_db,
+                        low_freq_hz: lo.min(400.0),
+                        high_freq_hz: hi.min(lf_sr * 0.45).max(lo.min(400.0) + 50.0),
+                        snr_threshold_db: snr_db.max(1.0),
+                        min_duration_sec: min_dur,
                         background_window_sec: background_window_sec
-                            .unwrap_or_else(|| ShipDetectorConfig::default().background_window_sec),
-                        min_duration_sec: min_duration_sec
-                            .unwrap_or_else(|| ShipDetectorConfig::default().min_duration_sec),
-                        ..Default::default()
+                            .unwrap_or_else(|| (dur_sec * 2.0).clamp(30.0, 3600.0)),
+                        ..ShipDetectorConfig::default()
+                    },
+                );
+            }
+            "fish_chorus" | "fish" => {
+                let fc = run_fish_chorus_detector(
+                    &samples,
+                    fs,
+                    &FishChorusConfig {
+                        low_freq_hz: lo,
+                        high_freq_hz: hi,
+                        snr_threshold_db: snr_db.max(2.0),
+                        ..FishChorusConfig::default()
+                    },
+                );
+                chunk_events = fc.events.clone();
+                last_fish = Some(fc);
+            }
+            "sperm_ipi" | "sperm" => {
+                let clicks = run_spice_click_detector(
+                    &samples,
+                    fs,
+                    &SpiceClickConfig {
+                        low_freq_hz: lo.max(500.0),
+                        high_freq_hz: hi.min(nyq * 0.95),
+                        tkeo_mad_multiplier: snr_db.max(4.0),
+                        ..SpiceClickConfig::default()
                     },
                 )
+                .map_err(|e| e.to_string())?;
+                let win_samps = ((0.025 * fs).round() as usize).max(64);
+                let mut snippets = Vec::new();
+                for c in &clicks {
+                    let center = (c.peak_time_sec * fs).round() as usize;
+                    let s0 = center.saturating_sub(win_samps / 4);
+                    let s1 = (s0 + win_samps).min(samples.len());
+                    if s1 > s0 + 32 {
+                        snippets.push(samples[s0..s1].to_vec());
+                    }
+                }
+                if let Some(ipi) = estimate_sperm_whale_ipi(&snippets, fs) {
+                    if let (Some(c0), Some(c1)) = (clicks.first(), clicks.last()) {
+                        chunk_events.push(DetectionEvent {
+                            start_sec: c0.peak_time_sec,
+                            end_sec: (c1.peak_time_sec + 0.05).max(c0.peak_time_sec + 0.1),
+                            low_freq_hz: lo.max(500.0),
+                            high_freq_hz: hi.min(nyq * 0.95),
+                            peak_freq_hz: Some(c0.peak_freq_hz),
+                            snr_db: c0.event.snr_db,
+                            confidence: ipi.confidence.clamp(0.0, 1.0),
+                            label: "SpermWhale_IPI".into(),
+                            detector: "SpermWhale_IPI".into(),
+                            notes: format!(
+                                "IPI={:.2} ms -> BodyLen={:.1} m ({} clicks)",
+                                ipi.ipi_ms, ipi.body_length_m, ipi.click_count
+                            ),
+                        });
+                    }
+                    last_sperm = Some(ipi);
+                }
             }
-            DetectMode::Vad => run_vad_segmenter(
-                &samples,
-                fs,
-                &VadConfig {
-                    threshold_db: snr_db,
-                    min_duration_sec: min_duration_sec
-                        .unwrap_or_else(|| VadConfig::default().min_duration_sec),
-                    ..Default::default()
-                },
-            ),
-            DetectMode::ReefSnap => Vec::new(),
-        };
+            "right_whale" | "upsweep" => {
+                let (lf_samples, lf_sr) = if fs > 4000.0 {
+                    let factor = ((fs / 2000.0).floor() as usize).clamp(2, 64);
+                    match decimate_signal(&samples, fs, factor) {
+                        Ok((dec, new_sr)) if dec.len() >= 256 => (dec, new_sr),
+                        _ => (samples.clone(), fs),
+                    }
+                } else {
+                    (samples.clone(), fs)
+                };
+                let min_sc = (snr_db / 18.0).clamp(0.25, 0.75);
+                chunk_events = run_right_whale_upsweep_detector(&lf_samples, lf_sr, min_sc);
+            }
+            "xcorr" | "template_match" | "xcorr_blue_bcall" | "xcorr_fish" => {
+                let spec = compute_spectrogram(&samples, fs, &spec_cfg, &cal, repr)
+                    .map_err(|e| e.to_string())?;
+                let dt = if spec.times_sec.len() > 1 {
+                    (spec.times_sec[1] - spec.times_sec[0]).max(0.005)
+                } else {
+                    0.05
+                };
+                let min_score = (snr_db / 15.0).clamp(0.45, 0.92);
+                let preset_tpl = if mode_lc == "xcorr_blue_bcall" {
+                    generate_blue_whale_bcall_template(&spec.freqs_hz, dt)
+                        .map(|(k, c, b, t)| (k, c, b, t, "BlueWhale_BCall"))
+                } else if mode_lc == "xcorr_fish" {
+                    generate_fish_chorus_template(&spec.freqs_hz, dt)
+                        .map(|(k, c, b, t)| (k, c, b, t, "Fish_Chorus_XCorr"))
+                } else {
+                    None
+                };
+                if let Some((k_lo, tpl_cols, tpl_bins, tpl, lbl)) = preset_tpl {
+                    chunk_events = run_template_match(
+                        &spec,
+                        k_lo,
+                        tpl_cols,
+                        tpl_bins,
+                        &tpl,
+                        &TemplateMatchConfig {
+                            min_score,
+                            min_separation_sec: 0.25,
+                            label: lbl.into(),
+                        },
+                    );
+                } else {
+                    let k_lo = spec.freqs_hz.iter().position(|&f| f >= lo).unwrap_or(0);
+                    let k_hi = spec
+                        .freqs_hz
+                        .iter()
+                        .rposition(|&f| f <= hi)
+                        .unwrap_or(spec.nfreq.saturating_sub(1))
+                        .max(k_lo);
+                    let tpl_bins = (k_hi - k_lo + 1).max(1);
+                    let tpl_cols = (spec.ntime / 8).clamp(3, 24).min(spec.ntime);
+                    if spec.ntime >= tpl_cols && tpl_bins > 0 {
+                        let mut best_c0 = 0usize;
+                        let mut best_e = f64::NEG_INFINITY;
+                        for c0 in 0..=(spec.ntime - tpl_cols) {
+                            let mut e = 0.0;
+                            for c in 0..tpl_cols {
+                                let base = (c0 + c) * spec.nfreq + k_lo;
+                                for b in 0..tpl_bins {
+                                    e += spec.psd_db_f32[base + b] as f64;
+                                }
+                            }
+                            if e > best_e {
+                                best_e = e;
+                                best_c0 = c0;
+                            }
+                        }
+                        let mut tpl = Vec::with_capacity(tpl_cols * tpl_bins);
+                        for c in 0..tpl_cols {
+                            let base = (best_c0 + c) * spec.nfreq + k_lo;
+                            tpl.extend_from_slice(&spec.psd_db_f32[base..base + tpl_bins]);
+                        }
+                        chunk_events = run_template_match(
+                            &spec,
+                            k_lo,
+                            tpl_cols,
+                            tpl_bins,
+                            &tpl,
+                            &TemplateMatchConfig {
+                                min_score,
+                                min_separation_sec: 0.25,
+                                label: "XCorr_Template".into(),
+                            },
+                        );
+                    }
+                }
+            }
+            "bearing" | "tdoa_bearing" => {
+                if num_ch >= 2 {
+                    let ch1 = pager
+                        .read_cached_window(1, cursor, take)
+                        .map_err(|e| e.to_string())?;
+                    let step = ((0.5 * fs).round() as usize).max(256);
+                    let len = samples.len().min(ch1.len());
+                    let mut pos = 0usize;
+                    while pos + step <= len {
+                        if let Some(b) = estimate_tdoa_bearing(
+                            &samples[pos..pos + step],
+                            &ch1[pos..pos + step],
+                            fs,
+                            1.5,
+                            1500.0,
+                        ) {
+                            bearings_count += 1;
+                            if b.correlation_peak >= 0.15 {
+                                let t_rel = pos as f64 / fs;
+                                chunk_events.push(DetectionEvent {
+                                    start_sec: t_rel,
+                                    end_sec: t_rel + (step as f64 / fs),
+                                    low_freq_hz: lo,
+                                    high_freq_hz: hi,
+                                    peak_freq_hz: Some(0.5 * (lo + hi)),
+                                    snr_db: b.correlation_peak * 20.0,
+                                    confidence: b.correlation_peak.clamp(0.0, 1.0),
+                                    label: format!("TDOA_{:.0}deg", b.bearing_deg),
+                                    detector: "Stereo_TDOA".into(),
+                                    notes: format!(
+                                        "Bearing {:.1} deg, TDOA {:.3} ms, corr {:.2}",
+                                        b.bearing_deg,
+                                        b.tdoa_sec * 1000.0,
+                                        b.correlation_peak
+                                    ),
+                                });
+                            }
+                        }
+                        pos += step;
+                    }
+                }
+            }
+            "beamformer" | "localize_2d" => {
+                if num_ch >= 2 {
+                    let mut ch_bufs: Vec<Vec<f64>> = vec![samples.clone()];
+                    for c_idx in 1..(num_ch as usize).min(4) {
+                        let s_c = pager
+                            .read_cached_window(c_idx, cursor, take)
+                            .map_err(|e| e.to_string())?;
+                        ch_bufs.push(s_c);
+                    }
+                    let min_len = ch_bufs.iter().map(|v| v.len()).min().unwrap_or(0);
+                    let slices: Vec<&[f64]> = ch_bufs.iter().map(|v| &v[..min_len]).collect();
+                    let spacing_m = 1.5;
+                    let hydro_x: Vec<f64> =
+                        (0..slices.len()).map(|i| i as f64 * spacing_m).collect();
+                    let scan = beamform_scan_response(&slices, fs, &hydro_x, 1500.0, 5.0);
+                    if ch_bufs.len() >= 3 {
+                        let mut tdoas = Vec::new();
+                        for c_idx in 1..ch_bufs.len() {
+                            if let Some(b) = estimate_tdoa_bearing(
+                                slices[0],
+                                slices[c_idx],
+                                fs,
+                                spacing_m,
+                                1500.0,
+                            ) {
+                                tdoas.push(b.tdoa_sec);
+                            }
+                        }
+                        if tdoas.len() == ch_bufs.len() - 1 {
+                            let coords: Vec<[f64; 2]> = (0..ch_bufs.len())
+                                .map(|i| {
+                                    let ang = (i as f64) * std::f64::consts::TAU
+                                        / (ch_bufs.len() as f64);
+                                    [spacing_m * ang.cos(), spacing_m * ang.sin()]
+                                })
+                                .collect();
+                            last_loc = localize_2d_tdoa(&coords, &tdoas, 1500.0);
+                        }
+                    }
+                    if let Some((best_deg, best_db)) = scan
+                        .iter()
+                        .copied()
+                        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                    {
+                        bearings_count += 1;
+                        chunk_events.push(DetectionEvent {
+                            start_sec: 0.0,
+                            end_sec: dur_sec.min(5.0),
+                            low_freq_hz: lo,
+                            high_freq_hz: hi,
+                            peak_freq_hz: Some(0.5 * (lo + hi)),
+                            snr_db: if best_db.is_finite() { best_db } else { 0.0 },
+                            confidence: 0.9,
+                            label: format!("Beamformer_{:.0}deg", best_deg),
+                            detector: "Beamformer_2D".into(),
+                            notes: format!(
+                                "Peak {:.0} deg ({:.1} dB, {}ch)",
+                                best_deg,
+                                best_db,
+                                slices.len()
+                            ),
+                        });
+                    }
+                }
+            }
+            "reef_snap" | "reef" | "shrimp" => {
+                let win_sec = background_window_sec
+                    .unwrap_or_else(|| (dur_sec / 12.0).clamp(1.0, 10.0));
+                let chunk_utc = start_utc_hour.map(|h| (h + t_off / 3600.0) % 24.0);
+                let eco = compute_reef_snap_ecology(
+                    &samples,
+                    fs,
+                    chunk_utc,
+                    win_sec,
+                    &VetoConfig::default(),
+                );
+                for (&ts, &rate) in eco
+                    .timestamps_sec
+                    .iter()
+                    .zip(eco.snaps_per_min_series.iter())
+                {
+                    all_reef_ts.push(ts + t_off);
+                    all_reef_rates.push(rate);
+                    if rate > 0.0 {
+                        chunk_events.push(DetectionEvent {
+                            start_sec: ts,
+                            end_sec: (ts + win_sec).min(dur_sec),
+                            low_freq_hz: 2000.0_f64.min(nyq * 0.8),
+                            high_freq_hz: 20_000.0_f64.min(nyq * 0.98),
+                            peak_freq_hz: Some(5000.0_f64.min(nyq * 0.9)),
+                            snr_db: if eco.reef_spl_2_20khz_db.is_finite() {
+                                eco.reef_spl_2_20khz_db
+                            } else {
+                                0.0
+                            },
+                            confidence: (rate / 300.0).clamp(0.1, 1.0),
+                            label: format!("ReefSnap_{:.0}/m", rate),
+                            detector: "ReefSnapEcology".into(),
+                            notes: format!("{:.1} snaps/min", rate),
+                        });
+                    }
+                }
+                reef_spl_lin_sum += 10.0_f64.powf(eco.reef_spl_2_20khz_db / 10.0);
+                reef_kurt_sum += eco.excess_kurtosis_2_20khz;
+                last_reef = Some(eco);
+            }
+            "vad" => {
+                chunk_events = run_vad_segmenter(
+                    &samples,
+                    fs,
+                    &VadConfig {
+                        threshold_db: snr_db.max(2.0),
+                        min_duration_sec: min_duration_sec
+                            .unwrap_or_else(|| VadConfig::default().min_duration_sec),
+                        ..Default::default()
+                    },
+                );
+            }
+            _ => unreachable!("validated by cli_detector_defaults"),
+            }
+        }
+
+        // Shift timestamps and apply overlap boundary deduplication (cap 50,000)
         for mut ev in chunk_events {
             ev.start_sec += t_off;
             ev.end_sec += t_off;
-            let is_dup = events.iter().rev().take(32).any(|p| {
-                p.label == ev.label
-                    && (p.start_sec - ev.start_sec).abs() < 0.15
-                    && (p.end_sec - ev.end_sec).abs() < 0.25
+            let is_click = (ev.end_sec - ev.start_sec) < 0.02;
+            let is_dup = events.iter().rev().take(256).any(|p| {
+                if is_click {
+                    (p.start_sec - ev.start_sec).abs() < 0.002
+                } else {
+                    p.label == ev.label
+                        && (p.start_sec - ev.start_sec).abs() < 0.15
+                        && (p.end_sec - ev.end_sec).abs() < 0.25
+                }
             });
-            if !is_dup {
+            if !is_dup && events.len() < 50_000 {
                 events.push(ev);
             }
         }
-        if cursor + take as u64 >= total_frames {
+
+        if cursor + take as u64 >= end_frame_global {
             break;
         }
         cursor += step_frames;
     }
 
+    if let Some(ref mut eco) = last_reef {
+        if chunks_run > 1 {
+            eco.mean_snaps_per_min = if all_reef_rates.is_empty() {
+                0.0
+            } else {
+                all_reef_rates.iter().sum::<f64>() / all_reef_rates.len() as f64
+            };
+            eco.reef_spl_2_20khz_db =
+                10.0 * (reef_spl_lin_sum / chunks_run as f64).max(1e-300).log10();
+            eco.excess_kurtosis_2_20khz = reef_kurt_sum / chunks_run as f64;
+            eco.timestamps_sec = all_reef_ts;
+            eco.snaps_per_min_series = all_reef_rates;
+        }
+    }
+
+    let compute_ms = t0_all.elapsed().as_secs_f64() * 1000.0;
+    let scanned_end_sec = if chunks_run == 0 {
+        scan_start
+    } else {
+        last_chunk_end_sec.min(scan_end)
+    };
+    let diagnostic_note = if events.is_empty() {
+        Some(build_cli_zero_diagnostic(
+            &mode_lc,
+            lo,
+            hi,
+            snr_db,
+            &pval,
+            fs,
+            num_ch,
+            max_peak_db,
+            max_rms_db,
+        ))
+    } else {
+        None
+    };
+    let summary = format!(
+        "{} scan ({} chunk{}: {:.2}-{:.2}s): {} detections in {:.1} ms",
+        mode_lc,
+        chunks_run,
+        if chunks_run == 1 { "" } else { "s" },
+        scan_start,
+        scanned_end_sec,
+        events.len(),
+        compute_ms
+    );
+
     let channel_1based =
-        u16::try_from(channel + 1).map_err(|_| format!("channel {} is too large", channel))?;
+        u16::try_from(ch + 1).map_err(|_| format!("channel {} is too large", ch))?;
     let src_name = file.display().to_string();
     let records: Vec<SelectionRecord> = events
         .iter()
         .map(|ev| SelectionRecord::from_detection(deployment, &src_name, channel_1based, ev))
         .collect();
 
-    println!("Detected {} events in '{}'", records.len(), file.display());
-    for r in records.iter().take(20) {
-        println!(
-            "  {:.3}-{:.3} s  {:.0}-{:.0} Hz  {}  conf={:.2}",
-            r.begin_time_sec, r.end_time_sec, r.low_freq_hz, r.high_freq_hz, r.label, r.confidence
-        );
-    }
-    if records.len() > 20 {
-        println!("  ... and {} more (export to see all)", records.len() - 20);
+    if !json_stdout {
+        println!("{}", summary);
+        if let Some(ref note) = diagnostic_note {
+            println!("Diagnostic: {}", note);
+        }
+        for r in records.iter().take(20) {
+            println!(
+                "  {:.3}-{:.3} s  {:.0}-{:.0} Hz  {}  conf={:.2}",
+                r.begin_time_sec,
+                r.end_time_sec,
+                r.low_freq_hz,
+                r.high_freq_hz,
+                r.label,
+                r.confidence
+            );
+        }
+        if records.len() > 20 {
+            println!("  ... and {} more (export to see all)", records.len() - 20);
+        }
     }
 
     if let Some(p) = db_out {
         let mut db = ProjectDatabase::open(p).map_err(|e| e.to_string())?;
         db.insert_batch(&records).map_err(|e| e.to_string())?;
-        println!("Saved to SQLite DB -> {}", p.display());
+        if !json_stdout {
+            println!("Saved to SQLite DB -> {}", p.display());
+        }
     }
     if let Some(p) = raven_out {
         export_raven_tsv(&records, p).map_err(|e| e.to_string())?;
-        println!("Saved Raven TSV -> {}", p.display());
+        if !json_stdout {
+            println!("Saved Raven TSV -> {}", p.display());
+        }
     }
     if let Some(p) = audacity_out {
         export_audacity_labels(&records, p).map_err(|e| e.to_string())?;
-        println!("Saved Audacity labels -> {}", p.display());
+        if !json_stdout {
+            println!("Saved Audacity labels -> {}", p.display());
+        }
     }
     if let Some(p) = csv_out {
-        export_csv(&records, p).map_err(|e| e.to_string())?;
-        println!("Saved CSV -> {}", p.display());
+        if matches!(mode_lc.as_str(), "reef_snap" | "reef" | "shrimp") {
+            if let Some(ref eco) = last_reef {
+                std::fs::write(p, reef_ecology_to_csv(eco))
+                    .map_err(|e| format!("could not write '{}': {}", p.display(), e))?;
+            }
+        } else {
+            export_csv(&records, p).map_err(|e| e.to_string())?;
+        }
+        if !json_stdout {
+            println!("Saved CSV -> {}", p.display());
+        }
     }
     if let Some(p) = json_out {
-        export_json(&records, p).map_err(|e| e.to_string())?;
-        println!("Saved JSON -> {}", p.display());
+        let payload = serde_json::json!({
+            "file": src_name,
+            "detector": mode_lc,
+            "sample_rate_hz": src.meta.sample_rate,
+            "num_channels": num_ch,
+            "duration_sec": duration_sec,
+            "scanned_start_sec": scan_start,
+            "scanned_end_sec": scanned_end_sec,
+            "chunks_run": chunks_run,
+            "detections_count": events.len(),
+            "detections": events,
+            "diagnostic_note": diagnostic_note,
+            "summary": summary,
+            "compute_ms": compute_ms,
+            "reef_ecology": last_reef,
+            "sperm_ipi": last_sperm,
+            "fish_chorus": last_fish,
+            "bearings_count": bearings_count,
+            "localization_2d": last_loc,
+        });
+        let text = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("could not serialize detect JSON: {}", e))?;
+        if json_stdout {
+            println!("{}", text);
+        } else {
+            std::fs::write(p, text)
+                .map_err(|e| format!("could not write '{}': {}", p.display(), e))?;
+            println!("Saved JSON -> {}", p.display());
+        }
     }
 
     if xlsx_out.is_some() || pdf_out.is_some() {
@@ -1279,11 +2249,15 @@ fn cmd_detect(
         };
         if let Some(p) = xlsx_out {
             export_excel_xlsx(&bundle, p).map_err(|e| e.to_string())?;
-            println!("Saved Excel report -> {}", p.display());
+            if !json_stdout {
+                println!("Saved Excel report -> {}", p.display());
+            }
         }
         if let Some(p) = pdf_out {
             export_pdf_report(&bundle, p).map_err(|e| e.to_string())?;
-            println!("Saved PDF report -> {}", p.display());
+            if !json_stdout {
+                println!("Saved PDF report -> {}", p.display());
+            }
         }
     }
     Ok(())

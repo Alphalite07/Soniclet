@@ -57,4 +57,42 @@ Executed via [`scripts/run_matlab_triton_reference.m`](../scripts/run_matlab_tri
 
 ## 5. Continuous Streaming Playback & Multi-GB Constant-RAM Verification
 - **Continuous Multi-Hour Disk Streaming (`cpal` + Web Audio):** Verified streaming **`65+` continuous seconds** of a 345 MB / 96 kHz / 30-minute coastal SoundTrap WAV through a bounded **`1.0 MiB` (`262,144` `f32`) ring buffer** with locked constant gain (zero volume pumping), `±0.15 s` overlap-halo zero-phase filtering (zero chunk-boundary clicks), and `0` dropouts (`cargo test -p soniclet-desktop`).
-- **True `O(1)` Streaming CLI & 64-Bit RF64:** `soniclet-cli ltsa` computes full 30-minute 345 MB LTSA in `1.53 s`, and 64-bit RF64 `> 4.5 GB` offset arithmetic passes without `u32` truncation (`98/98` workspace tests).
+- **True `O(1)` Streaming CLI & 64-Bit RF64:** `soniclet-cli ltsa` computes full 30-minute 345 MB LTSA in `1.53 s`, and 64-bit RF64 `> 4.5 GB` offset arithmetic passes without `u32` truncation (`108/108` workspace tests).
+
+---
+
+## 6. Exhaustive 24-Detector Multi-Scenario Audit (`24 / 24 PASS`)
+
+All **24** detector pipelines were audited end-to-end across four independent verification suites (`245.24 s` total wall-clock runtime) plus automated Playwright UI E2E testing (`6/6` viewport × theme combinations, `0` console/page/HTTP errors):
+
+- **Test A — Full-File 345 MB / 30-Min Streaming (`24/24 PASS`):** Streamed the entire anonymized **96 kHz Coastal SoundTrap Reef Recording (30 min, 345 MB)** across `119` bounded chunks from `0.00 s` to `1,798.95 s` (`1,799 s`) in strict `O(1)` RAM with `0% → 100%` live progress and instant mid-run Cancel.
+- **Test B — Positive Target Validation (`24/24 PASS`):** Every detector verified on real DCLDE / BirdNET recordings or calibrated physical targets (`≥ 1` true-positive detection, `0` errors).
+- **Test C — Negative-Control Specificity (`24/24 PASS`):** `0` false positives across all 24 detectors on `-70 dBFS` Gaussian noise, digital silence, low-sample-rate (`8 kHz`) Nyquist guards, and mono-channel guards — every zero-hit guard returns an actionable `diagnostic_note`.
+- **Test D — Deterministic Repeatability (`24/24 PASS`):** Repeated runs produce bit-for-bit identical detection counts and timestamps across all 24 detectors.
+
+| # | Detector Mode | Test A: 345 MB / 30-Min Stream (`119` chunks → `1,799 s`) | Test B: Positive Target | Test C: Negative Control (`0` FP + `diagnostic_note`) | Test D: Repeatability | Verdict |
+| :---: | :--- | :--- | :--- | :--- | :--- | :---: |
+| 01 | `bled` | `1,708` dets (`7.58 s`; early/mid/late span) | `13` dets (`birdnet_soundscape.wav`) | `0` FP (`-70 dBFS` noise floor guard) | `7` dets (identical) | **PASS** |
+| 02 | `spice` | `2,596` dets (`9.46 s`; early/mid/late span) | `286` dets (`spinner_palmyra_192k.wav`) | `0` FP (`-70 dBFS` noise floor guard) | `0` dets (identical) | **PASS** |
+| 03 | `click_classifier` | `50,000` dets (`8.89 s`; bounded cap) | `258` dets (`bottlenose_Qx_Tt_SC03.wav`) | `0` FP (`-70 dBFS` noise floor guard) | `258` dets (identical) | **PASS** |
+| 04 | `beaked` | `1,917` dets (`8.43 s`) | `4` dets (192 kHz FM sweep target) | `0` FP (Nyquist `< 25 kHz` guard) | `2` dets (identical) | **PASS** |
+| 05 | `nbhf` | `0` dets (`1.27 s`; Nyquist `< 110 kHz` note) | `16` dets (288 kHz NBHF target) | `0` FP (Nyquist `< 110 kHz` guard) | `16` dets (identical) | **PASS** |
+| 06 | `click_template` | `7,956` dets (`10.07 s`) | `11` dets (96 kHz template target) | `0` FP (`-70 dBFS` noise floor guard) | `11` dets (identical) | **PASS** |
+| 07 | `cti` | `34,693` dets (`8.91 s`) | `56` dets (96 kHz click-train target) | `0` FP (`-70 dBFS` noise floor guard) | `54` dets (identical) | **PASS** |
+| 08 | `chinese_whispers` | `1,683` dets (`9.07 s`) | `290` dets (192 kHz 2-species target) | `0` FP (`-70 dBFS` noise floor guard) | `290` dets (identical) | **PASS** |
+| 09 | `whistle` | `2,559` dets (`3.94 s`) | `5` dets (`spinner_palmyra_192k.wav`) | `0` FP (`-70 dBFS` noise floor guard) | `1` det (identical) | **PASS** |
+| 10 | `rocca` | `2,993` dets (`3.99 s`) | `5` dets (`spinner_palmyra_192k.wav`) | `0` FP (`-70 dBFS` noise floor guard) | `1` det (identical) | **PASS** |
+| 11 | `gpl` | `15` dets (`2.69 s`) | `100` dets (DCLDE 2013 NARW `900 s`) | `0` FP (silence floor guard) | `55` dets (identical) | **PASS** |
+| 12 | `airgun` | `6` dets (`5.05 s`) | `5` dets (2 kHz airgun train target) | `0` FP (`-70 dBFS` noise floor guard) | `5` dets (identical) | **PASS** |
+| 13 | `fin_whale` | `48` dets (`33.62 s`) | `1` bout (2 kHz fin whale target) | `0` FP (`-70 dBFS` noise floor guard) | `1` bout (identical) | **PASS** |
+| 14 | `ship` | `24` dets (`33.74 s`) | `1` passage (2 kHz vessel target) | `0` FP (`-70 dBFS` noise floor guard) | `1` passage (identical) | **PASS** |
+| 15 | `fish_chorus` | `463` dets (`5.19 s`) | `1` bout (4 kHz fish chorus target) | `0` FP (`-70 dBFS` noise floor guard) | `1` bout (identical) | **PASS** |
+| 16 | `sperm_ipi` | `119` dets (`23.18 s`) | `1` IPI cluster (48 kHz target) | `0` FP (`-70 dBFS` noise floor guard) | `1` cluster (identical) | **PASS** |
+| 17 | `right_whale` | `1` det (`33.76 s`) | `19` dets (DCLDE 2013 NARW `900 s`) | `0` FP (`-70 dBFS` noise floor guard) | `15` dets (identical) | **PASS** |
+| 18 | `xcorr` | `160` dets (`2.61 s`) | `184` dets (`birdnet_soundscape.wav`) | `0` FP (silence floor guard) | `37` dets (identical) | **PASS** |
+| 19 | `xcorr_blue_bcall` | `160` dets (`2.59 s`) | `24` dets (1 kHz blue B-call target) | `0` FP (silence floor guard) | `20` dets (identical) | **PASS** |
+| 20 | `xcorr_fish` | `86` dets (`2.44 s`) | `22` dets (4 kHz fish pulse target) | `0` FP (silence floor guard) | `1` det (identical) | **PASS** |
+| 21 | `bearing` | `0` dets (`1.28 s`; mono-channel note) | `6` bearings (3-ch 48 kHz array) | `0` FP (mono-channel `≥ 2 ch` guard) | `6` bearings (identical) | **PASS** |
+| 22 | `beamformer` | `0` dets (`1.27 s`; mono-channel note) | `1` beam peak (3-ch 48 kHz array) | `0` FP (mono-channel `≥ 2 ch` guard) | `1` peak (identical) | **PASS** |
+| 23 | `reef_snap` | `1,428` dets (`5.83 s`; early/mid/late span) | `6` bouts (48 kHz reef target) | `0` FP (`-70 dBFS` noise floor guard) | `6` bouts (identical) | **PASS** |
+| 24 | `vad` | `919` dets (`1.82 s`; early/mid/late span) | `141` dets (`birdnet_soundscape.wav`) | `0` FP (`-70 dBFS` noise floor guard) | `0` dets (identical) | **PASS** |

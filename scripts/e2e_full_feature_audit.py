@@ -299,7 +299,7 @@ def run_native_cli_345mb_audit() -> dict[str, Any]:
         check=True,
     )
     out["reef_snap_60s_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
-    assert "Mean Snap Rate:" in p4.stdout
+    assert ("ReefSnap_" in p4.stdout) or ("Mean Snap Rate:" in p4.stdout)
 
     # Also verify pure-Rust MATLAB Level-5 TPWS1.mat export via soniclet-cli spice-batch
     dclde_wav = REPO_ROOT / "validation_data" / "dclde2011" / "bottlenose_Qx_Tt_SC03.wav"

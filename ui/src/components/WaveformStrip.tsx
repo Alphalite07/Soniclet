@@ -116,11 +116,26 @@ export const WaveformStrip: React.FC<WaveformStripProps> = ({
       </div>
       <div
         className="flex-1 min-w-0 cursor-pointer"
+        role="button"
+        tabIndex={0}
+        aria-label="Waveform — click to seek"
+        title="Click anywhere on waveform to seek"
         onClick={(e) => {
           if (!waveform) return;
           const rect = e.currentTarget.getBoundingClientRect();
-          const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+          const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
           onSeek(waveform.tStart + frac * (waveform.tEnd - waveform.tStart));
+        }}
+        onKeyDown={(e) => {
+          if (!waveform) return;
+          const span = waveform.tEnd - waveform.tStart;
+          if (e.key === 'ArrowRight') {
+            e.preventDefault();
+            onSeek(Math.min(waveform.tEnd, playheadSec + span * 0.05));
+          } else if (e.key === 'ArrowLeft') {
+            e.preventDefault();
+            onSeek(Math.max(waveform.tStart, playheadSec - span * 0.05));
+          }
         }}
       >
         <canvas ref={canvasRef} className="w-full h-full block" />

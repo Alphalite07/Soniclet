@@ -10,7 +10,13 @@ import {
   X,
   ZoomIn,
 } from 'lucide-react';
-import type { DetectorHit, DspParams, SelectionRow, SpectrogramTile } from '../types/soniclet';
+import type {
+  DetectorHit,
+  DspParams,
+  ProgressEventPayload,
+  SelectionRow,
+  SpectrogramTile,
+} from '../types/soniclet';
 import {
   exportPublicationFigure,
   sampleColormapRgb,
@@ -30,6 +36,8 @@ interface SpectrogramCanvasProps {
   title: string;
   showMinimap?: boolean;
   showColorbar?: boolean;
+  showOverlays?: boolean;
+  activeProgress?: ProgressEventPayload | null;
   compact?: boolean;
   yAxisUnit?: 'Hz' | 'ms';
   onChangeParams: (patch: Partial<DspParams>) => void;
@@ -56,6 +64,8 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
   title,
   showMinimap = true,
   showColorbar = true,
+  showOverlays = true,
+  activeProgress = null,
   compact = false,
   yAxisUnit = 'Hz',
   onChangeParams,
@@ -74,6 +84,7 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
   const rendererRef = useRef<SpectrogramWebGL | null>(null);
   const colorbarRef = useRef<HTMLDivElement | null>(null);
   const minimapTrackRef = useRef<HTMLDivElement | null>(null);
+  const minimapCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [hover, setHover] = useState<{ x: number; y: number; t: number; f: number; db: number } | null>(null);
   const [dragBox, setDragBox] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
@@ -271,7 +282,7 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
 
   const findSelectionAtPoint = useCallback(
     (xPx: number, yPx: number, rectW: number, rectH: number): SelectionRow | null => {
-      if (rectW <= 0 || rectH <= 0 || selections.length === 0) return null;
+      if (!showOverlays || rectW <= 0 || rectH <= 0 || selections.length === 0) return null;
       const spanT = Math.max(1e-6, viewEndSec - viewStartSec);
       // Search newest first so topmost box wins
       for (let i = selections.length - 1; i >= 0; i--) {
@@ -285,7 +296,7 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
       }
       return null;
     },
-    [selections, viewStartSec, viewEndSec, freqToYNormFromTop],
+    [showOverlays, selections, viewStartSec, viewEndSec, freqToYNormFromTop],
   );
 
   // Hardware-accelerated 2D <canvas> overlay for 50,000+ selections & detector hits (zero DOM thrashing on mousemove!)
@@ -302,6 +313,8 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
     const ctx = c.getContext('2d');
     if (!ctx) return;
     ctx.clearRect(0, 0, w, h);
+
+    if (!showOverlays) return;
 
     const cs = getComputedStyle(document.documentElement);
     const colAccent = cs.getPropertyValue('--accent').trim() || '#38bdf8';
@@ -371,7 +384,57 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
         ctx.fillText(lbl, x + 3 * dpr, ly - 3 * dpr);
       }
     }
-  }, [selections, hits, selectedRowId, viewStartSec, viewEndSec, freqToYNormFromTop, tile?.cols, tile?.rows]);
+  }, [showOverlays, selections, hits, selectedRowId, viewStartSec, viewEndSec, freqToYNormFromTop, tile?.cols, tile?.rows]);
+
+  // Crisp detection tick marks on Overview Minimap (fast 2D canvas, handles 50k+ hits with zero DOM nodes)
+  useEffect(() => {
+    const c = minimapCanvasRef.current;
+    if (!c || !showMinimap || totalDurationSec <= 0) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.max(1, Math.floor(c.clientWidth * dpr));
+    const h = Math.max(1, Math.floor(c.clientHeight * dpr));
+    if (c.width !== w || c.height !== h) {
+      c.width = w;
+      c.height = h;
+    }
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, w, h);
+
+    const cs = getComputedStyle(document.documentElement);
+    const colAccent = cs.getPropertyValue('--accent').trim() || '#38bdf8';
+    const colWarn = cs.getPropertyValue('--warn').trim() || '#f59e0b';
+    const colOk = cs.getPropertyValue('--ok').trim() || '#22c55e';
+    const colErr = cs.getPropertyValue('--err').trim() || '#ef4444';
+
+    const tickW = Math.max(1.25 * dpr, 1.5);
+    if (hits.length > 0) {
+      ctx.fillStyle = colWarn;
+      ctx.globalAlpha = 0.85;
+      for (let i = 0; i < hits.length; i++) {
+        const t = hits[i].tStart;
+        const x = (t / totalDurationSec) * w;
+        ctx.fillRect(x, h * 0.15, tickW, h * 0.7);
+      }
+    }
+    if (selections.length > 0) {
+      for (let i = 0; i < selections.length; i++) {
+        const sel = selections[i];
+        const x = (sel.beginTimeSec / totalDurationSec) * w;
+        const isSel = sel.id === selectedRowId;
+        ctx.fillStyle =
+          sel.status === 'accepted' ? colOk : sel.status === 'rejected' ? colErr : colAccent;
+        ctx.globalAlpha = isSel ? 1.0 : 0.85;
+        ctx.fillRect(
+          x - (isSel ? dpr : 0),
+          isSel ? 0 : h * 0.1,
+          isSel ? Math.max(2.5 * dpr, 3) : tickW,
+          isSel ? h : h * 0.8,
+        );
+      }
+    }
+    ctx.globalAlpha = 1;
+  }, [showMinimap, totalDurationSec, hits, selections, selectedRowId]);
 
   const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
@@ -521,7 +584,7 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
           </div>
           <div
             ref={minimapTrackRef}
-            className="flex-1 h-2.5 rounded-sm bg-[var(--bg-elevated)] border border-[var(--border)] relative cursor-pointer"
+            className="flex-1 h-2.5 rounded-sm bg-[var(--bg-elevated)] border border-[var(--border)] relative cursor-pointer overflow-hidden"
             onMouseDown={(e) => {
               const rect = e.currentTarget.getBoundingClientRect();
               const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
@@ -531,8 +594,29 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
               onChangeViewRange(s, Math.min(totalDurationSec, s + span));
               setMinimapDrag('move');
             }}
-            title="Click or drag viewport box/handles to pan & zoom"
+            title="Click any detection tick or drag viewport box/handles to pan & zoom"
           >
+            {/* Detection Tick Marks Canvas */}
+            <canvas
+              ref={minimapCanvasRef}
+              className="absolute inset-0 w-full h-full pointer-events-none"
+            />
+            {/* Live Scan Sweep Indicator */}
+            {activeProgress && (
+              <>
+                <div
+                  className="absolute top-0 bottom-0 left-0 bg-[var(--accent)]/15 pointer-events-none transition-[width] duration-150 ease-out"
+                  style={{ width: `${Math.max(0, Math.min(100, activeProgress.pct))}%` }}
+                />
+                <div
+                  className="absolute top-0 bottom-0 w-0.5 bg-[var(--accent)] pointer-events-none transition-[left] duration-150 ease-out"
+                  style={{
+                    left: `${Math.max(0, Math.min(100, activeProgress.pct))}%`,
+                    boxShadow: '0 0 6px var(--accent)',
+                  }}
+                />
+              </>
+            )}
             <div
               className="absolute top-0 bottom-0 bg-[var(--accent-soft)] border-x border-[var(--accent)] cursor-grab active:cursor-grabbing"
               style={{
@@ -727,10 +811,18 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
         )}
       </div>
 
-      {/* Pixel-Exact X-Axis Ticks aligned directly beneath WebGL Canvas */}
+      {/* Pixel-Exact X-Axis Ticks aligned directly beneath WebGL Canvas (Click-to-Seek!) */}
       <div className="h-5 shrink-0 border-t border-[var(--border)] bg-[var(--bg-surface)] flex items-center">
         <div className="w-11 shrink-0" />
-        <div className="flex-1 min-w-0 relative h-full">
+        <div
+          className="flex-1 min-w-0 relative h-full cursor-pointer hover:bg-[var(--bg-hover)]/60 transition-colors"
+          title="Click time ruler to seek"
+          onClick={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+            onSeek(viewStartSec + frac * (viewEndSec - viewStartSec));
+          }}
+        >
           {xTicks.map((tk, i) => (
             <span
               key={i}

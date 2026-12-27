@@ -5,10 +5,15 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  Eraser,
+  Eye,
+  EyeOff,
   FolderOpen,
   Loader2,
   Maximize2,
   Play,
+  SkipBack,
+  SkipForward,
   Sliders,
   Sparkles,
   Trash2,
@@ -26,12 +31,25 @@ import type {
   AudioSummary,
   CalibrationState,
   DetectorHit,
+  DetectorScope,
   DspParams,
+  ProgressEventPayload,
   SelectionRow,
   SpectrogramTile,
   SubModeId,
   WaveformData,
 } from '../types/soniclet';
+
+function formatMMSS(sec: number): string {
+  const safe = Math.max(0, Math.round(sec));
+  const h = Math.floor(safe / 3600);
+  const m = Math.floor((safe % 3600) / 60);
+  const s = safe % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
 
 interface WorkspaceViewProps {
   submode: SubModeId;
@@ -49,6 +67,9 @@ interface WorkspaceViewProps {
   selectedRowId: string | null;
   hits: DetectorHit[];
   detectorBusy: boolean;
+  activeProgress: ProgressEventPayload | null;
+  showOverlays: boolean;
+  replaceDetections: boolean;
   onChangeSubmode: (m: SubModeId) => void;
   onChangeParams: (patch: Partial<DspParams>) => void;
   onChangeViewRange: (s: number, e: number) => void;
@@ -59,10 +80,23 @@ interface WorkspaceViewProps {
   onDeleteSelection: (id: string) => void;
   onUpdateSelection: (id: string, patch: Partial<SelectionRow>) => void;
   onPlaySelection: (sel: SelectionRow) => void;
+  onToggleShowOverlays: () => void;
+  onToggleReplaceDetections: () => void;
+  onClearHits: () => void;
+  onStepDetection: (dir: -1 | 1) => void;
   onRunDetector: (
     detectorMethod?: string,
     snrDb?: number,
-    opts?: { lowHz?: number; highHz?: number; fullFile?: boolean; paramsJson?: string },
+    opts?: {
+      lowHz?: number;
+      highHz?: number;
+      fullFile?: boolean;
+      scope?: DetectorScope;
+      rangeStartSec?: number;
+      rangeEndSec?: number;
+      replace?: boolean;
+      paramsJson?: string;
+    },
   ) => void;
   onCancelDetector?: () => void;
   onExportRaven: () => void;
@@ -133,6 +167,9 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   selectedRowId,
   hits,
   detectorBusy,
+  activeProgress,
+  showOverlays,
+  replaceDetections,
   onChangeSubmode,
   onChangeParams,
   onChangeViewRange,
@@ -142,6 +179,10 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   onTriageSelection,
   onDeleteSelection,
   onPlaySelection,
+  onToggleShowOverlays,
+  onToggleReplaceDetections,
+  onClearHits,
+  onStepDetection,
   onRunDetector,
   onCancelDetector,
   onExportRaven,
@@ -152,7 +193,9 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   const [detectorSnrDb, setDetectorSnrDb] = useState(6.0);
   const [detLowHz, setDetLowHz] = useState(200);
   const [detHighHz, setDetHighHz] = useState(4000);
-  const [detFullFile, setDetFullFile] = useState(false);
+  const [detScope, setDetScope] = useState<DetectorScope>('view');
+  const [rangeStartSec, setRangeStartSec] = useState(0);
+  const [rangeEndSec, setRangeEndSec] = useState(30);
   const [configDrawerOpen, setConfigDrawerOpen] = useState(false);
   const [detAdvancedParams, setDetAdvancedParams] = useState<Record<string, number | boolean | string>>(
     () => buildDefaultDetectorParams('bled'),
@@ -160,6 +203,15 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   const [multiLineRows, setMultiLineRows] = useState(3);
 
   const nyqHz = Math.max(50, (summary?.sampleRateHz ?? 48000) * 0.5);
+  const totalDur = summary?.durationSec ?? 0;
+
+  // Keep Range inputs valid when loading a new file
+  React.useEffect(() => {
+    if (totalDur > 0) {
+      setRangeStartSec(0);
+      setRangeEndSec(Number(Math.min(totalDur, Math.max(1, totalDur)).toFixed(2)));
+    }
+  }, [summary?.id, totalDur]);
 
   const applyDetectorDefaults = (id: string, nyq: number) => {
     const opt = DETECTOR_OPTIONS.find((d) => d.id === id);
@@ -179,8 +231,22 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   const activeDetOpt = DETECTOR_OPTIONS.find((d) => d.id === detectorMethod);
   const nyqWarning = Boolean(activeDetOpt?.minNyqHz && nyqHz < activeDetOpt.minNyqHz);
 
-  const totalDur = summary?.durationSec ?? 0;
   const title = summary?.name ?? 'Untitled Recording';
+
+  const triggerDetectorRun = () => {
+    const safeStart = Math.max(0, Math.min(totalDur, rangeStartSec));
+    const safeEnd = Math.max(safeStart + 0.1, Math.min(totalDur, rangeEndSec));
+    onRunDetector(detectorMethod, detectorSnrDb, {
+      lowHz: detLowHz,
+      highHz: detHighHz,
+      fullFile: detScope === 'full',
+      scope: detScope,
+      rangeStartSec: detScope === 'range' ? safeStart : undefined,
+      rangeEndSec: detScope === 'range' ? safeEnd : undefined,
+      replace: replaceDetections,
+      paramsJson: JSON.stringify(detAdvancedParams),
+    });
+  };
 
   // Compute Welch PSD profile from tile (Mean vs Unbiased Median-Welch +1.59 dB)
   const welchProfile = useMemo(() => {
@@ -295,15 +361,15 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
   return (
     <div className="flex flex-col w-full h-full min-h-0 overflow-hidden bg-[var(--bg-app)]">
-      {/* Sub-mode Tab Bar + Navigation + Detector Controls */}
-      <div className="min-h-9 shrink-0 px-2.5 py-1 border-b border-[var(--border)] bg-[var(--bg-surface)] flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-1 overflow-x-auto">
+      {/* Row 1: Sub-mode Tabs + Zoom/Pan + Analyst Stepping ([ / ]) + Overlay Eye (H) */}
+      <div className="min-h-[34px] shrink-0 px-2.5 py-1 border-b border-[var(--border)] bg-[var(--bg-surface)] flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1 overflow-x-auto min-w-0">
           {SUBMODES.map((m) => (
             <button
               key={m.id}
               type="button"
               onClick={() => onChangeSubmode(m.id)}
-              className={`px-2 py-1 rounded-sm text-[11px] font-medium whitespace-nowrap transition-colors ${
+              className={`px-2 py-0.5 rounded-sm text-[11px] font-medium whitespace-nowrap transition-colors ${
                 submode === m.id
                   ? 'bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent)]/40'
                   : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] border border-transparent'
@@ -314,7 +380,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           ))}
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+        <div className="flex items-center gap-1.5 shrink-0">
           {submode === 'multiline' && (
             <label className="flex items-center gap-1 text-[10.5px] text-[var(--text-muted)]">
               Rows
@@ -381,12 +447,57 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             </button>
           </div>
 
-          {/* Detector Selector + Auto-Clamped Band + Threshold + Scope + Run/Cancel */}
+          {/* High-Speed Analyst Detection Stepping ([ / ]) */}
+          <div className="flex items-center gap-0.5 border-r border-[var(--border)] pr-1.5">
+            <button
+              type="button"
+              disabled={selections.length === 0}
+              onClick={() => onStepDetection(-1)}
+              className="px-1.5 py-0.5 rounded-sm bg-[var(--bg-elevated)] border border-[var(--border)] hover:border-[var(--accent)] disabled:opacity-40 text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center gap-0.5"
+              title="Previous Detection ([)"
+              aria-label="Previous Detection"
+            >
+              <SkipBack className="w-3 h-3" />
+              <span className="hidden xl:inline font-mono-num">[</span>
+            </button>
+            <button
+              type="button"
+              disabled={selections.length === 0}
+              onClick={() => onStepDetection(1)}
+              className="px-1.5 py-0.5 rounded-sm bg-[var(--bg-elevated)] border border-[var(--border)] hover:border-[var(--accent)] disabled:opacity-40 text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center gap-0.5"
+              title="Next Detection (])"
+              aria-label="Next Detection"
+            >
+              <span className="hidden xl:inline font-mono-num">]</span>
+              <SkipForward className="w-3 h-3" />
+            </button>
+          </div>
+
+          {/* Show/Hide Detection Overlays Toggle (H) */}
+          <button
+            type="button"
+            onClick={onToggleShowOverlays}
+            className={`p-1 rounded-sm border transition-colors ${
+              showOverlays
+                ? 'border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--accent)] hover:border-[var(--accent)]'
+                : 'border-[var(--warn)] bg-[var(--warn-soft)] text-[var(--warn)]'
+            }`}
+            title={showOverlays ? 'Hide Detection Overlays (H)' : 'Show Detection Overlays (H)'}
+            aria-label={showOverlays ? 'Hide Detection Overlays' : 'Show Detection Overlays'}
+          >
+            {showOverlays ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+          </button>
+        </div>
+      </div>
+
+      {/* Row 2: Compact Detector & Scan Scope Control Bar */}
+      <div className="min-h-[34px] shrink-0 px-2.5 py-1 border-b border-[var(--border)] bg-[var(--bg-surface)] flex flex-wrap items-center justify-between gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
           <select
             value={detectorMethod}
             onChange={(e) => setDetectorMethod(e.target.value)}
             aria-label="Select Detector"
-            className="bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1.5 py-1 text-[11px] text-[var(--text-primary)] outline-none max-w-[165px]"
+            className="bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1.5 py-0.5 text-[11px] text-[var(--text-primary)] outline-none max-w-[165px]"
           >
             {DETECTOR_OPTIONS.map((d) => (
               <option key={d.id} value={d.id}>
@@ -394,7 +505,11 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               </option>
             ))}
           </select>
-          <div className="flex items-center gap-0.5 text-[10px] font-mono-num text-[var(--text-muted)]" title="Detector Frequency Band (Hz, auto-clamped to Nyquist)">
+
+          <div
+            className="flex items-center gap-0.5 text-[10px] font-mono-num text-[var(--text-muted)]"
+            title="Detector Frequency Band (Hz, auto-clamped to Nyquist)"
+          >
             <input
               type="number"
               min={1}
@@ -402,7 +517,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               value={detLowHz}
               onChange={(e) => setDetLowHz(Number(e.target.value))}
               aria-label="Detector Low Hz"
-              className="w-14 bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1 py-1 text-[10.5px] text-[var(--text-primary)]"
+              className="w-14 bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1 py-0.5 text-[10.5px] text-[var(--text-primary)]"
             />
             <span>–</span>
             <input
@@ -412,10 +527,11 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               value={detHighHz}
               onChange={(e) => setDetHighHz(Number(e.target.value))}
               aria-label="Detector High Hz"
-              className="w-16 bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1 py-1 text-[10.5px] text-[var(--text-primary)]"
+              className="w-15 bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1 py-0.5 text-[10.5px] text-[var(--text-primary)]"
             />
-            <span className="hidden xl:inline">Hz</span>
+            <span className="hidden 2xl:inline">Hz</span>
           </div>
+
           <input
             type="number"
             step={1}
@@ -423,22 +539,81 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             max={30}
             value={detectorSnrDb}
             onChange={(e) => setDetectorSnrDb(Number(e.target.value))}
-            title="Detector SNR / MAD Threshold"
+            title="Detector SNR / MAD Threshold (dB)"
             aria-label="Detector Threshold dB"
-            className="w-11 bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1 py-1 font-mono-num text-[11px] text-[var(--text-primary)]"
+            className="w-11 bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1 py-0.5 font-mono-num text-[10.5px] text-[var(--text-primary)]"
           />
-          <button
-            type="button"
-            onClick={() => setDetFullFile((v) => !v)}
-            title="Toggle Detector Scope: Active Window vs Full File (Chunked Streaming)"
-            className={`px-1.5 py-1 rounded-sm border text-[10.5px] font-mono-num ${
-              detFullFile
-                ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
-                : 'border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--text-muted)]'
-            }`}
+
+          {/* 3-Mode Scope Picker: View | Range | Entire File (MM:SS) */}
+          <div
+            className="inline-flex items-center p-0.5 rounded-sm bg-[var(--bg-app)] border border-[var(--border)] text-[10.5px]"
+            role="group"
+            aria-label="Detector Scan Scope"
           >
-            {detFullFile ? 'Full File' : 'Window'}
-          </button>
+            {(
+              [
+                ['view', 'View'],
+                ['range', 'Range'],
+                ['full', `Entire File (${formatMMSS(totalDur)})`],
+              ] as [DetectorScope, string][]
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setDetScope(id)}
+                className={`px-1.5 py-0.5 rounded-xs font-medium whitespace-nowrap transition-colors ${
+                  detScope === id
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {/* Inline Range Inputs when Scope === 'range' */}
+          {detScope === 'range' && (
+            <div className="flex items-center gap-1 text-[10px] font-mono-num text-[var(--text-muted)]">
+              <input
+                type="number"
+                min={0}
+                max={totalDur}
+                step="any"
+                value={Number(rangeStartSec.toFixed(1))}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (Number.isFinite(v)) {
+                    const s = Math.max(0, Math.min(totalDur, v));
+                    setRangeStartSec(s);
+                    if (rangeEndSec <= s) setRangeEndSec(Math.min(totalDur, s + 1));
+                  }
+                }}
+                aria-label="Range Start Seconds"
+                title="Range Start (s)"
+                className="w-14 bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1 py-0.5 text-[10.5px] text-[var(--text-primary)]"
+              />
+              <span>–</span>
+              <input
+                type="number"
+                min={0}
+                max={totalDur}
+                step="any"
+                value={Number(rangeEndSec.toFixed(1))}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (Number.isFinite(v)) {
+                    setRangeEndSec(Math.max(rangeStartSec + 0.1, Math.min(totalDur, v)));
+                  }
+                }}
+                aria-label="Range End Seconds"
+                title="Range End (s)"
+                className="w-14 bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1 py-0.5 text-[10.5px] text-[var(--text-primary)]"
+              />
+              <span>s</span>
+            </div>
+          )}
+
           {nyqWarning && (
             <span
               className="px-1.5 py-0.5 rounded-xs bg-[var(--warn-soft)] text-[var(--warn)] text-[10px] font-mono-num"
@@ -447,47 +622,130 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               Nyq &lt; {((activeDetOpt?.minNyqHz ?? 0) / 1000).toFixed(0)}k
             </span>
           )}
+        </div>
+
+        {/* Right Action Cluster: Replace/Append + Clear + Configure + Run/Cancel */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={onToggleReplaceDetections}
+            title={
+              replaceDetections
+                ? 'Replace Mode: Re-running a detector replaces previous detector boxes (keeps manual boxes)'
+                : 'Append Mode: New detector boxes are appended to existing boxes'
+            }
+            className={`px-1.5 py-0.5 rounded-sm border text-[10.5px] font-medium transition-colors ${
+              replaceDetections
+                ? 'border-[var(--accent)]/50 bg-[var(--accent-soft)] text-[var(--accent)]'
+                : 'border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            {replaceDetections ? 'Replace' : 'Append'}
+          </button>
+
+          <button
+            type="button"
+            disabled={hits.length === 0 && selections.length === 0}
+            onClick={onClearHits}
+            title="Clear detector hits & detector boxes"
+            className="px-1.5 py-0.5 rounded-sm bg-[var(--bg-elevated)] border border-[var(--border)] hover:border-[var(--err)] disabled:opacity-40 text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--err)] flex items-center gap-1"
+          >
+            <Eraser className="w-3 h-3" />
+            Clear
+          </button>
+
           <button
             type="button"
             onClick={() => setConfigDrawerOpen(true)}
             title="Open 2-Tier Pro Detector Configuration (Commonly-Modified + Advanced + Save/Load JSON + TPWS1.mat)"
-            className="px-2 py-1 rounded-sm bg-[var(--bg-elevated)] border border-[var(--border)] hover:border-[var(--accent)] text-[11px] text-[var(--text-primary)] flex items-center gap-1"
+            className="px-2 py-0.5 rounded-sm bg-[var(--bg-elevated)] border border-[var(--border)] hover:border-[var(--accent)] text-[11px] text-[var(--text-primary)] flex items-center gap-1"
           >
             <Sliders className="w-3 h-3 text-[var(--accent)]" />
             Configure
           </button>
+
           <button
             type="button"
             disabled={detectorBusy}
-            onClick={() =>
-              onRunDetector(detectorMethod, detectorSnrDb, {
-                lowHz: detLowHz,
-                highHz: detHighHz,
-                fullFile: detFullFile,
-                paramsJson: JSON.stringify(detAdvancedParams),
-              })
-            }
-            className="px-2.5 py-1 rounded-sm bg-[var(--accent)] text-[var(--accent-text)] disabled:opacity-50 text-[11px] font-semibold flex items-center gap-1.5"
+            onClick={triggerDetectorRun}
+            className="px-2.5 py-0.5 rounded-sm bg-[var(--accent)] text-[var(--accent-text)] disabled:opacity-50 text-[11px] font-semibold flex items-center gap-1.5"
           >
             {detectorBusy ? (
               <Loader2 className="w-3 h-3 animate-spin" />
             ) : (
               <Sparkles className="w-3 h-3" />
             )}
-            {detectorBusy ? 'Running…' : 'Run Detector'}
+            {detectorBusy ? 'Scanning…' : 'Run Detector'}
           </button>
+
           {detectorBusy && onCancelDetector && (
             <button
               type="button"
               onClick={onCancelDetector}
-              className="px-2 py-1 rounded-sm bg-[var(--err)] text-white text-[10.5px] font-semibold"
-              title="Cancel active chunked scan"
+              className="px-2 py-0.5 rounded-sm bg-[var(--err)] text-white text-[10.5px] font-semibold"
+              title="Cancel active scan (keeps partial detections)"
             >
               Cancel
             </button>
           )}
         </div>
       </div>
+
+      {/* Sleek Live Progress Bar Strip directly above the Spectrogram */}
+      {activeProgress && (
+        <div
+          role="progressbar"
+          aria-valuenow={Math.round(activeProgress.pct)}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          className="shrink-0 px-3 py-1.5 border-b border-[var(--border)] bg-[var(--bg-elevated)] flex items-center gap-3"
+        >
+          <div className="flex-1 min-w-0 space-y-1">
+            <div className="flex items-center justify-between gap-2 text-[11px] font-mono-num">
+              <span className="text-[var(--text-primary)] truncate">
+                <strong className="text-[var(--accent)]">
+                  {activeProgress.detector || activeDetOpt?.label || detectorMethod}
+                </strong>{' '}
+                (
+                {activeProgress.op === 'ltsa' || detScope === 'full'
+                  ? 'Entire File'
+                  : detScope === 'range'
+                    ? 'Range'
+                    : 'View'}
+                ) — {Math.round(activeProgress.pct)}% · {formatMMSS(activeProgress.processed_sec)} /{' '}
+                {formatMMSS(activeProgress.total_sec)}
+                {activeProgress.op !== 'ltsa'
+                  ? ` · ${activeProgress.detections_so_far.toLocaleString()} detections`
+                  : ''}
+                {activeProgress.eta_sec !== null && Number.isFinite(activeProgress.eta_sec)
+                  ? ` · ETA ${activeProgress.eta_sec.toFixed(1)} s`
+                  : ''}
+              </span>
+              {activeProgress.stage && (
+                <span className="text-[10px] text-[var(--text-muted)] shrink-0 hidden md:inline">
+                  {activeProgress.stage}
+                </span>
+              )}
+            </div>
+            <div className="w-full h-1.5 rounded-full bg-[var(--bg-app)] border border-[var(--border)] overflow-hidden">
+              <div
+                className="h-full bg-[var(--accent)] transition-[width] duration-150 ease-out"
+                style={{ width: `${Math.max(2, Math.min(100, activeProgress.pct))}%` }}
+              />
+            </div>
+          </div>
+          {onCancelDetector && (
+            <button
+              type="button"
+              onClick={onCancelDetector}
+              className="px-2.5 py-1 rounded-sm bg-[var(--err)] text-white text-[10.5px] font-semibold shrink-0 hover:opacity-90"
+              title="Cancel scan immediately (partial detections are kept)"
+            >
+              Cancel
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Mode Content */}
       <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
@@ -496,15 +754,17 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             <WaveformStrip waveform={waveform} playheadSec={playheadSec} onSeek={onSeek} height={54} />
             <div className="flex-1 min-h-0">
               <SpectrogramCanvas
-                tile={tile}
+                tile={submode === 'ltsa' ? (ltsaTile ?? tile) : tile}
                 params={params}
                 totalDurationSec={totalDur}
-                viewStartSec={viewStartSec}
-                viewEndSec={viewEndSec}
+                viewStartSec={submode === 'ltsa' ? 0 : viewStartSec}
+                viewEndSec={submode === 'ltsa' ? totalDur : viewEndSec}
                 playheadSec={playheadSec}
                 selections={selections}
                 selectedRowId={selectedRowId}
                 hits={hits}
+                showOverlays={showOverlays}
+                activeProgress={activeProgress}
                 title={`${title}${submode !== 'studio' ? ` (${submode.toUpperCase()})` : ''}`}
                 onChangeParams={onChangeParams}
                 onChangeViewRange={onChangeViewRange}
@@ -514,7 +774,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 onTriageSelection={onTriageSelection}
                 onDeleteSelection={onDeleteSelection}
                 onPlaySelection={onPlaySelection}
-                onRunQuickDetector={() => onRunDetector(detectorMethod, detectorSnrDb)}
+                onRunQuickDetector={triggerDetectorRun}
               />
             </div>
           </>
@@ -646,6 +906,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   selections={selections}
                   selectedRowId={selectedRowId}
                   hits={hits}
+                  showOverlays={showOverlays}
+                  activeProgress={activeProgress}
                   title={`${title} (LTSA)`}
                   showMinimap={false}
                   showColorbar={false}
@@ -704,6 +966,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   selections={selections}
                   selectedRowId={selectedRowId}
                   hits={hits}
+                  showOverlays={showOverlays}
+                  activeProgress={activeProgress}
                   title={`${title} (Triton Detail)`}
                   showMinimap={false}
                   compact
@@ -747,6 +1011,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   selections={selections}
                   selectedRowId={selectedRowId}
                   hits={hits}
+                  showOverlays={showOverlays}
+                  activeProgress={activeProgress}
                   title={`${title} Row ${i + 1}`}
                   showMinimap={false}
                   showColorbar={i === 0}
@@ -776,6 +1042,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   selections={selections}
                   selectedRowId={selectedRowId}
                   hits={hits}
+                  showOverlays={showOverlays}
+                  activeProgress={activeProgress}
                   title={`${title} (Raven Pro)`}
                   onChangeParams={onChangeParams}
                   onChangeViewRange={onChangeViewRange}
@@ -903,6 +1171,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 selections={selections}
                 selectedRowId={selectedRowId}
                 hits={hits}
+                showOverlays={showOverlays}
+                activeProgress={activeProgress}
                 title={`${title} (Wavelet)`}
                 onChangeParams={onChangeParams}
                 onChangeViewRange={onChangeViewRange}
@@ -930,6 +1200,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 selections={selections}
                 selectedRowId={selectedRowId}
                 hits={hits}
+                showOverlays={showOverlays}
+                activeProgress={activeProgress}
                 title={`${title} (Cepstrogram)`}
                 yAxisUnit="ms"
                 onChangeParams={onChangeParams}
@@ -947,16 +1219,18 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         detectorId={detectorMethod}
         params={detAdvancedParams}
         running={detectorBusy}
+        scope={detScope}
+        rangeStartSec={rangeStartSec}
+        rangeEndSec={rangeEndSec}
+        durationSec={totalDur}
+        onChangeScope={setDetScope}
+        onChangeRange={(s, e) => {
+          setRangeStartSec(s);
+          setRangeEndSec(e);
+        }}
         onChangeParams={setDetAdvancedParams}
         onClose={() => setConfigDrawerOpen(false)}
-        onRun={() =>
-          onRunDetector(detectorMethod, detectorSnrDb, {
-            lowHz: detLowHz,
-            highHz: detHighHz,
-            fullFile: detFullFile,
-            paramsJson: JSON.stringify(detAdvancedParams),
-          })
-        }
+        onRun={triggerDetectorRun}
         onExportTpws={() => void sonicBackend.exportTpwsMat(summary?.name)}
       />
     </div>

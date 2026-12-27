@@ -54,6 +54,12 @@ use web_time::Instant;
 
 /// Hard per-chunk frame cap (~12 MB f64) so no operation ever allocates hundreds of MB or full-file RAM.
 const MAX_SINGLE_CHUNK_FRAMES: usize = 1_500_000;
+/// High merged detection cap so multi-hour / 350 MB–10 GB+ files never truncate after a few minutes.
+const MAX_MERGED_DETECTIONS: usize = 50_000;
+/// High merged classified click cap for full-file odontocete surveys.
+const MAX_MERGED_CLASSIFIED_CLICKS: usize = 5_000;
+/// High merged bearing fix cap for multi-channel surveys.
+const MAX_MERGED_BEARINGS: usize = 4_096;
 
 #[inline]
 fn sanitize_f64(v: f64) -> f64 {
@@ -146,6 +152,20 @@ pub struct BearingPoint {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgressEventPayload {
+    pub op: String,
+    pub detector: String,
+    pub pct: f64,
+    pub processed_sec: f64,
+    pub total_sec: f64,
+    pub detections_so_far: usize,
+    pub eta_sec: Option<f64>,
+    pub stage: String,
+    pub done: bool,
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DetectorRunResponse {
     pub detections: Vec<DetectionEvent>,
     pub classified_clicks: Vec<ClassifiedClick>,
@@ -164,6 +184,16 @@ pub struct DetectorRunResponse {
     pub localization_2d: Option<Localization2D>,
     pub compute_ms: f64,
     pub summary: String,
+    #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default)]
+    pub scanned_start_sec: f64,
+    #[serde(default)]
+    pub scanned_end_sec: f64,
+    #[serde(default)]
+    pub chunks_run: usize,
+    #[serde(default)]
+    pub diagnostic_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,6 +260,47 @@ pub struct TelemetrySnapshot {
     pub diagnostics: Vec<DiagnosticEntry>,
 }
 
+/// Stateful chunk-by-chunk detector job for non-blocking WASM stepping and unified streaming.
+pub struct DetectorJobState {
+    pub method: String,
+    pub channel: usize,
+    pub low_hz: f64,
+    pub high_hz: f64,
+    pub snr_db: f64,
+    pub shrimp_veto: bool,
+    pub denoise_enabled: bool,
+    pub params_json: Option<String>,
+    pub scan_start: f64,
+    pub scan_end: f64,
+    pub total_span: f64,
+    pub max_chunk_sec: f64,
+    pub step_sec: f64,
+    pub cursor: f64,
+    pub last_scanned_end: f64,
+    pub chunks_run: usize,
+    pub total_chunks_est: usize,
+    pub done: bool,
+    pub cancelled: bool,
+    pub started_at: Instant,
+    pub merged_dets: Vec<DetectionEvent>,
+    pub merged_clicks: Vec<ClassifiedClick>,
+    pub click_waveforms: Vec<Vec<f32>>,
+    pub click_spectra_db: Vec<Vec<f32>>,
+    pub click_freqs_khz: Vec<f64>,
+    pub merged_tpws: Option<TpwsPayload>,
+    pub total_vetoed: usize,
+    pub last_sperm: Option<SpermIpiResult>,
+    pub last_fish: Option<FishChorusResult>,
+    pub last_reef: Option<ReefSnapEcology>,
+    pub merged_bearings: Vec<BearingPoint>,
+    pub last_loc: Option<Localization2D>,
+    pub last_single_summary: Option<String>,
+    pub max_signal_peak_db: f64,
+    pub max_signal_rms_db: f64,
+    pub sample_rate: f64,
+    pub num_channels: u16,
+}
+
 /// Core Soniclet session engine shared identically across WASM and Native Desktop.
 pub struct SonicletEngine {
     pub log: DiagnosticLog,
@@ -244,6 +315,7 @@ pub struct SonicletEngine {
     pub renderer: String,
     pub session_name: String,
     pub cancel_flag: Arc<AtomicBool>,
+    pub active_detector_job: Option<DetectorJobState>,
 }
 
 impl Default for SonicletEngine {
@@ -267,6 +339,7 @@ impl SonicletEngine {
             renderer: renderer.into(),
             session_name: String::new(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            active_detector_job: None,
         }
     }
 
@@ -419,6 +492,7 @@ impl SonicletEngine {
         self.pager = None;
         self.mipmap = None;
         self.similarity_index = SimilarityIndex::new();
+        self.active_detector_job = None;
         self.session_name.clear();
         self.log.info(Subsystem::System, "Closed active audio session and freed caches");
         Ok("closed".into())
@@ -1046,6 +1120,235 @@ impl SonicletEngine {
         Ok(bytes)
     }
 
+    /// Stream the ENTIRE active recording (`0.0 .. duration_sec`) in bounded `<= MAX_SINGLE_CHUNK_FRAMES`
+    /// chunks to compute a true full-file Long-Term Spectral Average (LTSA), emitting progress events,
+    /// honoring `cancel_flag`, and capping output columns to `<= 1024` for fast WebGL2 rendering.
+    pub fn compute_full_ltsa_streaming_with_progress<F: FnMut(ProgressEventPayload)>(
+        &mut self,
+        channel: usize,
+        nfft: usize,
+        tave_sec: Option<f64>,
+        mut on_progress: F,
+    ) -> Result<Vec<u8>, String> {
+        self.reset_cancel();
+        let t0 = Instant::now();
+        let (sr, duration_sec, total_frames, num_channels, repr) = {
+            let pager = self.require_pager()?;
+            let m = &pager.source.meta;
+            (
+                m.sample_rate as f64,
+                m.duration_sec,
+                m.total_frames,
+                m.num_channels,
+                m.sample_repr,
+            )
+        };
+        if total_frames < 64 {
+            return Err("Audio recording is too short for full-file LTSA".into());
+        }
+        let ch = channel.min(num_channels.saturating_sub(1) as usize);
+        let nfft_eff = nfft.clamp(64, 16_384).min(total_frames as usize);
+        let nfft_eff = if nfft_eff.is_multiple_of(2) {
+            nfft_eff
+        } else {
+            nfft_eff.saturating_sub(1).max(64)
+        };
+        let nfreq = nfft_eff / 2 + 1;
+        let min_tave = (nfft_eff as f64 / sr).max(1e-3);
+        let max_chunk_sec = (MAX_SINGLE_CHUNK_FRAMES as f64 / sr).max(min_tave * 2.0);
+        let desired_tave = match tave_sec {
+            Some(t) if t.is_finite() && t > 0.0 => t.max(min_tave),
+            _ => (duration_sec / 512.0).max(min_tave),
+        };
+        // Ensure each chunk holds at least one full tave column without exceeding MAX_SINGLE_CHUNK_FRAMES.
+        let chunk_tave = desired_tave.min((max_chunk_sec * 0.5).max(min_tave));
+        let frames_per_col = ((chunk_tave * sr).round() as u64)
+            .max(nfft_eff as u64)
+            .min(MAX_SINGLE_CHUNK_FRAMES as u64);
+        let cols_per_chunk = (MAX_SINGLE_CHUNK_FRAMES as u64 / frames_per_col).max(1);
+        let chunk_frames = (cols_per_chunk * frames_per_col) as usize;
+
+        on_progress(ProgressEventPayload {
+            op: "ltsa".into(),
+            detector: "ltsa".into(),
+            pct: 0.0,
+            processed_sec: 0.0,
+            total_sec: sanitize_f64(duration_sec),
+            detections_so_far: 0,
+            eta_sec: None,
+            stage: "Starting full-file streaming LTSA".into(),
+            done: false,
+            cancelled: false,
+        });
+
+        let mut all_cols_db: Vec<f32> = Vec::new();
+        let mut total_cols = 0usize;
+        let mut cursor = 0u64;
+        let mut cancelled = false;
+        let mut chunks_run = 0usize;
+
+        while cursor < total_frames {
+            if self.cancel_flag.load(Ordering::SeqCst) {
+                cancelled = true;
+                break;
+            }
+            let to_read = (chunk_frames as u64).min(total_frames - cursor) as usize;
+            if to_read < nfft_eff {
+                break;
+            }
+            let samples = {
+                let pager = self.require_pager()?;
+                pager
+                    .read_cached_window(ch, cursor, to_read)
+                    .map_err(|e| format!("Full-file LTSA read failed: {e}"))?
+            };
+            if samples.len() < nfft_eff {
+                break;
+            }
+            let ltsa = compute_ltsa_columns(
+                &samples,
+                sr,
+                &LtsaConfig {
+                    tave_sec: chunk_tave,
+                    nfft: nfft_eff,
+                    window: WindowKind::TritonHanning,
+                    detrend_mean: true,
+                },
+                &self.calibration,
+                repr,
+            )
+            .map_err(|e| format!("Full-file LTSA chunk failed: {e}"))?;
+            total_cols += ltsa.ntime;
+            all_cols_db.extend_from_slice(&ltsa.data_db_f32);
+            cursor = cursor.saturating_add(samples.len() as u64);
+            chunks_run += 1;
+
+            let processed_sec = (cursor as f64 / sr).min(duration_sec);
+            let done_now = cursor >= total_frames || (total_frames - cursor) < nfft_eff as u64;
+            let pct = if done_now {
+                100.0
+            } else {
+                ((processed_sec / duration_sec.max(1e-6)) * 100.0).clamp(0.0, 99.9)
+            };
+            let elapsed = t0.elapsed().as_secs_f64();
+            let eta_sec = if done_now || processed_sec <= 1e-6 || elapsed <= 1e-6 {
+                Some(0.0)
+            } else {
+                Some(sanitize_f64(
+                    (duration_sec - processed_sec).max(0.0) * (elapsed / processed_sec),
+                ))
+            };
+            on_progress(ProgressEventPayload {
+                op: "ltsa".into(),
+                detector: "ltsa".into(),
+                pct: sanitize_f64(pct),
+                processed_sec: sanitize_f64(processed_sec),
+                total_sec: sanitize_f64(duration_sec),
+                detections_so_far: total_cols,
+                eta_sec,
+                stage: format!(
+                    "LTSA chunk {} ({:.1}/{:.1} s, {} cols)",
+                    chunks_run, processed_sec, duration_sec, total_cols
+                ),
+                done: done_now,
+                cancelled: false,
+            });
+            if done_now {
+                break;
+            }
+        }
+
+        if cancelled {
+            let processed_sec = (cursor as f64 / sr).min(duration_sec);
+            let pct = ((processed_sec / duration_sec.max(1e-6)) * 100.0).clamp(0.0, 100.0);
+            on_progress(ProgressEventPayload {
+                op: "ltsa".into(),
+                detector: "ltsa".into(),
+                pct: sanitize_f64(pct),
+                processed_sec: sanitize_f64(processed_sec),
+                total_sec: sanitize_f64(duration_sec),
+                detections_so_far: total_cols,
+                eta_sec: Some(0.0),
+                stage: format!("LTSA cancelled at {:.1}/{:.1} s", processed_sec, duration_sec),
+                done: true,
+                cancelled: true,
+            });
+            if total_cols == 0 {
+                return Err("Full-file LTSA cancelled before first column".into());
+            }
+        } else if total_cols == 0 {
+            on_progress(ProgressEventPayload {
+                op: "ltsa".into(),
+                detector: "ltsa".into(),
+                pct: 100.0,
+                processed_sec: sanitize_f64(duration_sec),
+                total_sec: sanitize_f64(duration_sec),
+                detections_so_far: 0,
+                eta_sec: Some(0.0),
+                stage: "LTSA complete (0 columns)".into(),
+                done: true,
+                cancelled: false,
+            });
+            return Err("Audio recording produced 0 LTSA columns".into());
+        }
+
+        // Pool columns to <= 1024 via linear-power mean averaging for fast WebGL2 rendering
+        let target_cols = if desired_tave > chunk_tave * 1.05 {
+            ((duration_sec / desired_tave).ceil() as usize).clamp(1, 1024).min(total_cols)
+        } else {
+            total_cols.min(1024)
+        };
+        let (emit_cols, emit_data): (usize, Vec<f32>) = if total_cols > target_cols {
+            let mut pooled = vec![-120.0_f32; target_cols * nfreq];
+            for tc in 0..target_cols {
+                let c0 = (tc * total_cols) / target_cols;
+                let c1 = (((tc + 1) * total_cols) / target_cols)
+                    .max(c0 + 1)
+                    .min(total_cols);
+                let count = (c1 - c0) as f64;
+                let dst_base = tc * nfreq;
+                for r in 0..nfreq {
+                    let mut lin_sum = 0.0_f64;
+                    for c in c0..c1 {
+                        let db = all_cols_db[c * nfreq + r] as f64;
+                        if db.is_finite() {
+                            lin_sum += 10.0_f64.powf(db / 10.0);
+                        }
+                    }
+                    let mean_db = 10.0 * (lin_sum / count).max(1e-30).log10();
+                    pooled[dst_base + r] = sanitize_f32(mean_db as f32);
+                }
+            }
+            (target_cols, pooled)
+        } else {
+            (total_cols, all_cols_db)
+        };
+
+        let compute_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.last_dsp_ms = compute_ms;
+        let t_end = (cursor as f64 / sr).min(duration_sec).max(0.01);
+        Ok(Self::encode_tile_binary(
+            emit_cols,
+            nfreq,
+            0.0,
+            t_end,
+            0.0,
+            sr * 0.5,
+            compute_ms,
+            &emit_data,
+        ))
+    }
+
+    #[allow(dead_code)]
+    pub fn compute_full_ltsa_streaming(
+        &mut self,
+        channel: usize,
+        nfft: usize,
+        tave_sec: Option<f64>,
+    ) -> Result<Vec<u8>, String> {
+        self.compute_full_ltsa_streaming_with_progress(channel, nfft, tave_sec, |_| {})
+    }
+
     #[allow(dead_code)]
     pub fn clone_source_arc(&self) -> Option<Arc<UniversalAudioSource>> {
         self.pager.as_ref().map(|p| Arc::clone(&p.source))
@@ -1199,7 +1502,7 @@ impl SonicletEngine {
         shrimp_veto: bool,
         denoise_enabled: bool,
     ) -> Result<String, String> {
-        let resp = self.run_detector_single_window(
+        let (mut resp, peak_db, rms_db, sr, num_ch) = self.run_detector_single_window_with_stats(
             &method,
             channel,
             start_sec,
@@ -1211,11 +1514,582 @@ impl SonicletEngine {
             denoise_enabled,
             None,
         )?;
+        if resp.detections.is_empty() && !resp.cancelled {
+            resp.diagnostic_note = Some(Self::build_zero_detection_diagnostic(
+                &method,
+                low_hz,
+                high_hz,
+                snr_db,
+                None,
+                sr,
+                num_ch,
+                peak_db,
+                rms_db,
+                &self.calibration,
+            ));
+        }
         to_safe_json(&resp)
     }
 
-    /// Run any detector in bounded chunked streaming mode across `[start_sec, start_sec + total_span_sec]`
-    /// (O(1) RAM: <= 12 MB per chunk, 2 s overlap halo, boundary deduplication, cancellable via `cancel_flag`).
+    #[allow(clippy::too_many_arguments)]
+    fn build_zero_detection_diagnostic(
+        method: &str,
+        low_hz: f64,
+        high_hz: f64,
+        snr_db: f64,
+        params_json: Option<&str>,
+        sr: f64,
+        num_channels: u16,
+        peak_db: f64,
+        rms_db: f64,
+        calibration: &CalibrationMode,
+    ) -> String {
+        let m = method.trim().to_ascii_lowercase();
+        let nyq = sr * 0.5;
+        let lo = low_hz.clamp(1.0, (nyq * 0.95).max(2.0));
+        let hi = high_hz.clamp(lo + 1.0, (nyq * 0.99).max(lo + 1.0));
+        if m == "nbhf" && nyq < 110_000.0 {
+            return format!(
+                "NBHF Porpoise/Kogia requires Nyquist >= 110 kHz (110-150 kHz clicks), but this file has Nyquist {:.1} kHz (SR {:.0} Hz).",
+                nyq / 1000.0,
+                sr
+            );
+        }
+        if m == "beaked" && nyq < 25_000.0 {
+            return format!(
+                "Beaked Whale FM Sweep requires Nyquist >= 25 kHz (25-80 kHz clicks), but this file has Nyquist {:.1} kHz (SR {:.0} Hz).",
+                nyq / 1000.0,
+                sr
+            );
+        }
+        if matches!(m.as_str(), "bearing" | "tdoa_bearing" | "beamformer" | "localize_2d")
+            && num_channels < 2
+        {
+            return format!(
+                "{} requires >= 2 audio channels for TDOA/beamforming, but loaded file is mono (1 channel).",
+                method
+            );
+        }
+        let pval: serde_json::Value = params_json
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+        let peak_disp = sanitize_f64(peak_db);
+        let rms_disp = sanitize_f64(rms_db);
+        if rms_disp < -62.0 && peak_disp < -48.0 {
+            return format!(
+                "Signal RMS ({:.1} dBFS, peak {:.1} dBFS) is below minimum detection floor (-62.0 dBFS / peak -48.0 dBFS). Verify recording gain or signal presence.",
+                rms_disp, peak_disp
+            );
+        }
+        let quiet_hint = if peak_disp <= -110.0 {
+            " (signal is near-silent)"
+        } else {
+            ""
+        };
+        if matches!(m.as_str(), "spice" | "spice_batch" | "spice_click" | "click") {
+            let dbpp = pval
+                .get("db_pp_threshold")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+                .unwrap_or(118.0);
+            let snr_eff = pval
+                .get("snr_threshold_db")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+                .unwrap_or(snr_db.max(4.0));
+            let mode_str = match pval.get("threshold_mode").and_then(|v| v.as_str()) {
+                Some("db_pp") | Some("dbpp") => format!("dBpp >= {:.1}", dbpp),
+                Some("snr_db") | Some("snr") => format!("SNR >= {:.1} dB", snr_eff),
+                _ => {
+                    if matches!(calibration, CalibrationMode::Uncalibrated) {
+                        format!("SNR >= {:.1} dB", snr_eff)
+                    } else {
+                        format!("dBpp >= {:.1} / SNR >= {:.1} dB", dbpp, snr_eff)
+                    }
+                }
+            };
+            return format!(
+                "0 clicks exceeded threshold ({}) across [{:.0}-{:.0} Hz] (file Nyquist {:.1} kHz, signal peak ~{:.1} dBFS, RMS ~{:.1} dBFS{}). Try lowering threshold or widening frequency band.",
+                mode_str,
+                lo,
+                hi,
+                nyq / 1000.0,
+                peak_disp,
+                rms_disp,
+                quiet_hint
+            );
+        }
+        format!(
+            "0 events exceeded threshold (SNR >= {:.1} dB) across [{:.0}-{:.0} Hz] (file Nyquist {:.1} kHz, signal peak ~{:.1} dBFS, RMS ~{:.1} dBFS{}). Try lowering threshold or widening frequency band.",
+            snr_db,
+            lo,
+            hi,
+            nyq / 1000.0,
+            peak_disp,
+            rms_disp,
+            quiet_hint
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn init_detector_job(
+        &mut self,
+        method: String,
+        channel: usize,
+        start_sec: f64,
+        span_sec: f64,
+        low_hz: f64,
+        high_hz: f64,
+        snr_db: f64,
+        shrimp_veto: bool,
+        denoise_enabled: bool,
+        full_file: bool,
+        params_json: Option<String>,
+    ) -> Result<(DetectorJobState, ProgressEventPayload), String> {
+        self.reset_cancel();
+        let (sr, duration_sec, num_channels) = {
+            let p = self.require_pager()?;
+            (
+                p.source.meta.sample_rate as f64,
+                p.source.meta.duration_sec,
+                p.source.meta.num_channels,
+            )
+        };
+        let scan_start = if full_file {
+            0.0
+        } else {
+            start_sec.clamp(0.0, duration_sec)
+        };
+        let scan_end = if full_file {
+            duration_sec
+        } else {
+            (scan_start + span_sec.max(0.05)).min(duration_sec)
+        };
+        let total_span = (scan_end - scan_start).max(0.05);
+        let max_chunk_sec = (MAX_SINGLE_CHUNK_FRAMES as f64 / sr).clamp(5.0, 60.0);
+        let overlap_sec = 0.5_f64.min(max_chunk_sec * 0.15);
+        let step_sec = (max_chunk_sec - overlap_sec).max(1.0);
+        let total_chunks_est = if total_span <= max_chunk_sec + 1e-3 {
+            1
+        } else {
+            (((total_span - max_chunk_sec) / step_sec).ceil().max(0.0) as usize) + 1
+        };
+        let job = DetectorJobState {
+            method: method.clone(),
+            channel,
+            low_hz,
+            high_hz,
+            snr_db,
+            shrimp_veto,
+            denoise_enabled,
+            params_json,
+            scan_start,
+            scan_end,
+            total_span,
+            max_chunk_sec,
+            step_sec,
+            cursor: scan_start,
+            last_scanned_end: scan_start,
+            chunks_run: 0,
+            total_chunks_est,
+            done: false,
+            cancelled: false,
+            started_at: Instant::now(),
+            merged_dets: Vec::new(),
+            merged_clicks: Vec::new(),
+            click_waveforms: Vec::new(),
+            click_spectra_db: Vec::new(),
+            click_freqs_khz: Vec::new(),
+            merged_tpws: None,
+            total_vetoed: 0,
+            last_sperm: None,
+            last_fish: None,
+            last_reef: None,
+            merged_bearings: Vec::new(),
+            last_loc: None,
+            last_single_summary: None,
+            max_signal_peak_db: f64::NEG_INFINITY,
+            max_signal_rms_db: f64::NEG_INFINITY,
+            sample_rate: sr,
+            num_channels,
+        };
+        let init_ev = ProgressEventPayload {
+            op: "detector".into(),
+            detector: method,
+            pct: 0.0,
+            processed_sec: 0.0,
+            total_sec: sanitize_f64(total_span),
+            detections_so_far: 0,
+            eta_sec: None,
+            stage: format!(
+                "Starting scan ({} chunk{})",
+                total_chunks_est,
+                if total_chunks_est == 1 { "" } else { "s" }
+            ),
+            done: false,
+            cancelled: false,
+        };
+        Ok((job, init_ev))
+    }
+
+    fn step_job_once(&mut self, job: &mut DetectorJobState) -> Result<ProgressEventPayload, String> {
+        if job.done {
+            let processed_sec = (job.last_scanned_end - job.scan_start).clamp(0.0, job.total_span);
+            let pct = if job.cancelled {
+                ((processed_sec / job.total_span.max(1e-6)) * 100.0).clamp(0.0, 100.0)
+            } else {
+                100.0
+            };
+            return Ok(ProgressEventPayload {
+                op: "detector".into(),
+                detector: job.method.clone(),
+                pct: sanitize_f64(pct),
+                processed_sec: sanitize_f64(processed_sec),
+                total_sec: sanitize_f64(job.total_span),
+                detections_so_far: job.merged_dets.len(),
+                eta_sec: Some(0.0),
+                stage: if job.cancelled {
+                    "Cancelled".into()
+                } else {
+                    "Complete".into()
+                },
+                done: true,
+                cancelled: job.cancelled,
+            });
+        }
+
+        if self.cancel_flag.load(Ordering::SeqCst) {
+            job.cancelled = true;
+            job.done = true;
+            let processed_sec = (job.last_scanned_end - job.scan_start).clamp(0.0, job.total_span);
+            let pct = ((processed_sec / job.total_span.max(1e-6)) * 100.0).clamp(0.0, 100.0);
+            return Ok(ProgressEventPayload {
+                op: "detector".into(),
+                detector: job.method.clone(),
+                pct: sanitize_f64(pct),
+                processed_sec: sanitize_f64(processed_sec),
+                total_sec: sanitize_f64(job.total_span),
+                detections_so_far: job.merged_dets.len(),
+                eta_sec: Some(0.0),
+                stage: format!(
+                    "Cancelled after {} chunk{} ({} detections)",
+                    job.chunks_run,
+                    if job.chunks_run == 1 { "" } else { "s" },
+                    job.merged_dets.len()
+                ),
+                done: true,
+                cancelled: true,
+            });
+        }
+
+        let chunk_span = (job.scan_end - job.cursor).min(job.max_chunk_sec).max(0.05);
+        let chunk_end = (job.cursor + chunk_span).min(job.scan_end);
+        let is_spice = matches!(
+            job.method.trim().to_ascii_lowercase().as_str(),
+            "spice" | "spice_batch" | "spice_click" | "click"
+        );
+        let pjson = job.params_json.as_deref();
+
+        let (r, peak_db, rms_db, _, _) = self.run_detector_single_window_with_stats(
+            &job.method,
+            job.channel,
+            job.cursor,
+            chunk_span,
+            job.low_hz,
+            job.high_hz,
+            job.snr_db,
+            job.shrimp_veto,
+            job.denoise_enabled,
+            pjson,
+        )?;
+
+        if peak_db > job.max_signal_peak_db {
+            job.max_signal_peak_db = peak_db;
+        }
+        if rms_db > job.max_signal_rms_db {
+            job.max_signal_rms_db = rms_db;
+        }
+        job.chunks_run += 1;
+        job.last_scanned_end = chunk_end;
+        job.total_vetoed += r.vetoed_shrimp_count;
+        job.last_single_summary = Some(r.summary);
+
+        // Merge SPICE TPWS1.mat payload across ALL chunks with 2 ms overlap deduplication
+        if is_spice {
+            if let Some(chunk_tpws) = self.last_tpws.take() {
+                match job.merged_tpws.as_mut() {
+                    None => {
+                        job.merged_tpws = Some(chunk_tpws);
+                    }
+                    Some(acc) => {
+                        if acc.f_khz.is_empty() && !chunk_tpws.f_khz.is_empty() {
+                            acc.f_khz = chunk_tpws.f_khz;
+                        }
+                        for nm in chunk_tpws.noise_msp {
+                            if acc.noise_msp.len() < 128 {
+                                acc.noise_msp.push(nm);
+                            }
+                        }
+                        for (((mtt, mpp), msn), msp) in chunk_tpws
+                            .mtt
+                            .into_iter()
+                            .zip(chunk_tpws.mpp)
+                            .zip(chunk_tpws.msn)
+                            .zip(chunk_tpws.msp)
+                        {
+                            let dup = acc
+                                .mtt
+                                .iter()
+                                .rev()
+                                .take(256)
+                                .any(|prev| (prev[0] - mtt[0]).abs() < 0.002);
+                            if !dup && acc.mtt.len() < MAX_MERGED_DETECTIONS {
+                                acc.mtt.push(mtt);
+                                acc.mpp.push(mpp);
+                                acc.msn.push(msn);
+                                acc.msp.push(msp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Boundary deduplication across overlapping chunks
+        for d in r.detections {
+            let is_click = (d.end_sec - d.start_sec) < 0.02;
+            let is_dup = job.merged_dets.iter().rev().take(256).any(|prev| {
+                if is_click {
+                    (prev.start_sec - d.start_sec).abs() < 0.002
+                } else {
+                    prev.label == d.label
+                        && (prev.start_sec - d.start_sec).abs() < 0.15
+                        && (prev.end_sec - d.end_sec).abs() < 0.25
+                }
+            });
+            if !is_dup && job.merged_dets.len() < MAX_MERGED_DETECTIONS {
+                job.merged_dets.push(d);
+            }
+        }
+        for cc in r.classified_clicks {
+            let is_dup = job
+                .merged_clicks
+                .iter()
+                .rev()
+                .take(256)
+                .any(|prev| (prev.click.peak_time_sec - cc.click.peak_time_sec).abs() < 0.002);
+            if !is_dup && job.merged_clicks.len() < MAX_MERGED_CLASSIFIED_CLICKS {
+                job.merged_clicks.push(cc);
+            }
+        }
+        if job.click_freqs_khz.is_empty() && !r.click_freqs_khz.is_empty() {
+            job.click_freqs_khz = r.click_freqs_khz;
+        }
+        for wf in r.click_waveforms {
+            if job.click_waveforms.len() < 64 {
+                job.click_waveforms.push(wf);
+            }
+        }
+        for sp in r.click_spectra_db {
+            if job.click_spectra_db.len() < 64 {
+                job.click_spectra_db.push(sp);
+            }
+        }
+        if r.sperm_ipi.is_some() {
+            job.last_sperm = r.sperm_ipi;
+        }
+        if r.fish_chorus.is_some() {
+            job.last_fish = r.fish_chorus;
+        }
+        if r.reef_ecology.is_some() {
+            job.last_reef = r.reef_ecology;
+        }
+        for b in r.bearings_deg {
+            if job.merged_bearings.len() < MAX_MERGED_BEARINGS {
+                job.merged_bearings.push(b);
+            }
+        }
+        if r.localization_2d.is_some() {
+            job.last_loc = r.localization_2d;
+        }
+
+        if chunk_end >= job.scan_end - 1e-3 || job.cursor + job.step_sec >= job.scan_end - 1e-3 {
+            job.cursor = job.scan_end;
+            job.done = true;
+        } else {
+            job.cursor += job.step_sec;
+        }
+
+        let processed_sec = (job.last_scanned_end - job.scan_start).clamp(0.0, job.total_span);
+        let pct = if job.done {
+            100.0
+        } else {
+            ((processed_sec / job.total_span.max(1e-6)) * 100.0).clamp(0.0, 99.9)
+        };
+        let elapsed = job.started_at.elapsed().as_secs_f64();
+        let eta_sec = if job.done || processed_sec <= 1e-6 || elapsed <= 1e-6 {
+            Some(0.0)
+        } else {
+            let rem = (job.total_span - processed_sec).max(0.0);
+            Some(sanitize_f64(rem * (elapsed / processed_sec)))
+        };
+
+        Ok(ProgressEventPayload {
+            op: "detector".into(),
+            detector: job.method.clone(),
+            pct: sanitize_f64(pct),
+            processed_sec: sanitize_f64(processed_sec),
+            total_sec: sanitize_f64(job.total_span),
+            detections_so_far: job.merged_dets.len(),
+            eta_sec,
+            stage: if job.done {
+                format!(
+                    "Complete ({} chunk{}, {} detections)",
+                    job.chunks_run,
+                    if job.chunks_run == 1 { "" } else { "s" },
+                    job.merged_dets.len()
+                )
+            } else {
+                format!(
+                    "Chunk {}/{} ({:.1}/{:.1} s, {} detections)",
+                    job.chunks_run,
+                    job.total_chunks_est.max(job.chunks_run),
+                    processed_sec,
+                    job.total_span,
+                    job.merged_dets.len()
+                )
+            },
+            done: job.done,
+            cancelled: false,
+        })
+    }
+
+    fn finalize_detector_job(&mut self, job: DetectorJobState) -> DetectorRunResponse {
+        if job.merged_tpws.is_some() {
+            self.last_tpws = job.merged_tpws;
+        }
+        let compute_ms = job.started_at.elapsed().as_secs_f64() * 1000.0;
+        self.last_dsp_ms = compute_ms;
+        let scanned_end_sec = if job.chunks_run == 0 {
+            job.scan_start
+        } else {
+            job.last_scanned_end.min(job.scan_end)
+        };
+        let diagnostic_note = if job.merged_dets.is_empty() && !job.cancelled {
+            let peak_db = if job.max_signal_peak_db.is_finite() {
+                job.max_signal_peak_db
+            } else {
+                -120.0
+            };
+            let rms_db = if job.max_signal_rms_db.is_finite() {
+                job.max_signal_rms_db
+            } else {
+                -120.0
+            };
+            Some(Self::build_zero_detection_diagnostic(
+                &job.method,
+                job.low_hz,
+                job.high_hz,
+                job.snr_db,
+                job.params_json.as_deref(),
+                job.sample_rate,
+                job.num_channels,
+                peak_db,
+                rms_db,
+                &self.calibration,
+            ))
+        } else {
+            None
+        };
+        let summary = if job.chunks_run == 1 && !job.cancelled {
+            job.last_single_summary.unwrap_or_else(|| {
+                format!(
+                    "{} scan ({:.1}-{:.1}s): {} detections in {:.1} ms",
+                    job.method,
+                    job.scan_start,
+                    scanned_end_sec,
+                    job.merged_dets.len(),
+                    compute_ms
+                )
+            })
+        } else {
+            format!(
+                "{} chunked scan ({} chunks{}: {:.1}-{:.1}s): {} detections in {:.1} ms",
+                job.method,
+                job.chunks_run,
+                if job.cancelled { ", cancelled" } else { "" },
+                job.scan_start,
+                scanned_end_sec,
+                job.merged_dets.len(),
+                compute_ms
+            )
+        };
+        DetectorRunResponse {
+            detections: job.merged_dets,
+            classified_clicks: job.merged_clicks,
+            click_waveforms: job.click_waveforms,
+            click_spectra_db: job.click_spectra_db,
+            click_freqs_khz: job.click_freqs_khz,
+            vetoed_shrimp_count: job.total_vetoed,
+            sperm_ipi: job.last_sperm,
+            fish_chorus: job.last_fish,
+            reef_ecology: job.last_reef,
+            bearings_deg: job.merged_bearings,
+            localization_2d: job.last_loc,
+            compute_ms,
+            summary,
+            cancelled: job.cancelled,
+            scanned_start_sec: sanitize_f64(job.scan_start),
+            scanned_end_sec: sanitize_f64(scanned_end_sec),
+            chunks_run: job.chunks_run,
+            diagnostic_note,
+        }
+    }
+
+    /// Run any detector in bounded chunked streaming mode with live progress callbacks
+    /// (O(1) RAM: <= 12 MB per chunk, 0.5 s overlap halo, boundary deduplication, cancellable via `cancel_flag`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_detector_chunked_with_progress<F: FnMut(ProgressEventPayload)>(
+        &mut self,
+        method: String,
+        channel: usize,
+        start_sec: f64,
+        span_sec: f64,
+        low_hz: f64,
+        high_hz: f64,
+        snr_db: f64,
+        shrimp_veto: bool,
+        denoise_enabled: bool,
+        full_file: bool,
+        params_json: Option<String>,
+        mut on_progress: F,
+    ) -> Result<String, String> {
+        let (mut job, init_ev) = self.init_detector_job(
+            method,
+            channel,
+            start_sec,
+            span_sec,
+            low_hz,
+            high_hz,
+            snr_db,
+            shrimp_veto,
+            denoise_enabled,
+            full_file,
+            params_json,
+        )?;
+        on_progress(init_ev);
+
+        while !job.done {
+            let ev = self.step_job_once(&mut job)?;
+            on_progress(ev);
+        }
+
+        let resp = self.finalize_detector_job(job);
+        to_safe_json(&resp)
+    }
+
+    /// Run any detector in bounded chunked streaming mode across `[start_sec, start_sec + span_sec]`
+    /// or the entire file (`full_file = true`).
     #[allow(clippy::too_many_arguments)]
     pub fn run_detector_chunked(
         &mut self,
@@ -1231,156 +2105,126 @@ impl SonicletEngine {
         full_file: bool,
         params_json: Option<String>,
     ) -> Result<String, String> {
-        self.reset_cancel();
-        let (sr, duration_sec) = {
-            let p = self.require_pager()?;
-            (p.source.meta.sample_rate as f64, p.source.meta.duration_sec)
-        };
-        let t0_all = Instant::now();
-        let scan_start = if full_file { 0.0 } else { start_sec.clamp(0.0, duration_sec) };
-        let scan_end = if full_file {
-            duration_sec
-        } else {
-            (scan_start + span_sec.max(0.05)).min(duration_sec)
-        };
-        let total_span = (scan_end - scan_start).max(0.05);
-        let max_chunk_sec = (MAX_SINGLE_CHUNK_FRAMES as f64 / sr).clamp(5.0, 60.0);
-        let pjson = params_json.as_deref();
-
-        if total_span <= max_chunk_sec * 1.05 {
-            let resp = self.run_detector_single_window(
-                &method,
-                channel,
-                scan_start,
-                total_span,
-                low_hz,
-                high_hz,
-                snr_db,
-                shrimp_veto,
-                denoise_enabled,
-                pjson,
-            )?;
-            return to_safe_json(&resp);
-        }
-
-        let overlap_sec = 2.0_f64.min(max_chunk_sec * 0.2);
-        let step_sec = (max_chunk_sec - overlap_sec).max(1.0);
-        let mut cursor = scan_start;
-        let mut merged_dets: Vec<DetectionEvent> = Vec::new();
-        let mut merged_clicks: Vec<ClassifiedClick> = Vec::new();
-        let mut click_waveforms: Vec<Vec<f32>> = Vec::new();
-        let mut click_spectra_db: Vec<Vec<f32>> = Vec::new();
-        let mut click_freqs_khz: Vec<f64> = Vec::new();
-        let mut total_vetoed = 0usize;
-        let mut last_sperm: Option<SpermIpiResult> = None;
-        let mut last_fish: Option<FishChorusResult> = None;
-        let mut last_reef: Option<ReefSnapEcology> = None;
-        let mut merged_bearings: Vec<BearingPoint> = Vec::new();
-        let mut last_loc: Option<Localization2D> = None;
-        let mut chunks_run = 0usize;
-        let mut cancelled = false;
-
-        while cursor < scan_end - 1e-3 {
-            if self.cancel_flag.load(Ordering::SeqCst) {
-                cancelled = true;
-                break;
-            }
-            let chunk_span = (scan_end - cursor).min(max_chunk_sec);
-            let r = self.run_detector_single_window(
-                &method,
-                channel,
-                cursor,
-                chunk_span,
-                low_hz,
-                high_hz,
-                snr_db,
-                shrimp_veto,
-                denoise_enabled,
-                pjson,
-            )?;
-            chunks_run += 1;
-            total_vetoed += r.vetoed_shrimp_count;
-
-            // Boundary deduplication across overlapping chunks
-            for d in r.detections {
-                let is_dup = merged_dets.iter().rev().take(32).any(|prev| {
-                    prev.label == d.label
-                        && (prev.start_sec - d.start_sec).abs() < 0.15
-                        && (prev.end_sec - d.end_sec).abs() < 0.25
-                });
-                if !is_dup && merged_dets.len() < 1000 {
-                    merged_dets.push(d);
-                }
-            }
-            for cc in r.classified_clicks {
-                if merged_clicks.len() < 2000 {
-                    merged_clicks.push(cc);
-                }
-            }
-            if click_freqs_khz.is_empty() && !r.click_freqs_khz.is_empty() {
-                click_freqs_khz = r.click_freqs_khz;
-            }
-            for wf in r.click_waveforms {
-                if click_waveforms.len() < 64 {
-                    click_waveforms.push(wf);
-                }
-            }
-            for sp in r.click_spectra_db {
-                if click_spectra_db.len() < 64 {
-                    click_spectra_db.push(sp);
-                }
-            }
-            if r.sperm_ipi.is_some() {
-                last_sperm = r.sperm_ipi;
-            }
-            if r.fish_chorus.is_some() {
-                last_fish = r.fish_chorus;
-            }
-            if r.reef_ecology.is_some() {
-                last_reef = r.reef_ecology;
-            }
-            for b in r.bearings_deg {
-                if merged_bearings.len() < 512 {
-                    merged_bearings.push(b);
-                }
-            }
-            if r.localization_2d.is_some() {
-                last_loc = r.localization_2d;
-            }
-            cursor += step_sec;
-        }
-
-        let compute_ms = t0_all.elapsed().as_secs_f64() * 1000.0;
-        self.last_dsp_ms = compute_ms;
-        let summary = format!(
-            "{} chunked scan ({} chunks{}: {:.1}-{:.1}s): {} detections in {:.1} ms",
+        self.run_detector_chunked_with_progress(
             method,
-            chunks_run,
-            if cancelled { ", cancelled" } else { "" },
-            scan_start,
-            cursor.min(scan_end),
-            merged_dets.len(),
-            compute_ms
-        );
-        to_safe_json(&DetectorRunResponse {
-            detections: merged_dets,
-            classified_clicks: merged_clicks,
-            click_waveforms,
-            click_spectra_db,
-            click_freqs_khz,
-            vetoed_shrimp_count: total_vetoed,
-            sperm_ipi: last_sperm,
-            fish_chorus: last_fish,
-            reef_ecology: last_reef,
-            bearings_deg: merged_bearings,
-            localization_2d: last_loc,
-            compute_ms,
-            summary,
-        })
+            channel,
+            start_sec,
+            span_sec,
+            low_hz,
+            high_hz,
+            snr_db,
+            shrimp_veto,
+            denoise_enabled,
+            full_file,
+            params_json,
+            |_| {},
+        )
+    }
+
+    /// Initialize a stateful chunk-by-chunk detector job (ideal for non-blocking WASM UI loops).
+    /// Returns the initial `ProgressEventPayload` JSON (`pct = 0.0`).
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub fn start_detector_job(
+        &mut self,
+        method: String,
+        channel: usize,
+        start_sec: f64,
+        span_sec: f64,
+        low_hz: f64,
+        high_hz: f64,
+        snr_db: f64,
+        shrimp_veto: bool,
+        denoise_enabled: bool,
+        full_file: bool,
+        params_json: Option<String>,
+    ) -> Result<String, String> {
+        let (job, init_ev) = self.init_detector_job(
+            method,
+            channel,
+            start_sec,
+            span_sec,
+            low_hz,
+            high_hz,
+            snr_db,
+            shrimp_veto,
+            denoise_enabled,
+            full_file,
+            params_json,
+        )?;
+        self.active_detector_job = Some(job);
+        to_safe_json(&init_ev)
+    }
+
+    /// Execute one bounded chunk of the active detector job and return `ProgressEventPayload` JSON.
+    #[allow(dead_code)]
+    pub fn step_detector_chunk(&mut self) -> Result<String, String> {
+        let mut job = self
+            .active_detector_job
+            .take()
+            .ok_or_else(|| "No active detector job to step".to_string())?;
+        let res = self.step_job_once(&mut job);
+        self.active_detector_job = Some(job);
+        let ev = res?;
+        to_safe_json(&ev)
+    }
+
+    /// Cancel the active detector job cleanly, preserving all partial detections found so far.
+    #[allow(dead_code)]
+    pub fn cancel_detector_job(&mut self) -> Result<String, String> {
+        self.cancel_active_operation();
+        let Some(job) = self.active_detector_job.as_mut() else {
+            let idle_ev = ProgressEventPayload {
+                op: "detector".into(),
+                detector: String::new(),
+                pct: 0.0,
+                processed_sec: 0.0,
+                total_sec: 0.0,
+                detections_so_far: 0,
+                eta_sec: None,
+                stage: "Cancelled".into(),
+                done: true,
+                cancelled: true,
+            };
+            return to_safe_json(&idle_ev);
+        };
+        job.cancelled = true;
+        job.done = true;
+        let processed_sec = (job.last_scanned_end - job.scan_start).clamp(0.0, job.total_span);
+        let pct = ((processed_sec / job.total_span.max(1e-6)) * 100.0).clamp(0.0, 100.0);
+        let ev = ProgressEventPayload {
+            op: "detector".into(),
+            detector: job.method.clone(),
+            pct: sanitize_f64(pct),
+            processed_sec: sanitize_f64(processed_sec),
+            total_sec: sanitize_f64(job.total_span),
+            detections_so_far: job.merged_dets.len(),
+            eta_sec: Some(0.0),
+            stage: format!(
+                "Cancelled after {} chunk{} ({} detections)",
+                job.chunks_run,
+                if job.chunks_run == 1 { "" } else { "s" },
+                job.merged_dets.len()
+            ),
+            done: true,
+            cancelled: true,
+        };
+        to_safe_json(&ev)
+    }
+
+    /// Consume the active detector job and return the final `DetectorRunResponse` JSON
+    /// (including all partial detections if cancelled).
+    #[allow(dead_code)]
+    pub fn finish_detector_job(&mut self) -> Result<String, String> {
+        let job = self
+            .active_detector_job
+            .take()
+            .ok_or_else(|| "No active detector job to finish".to_string())?;
+        let resp = self.finalize_detector_job(job);
+        to_safe_json(&resp)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_detector_single_window(
+    fn run_detector_single_window_with_stats(
         &mut self,
         method: &str,
         channel: usize,
@@ -1392,7 +2236,7 @@ impl SonicletEngine {
         shrimp_veto: bool,
         denoise_enabled: bool,
         params_json: Option<&str>,
-    ) -> Result<DetectorRunResponse, String> {
+    ) -> Result<(DetectorRunResponse, f64, f64, f64, u16), String> {
         let t0 = Instant::now();
         let pval: serde_json::Value = params_json
             .and_then(|s| serde_json::from_str(s).ok())
@@ -1449,6 +2293,30 @@ impl SonicletEngine {
         let hi = high_hz.clamp(lo + 1.0, (nyq * 0.99).max(lo + 1.0));
         let dur_sec = (samples.len() as f64 / sr).max(0.01);
 
+        // Compute signal peak & RMS dBFS for zero-detection diagnostic telemetry (O(N), zero extra I/O)
+        let fs_scale = match repr {
+            SampleRepresentation::RawAdcCounts { bits_per_sample } => {
+                (1u64 << bits_per_sample.saturating_sub(1).min(31)) as f64
+            }
+            SampleRepresentation::NormalizedFullScale => 1.0,
+        };
+        let mut peak_abs = 0.0_f64;
+        let mut sum_sq = 0.0_f64;
+        for &s in &samples {
+            let a = s.abs();
+            if a > peak_abs {
+                peak_abs = a;
+            }
+            sum_sq += s * s;
+        }
+        let rms = if !samples.is_empty() {
+            (sum_sq / samples.len() as f64).sqrt()
+        } else {
+            0.0
+        };
+        let sig_peak_db = 20.0 * (peak_abs / fs_scale).max(1e-6).log10();
+        let sig_rms_db = 20.0 * (rms / fs_scale).max(1e-6).log10();
+
         let mut detections: Vec<DetectionEvent> = Vec::new();
         let mut classified_clicks: Vec<ClassifiedClick> = Vec::new();
         let mut click_waveforms: Vec<Vec<f32>> = Vec::new();
@@ -1475,7 +2343,35 @@ impl SonicletEngine {
         };
 
         let m = method.trim().to_ascii_lowercase();
-        let summary = match m.as_str() {
+        let below_noise_floor = sig_rms_db < -62.0 && sig_peak_db < -48.0;
+        let is_scale_invariant_detector = matches!(
+            m.as_str(),
+            "click_classifier"
+                | "pamguard_click"
+                | "beaked"
+                | "nbhf"
+                | "click_template"
+                | "cti"
+                | "click_train"
+                | "chinese_whispers"
+                | "cw_cluster"
+                | "whistle"
+                | "whistle_moan"
+                | "rocca"
+                | "fin_whale"
+                | "fin"
+                | "sperm_ipi"
+                | "sperm"
+        );
+        let summary = if below_noise_floor && is_scale_invariant_detector {
+            format!(
+                "{} skipped quiet window: signal RMS ({:.1} dBFS, peak {:.1} dBFS) below minimum detection floor (-62.0 dBFS)",
+                method,
+                sanitize_f64(sig_rms_db),
+                sanitize_f64(sig_peak_db)
+            )
+        } else {
+            match m.as_str() {
             "bled" => {
                 let spec = compute_spectrogram(&samples, sr, &spec_cfg, &self.calibration, repr)
                     .map_err(|e| format!("BLED spectrogram failed: {e}"))?;
@@ -1607,19 +2503,19 @@ impl SonicletEngine {
                     0
                 };
 
-                // Emit top-250 highest-RLpp clicks to Selection Table while TPWS1.mat holds ALL clicks
+                // Emit up to 5000 highest-RLpp clicks per chunk while TPWS1.mat holds ALL clicks
                 let mut sorted_idx: Vec<usize> = (0..bout.clicks.len()).collect();
                 sorted_idx.sort_by(|&a, &b| {
                     bout.clicks[b]
                         .pp_signal_db
                         .total_cmp(&bout.clicks[a].pp_signal_db)
                 });
-                for &idx in sorted_idx.iter().take(250) {
+                for &idx in sorted_idx.iter().take(5_000) {
                     detections.push(bout.clicks[idx].event.clone());
                 }
                 detections.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
-                if classified_clicks.len() > 2000 {
-                    classified_clicks.truncate(2000);
+                if classified_clicks.len() > MAX_MERGED_CLASSIFIED_CLICKS {
+                    classified_clicks.truncate(MAX_MERGED_CLASSIFIED_CLICKS);
                 }
                 format!(
                     "SPICE v1.0 detected {} clicks ({} LR regions, {} clipped, {} post-pruned, {} trains, {} CW clusters; plotted {})",
@@ -1681,7 +2577,7 @@ impl SonicletEngine {
                             .snr_db
                             .total_cmp(&a.click.event.snr_db)
                     });
-                    for cc in matched.into_iter().take(250) {
+                    for cc in matched.into_iter().take(5_000) {
                         detections.push(DetectionEvent {
                             start_sec: (cc.click.peak_time_sec - 0.002).max(0.0),
                             end_sec: cc.click.peak_time_sec + 0.002,
@@ -1703,8 +2599,8 @@ impl SonicletEngine {
                         });
                     }
                     detections.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
-                    if classified_clicks.len() > 2000 {
-                        classified_clicks.truncate(2000);
+                    if classified_clicks.len() > MAX_MERGED_CLASSIFIED_CLICKS {
+                        classified_clicks.truncate(MAX_MERGED_CLASSIFIED_CLICKS);
                     }
                     format!(
                         "PAMGuard {} matched {}/{} clicks ({} CTI trains, {} CW clusters)",
@@ -1748,7 +2644,7 @@ impl SonicletEngine {
                         let corr = match_click_waveform_template(&wf, &tpl);
                         if corr >= min_corr {
                             matched += 1;
-                            if detections.len() < 250 {
+                            if detections.len() < 5_000 {
                                 detections.push(DetectionEvent {
                                     start_sec: (cc.click.peak_time_sec - 0.002).max(0.0),
                                     end_sec: cc.click.peak_time_sec + 0.002,
@@ -2215,7 +3111,7 @@ impl SonicletEngine {
                                 confidence: b.correlation_peak,
                                 label: "TDOA".into(),
                             });
-                            if detections.len() < 40 && b.correlation_peak >= 0.15 {
+                            if detections.len() < 2_000 && b.correlation_peak >= 0.15 {
                                 detections.push(DetectionEvent {
                                     start_sec: t_rel,
                                     end_sec: t_rel + (step as f64 / sr),
@@ -2267,7 +3163,7 @@ impl SonicletEngine {
                     .zip(eco.snaps_per_min_series.iter())
                     .enumerate()
                 {
-                    if rate > 0.0 && detections.len() < 24 {
+                    if rate > 0.0 && detections.len() < 2_000 {
                         detections.push(DetectionEvent {
                             start_sec: ts,
                             end_sec: (ts + win_sec).min(dur_sec),
@@ -2474,10 +3370,11 @@ impl SonicletEngine {
             other => {
                 return Err(format!("Unknown detector method '{other}'"));
             }
+            }
         };
 
         // Extract aligned click waveforms & spectra for DetEdit QA when clicks were detected
-        if !classified_clicks.is_empty() {
+        if !classified_clicks.is_empty() && click_waveforms.is_empty() {
             let max_clicks = classified_clicks.len().min(64);
             let half_win = ((0.0005 * sr).round() as usize).clamp(16, 128);
             let win_n = half_win * 2;
@@ -2532,21 +3429,32 @@ impl SonicletEngine {
         let compute_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_dsp_ms = compute_ms;
 
-        Ok(DetectorRunResponse {
-            detections,
-            classified_clicks,
-            click_waveforms,
-            click_spectra_db,
-            click_freqs_khz,
-            vetoed_shrimp_count,
-            sperm_ipi,
-            fish_chorus,
-            reef_ecology,
-            bearings_deg,
-            localization_2d,
-            compute_ms,
-            summary,
-        })
+        Ok((
+            DetectorRunResponse {
+                detections,
+                classified_clicks,
+                click_waveforms,
+                click_spectra_db,
+                click_freqs_khz,
+                vetoed_shrimp_count,
+                sperm_ipi,
+                fish_chorus,
+                reef_ecology,
+                bearings_deg,
+                localization_2d,
+                compute_ms,
+                summary,
+                cancelled: false,
+                scanned_start_sec: sanitize_f64(t_offset),
+                scanned_end_sec: sanitize_f64(t_offset + dur_sec),
+                chunks_run: 1,
+                diagnostic_note: None,
+            },
+            sig_peak_db,
+            sig_rms_db,
+            sr,
+            num_ch,
+        ))
     }
 
     pub fn compute_selection_metrics(
@@ -3527,5 +4435,345 @@ mod tests {
 
         let pdf = eng.export_certificate_pdf_bytes();
         assert!(pdf.starts_with(b"%PDF-1.4"));
+    }
+
+    fn synth_burst_wav_bytes(sr: u32, dur_sec: f64, burst_times_sec: &[f64], freq_hz: f64) -> Vec<u8> {
+        let n = (sr as f64 * dur_sec).round() as usize;
+        let data_bytes = (n * 2) as u32;
+        let mut out = Vec::with_capacity(44 + data_bytes as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&sr.to_le_bytes());
+        out.extend_from_slice(&(sr * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+        let mut rng: u64 = 12345;
+        for i in 0..n {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let noise = ((rng >> 33) as f64 / (u32::MAX as f64) - 0.5) * 0.01;
+            let t = i as f64 / sr as f64;
+            let in_burst = burst_times_sec.iter().any(|&bt| t >= bt && t <= bt + 0.5);
+            let sig = if in_burst {
+                0.5 * (2.0 * std::f64::consts::PI * freq_hz * t).sin()
+            } else {
+                0.0
+            };
+            let q = ((noise + sig).clamp(-1.0, 1.0) * 30_000.0).round() as i16;
+            out.extend_from_slice(&q.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn detector_job_stepper_matches_chunked_and_emits_monotonic_progress() {
+        // 120 kHz * 18 s = 2.16M frames -> forces >= 2 chunks (> MAX_SINGLE_CHUNK_FRAMES = 1.5M)
+        let sr = 120_000u32;
+        let wav = synth_burst_wav_bytes(sr, 18.0, &[2.0, 15.0], 2000.0);
+        let mut eng = SonicletEngine::new("test");
+        eng.open_audio_bytes("multi_chunk.wav".into(), wav).unwrap();
+
+        let mut progress_events: Vec<ProgressEventPayload> = Vec::new();
+        let chunked_json = eng
+            .run_detector_chunked_with_progress(
+                "bled".into(),
+                0,
+                0.0,
+                18.0,
+                1000.0,
+                4000.0,
+                8.0,
+                false,
+                false,
+                true,
+                None,
+                |ev| progress_events.push(ev),
+            )
+            .unwrap();
+        let chunked_resp: DetectorRunResponse = serde_json::from_str(&chunked_json).unwrap();
+        assert!(chunked_resp.chunks_run >= 2, "Expected >= 2 chunks, got {}", chunked_resp.chunks_run);
+        assert!(!chunked_resp.cancelled);
+        assert!(!chunked_resp.detections.is_empty());
+        assert!((chunked_resp.scanned_start_sec - 0.0).abs() < 1e-3);
+        assert!((chunked_resp.scanned_end_sec - 18.0).abs() < 0.1);
+
+        // Verify monotonic 0% -> 100% progress from callback
+        assert!(progress_events.len() >= 3);
+        assert_eq!(progress_events.first().unwrap().pct, 0.0);
+        assert!(progress_events.last().unwrap().done);
+        assert_eq!(progress_events.last().unwrap().pct, 100.0);
+        for w in progress_events.windows(2) {
+            assert!(w[1].pct >= w[0].pct, "Progress pct must be monotonic: {} -> {}", w[0].pct, w[1].pct);
+        }
+
+        // Now run via stateful WASM stepper: start -> step* -> finish
+        let init_json = eng
+            .start_detector_job(
+                "bled".into(),
+                0,
+                0.0,
+                18.0,
+                1000.0,
+                4000.0,
+                8.0,
+                false,
+                false,
+                true,
+                None,
+            )
+            .unwrap();
+        let init_ev: ProgressEventPayload = serde_json::from_str(&init_json).unwrap();
+        assert_eq!(init_ev.pct, 0.0);
+        assert!(!init_ev.done);
+
+        let mut stepper_events = vec![init_ev];
+        loop {
+            let ev_json = eng.step_detector_chunk().unwrap();
+            let ev: ProgressEventPayload = serde_json::from_str(&ev_json).unwrap();
+            let done = ev.done;
+            stepper_events.push(ev);
+            if done {
+                break;
+            }
+        }
+        for w in stepper_events.windows(2) {
+            assert!(w[1].pct >= w[0].pct);
+        }
+        assert_eq!(stepper_events.last().unwrap().pct, 100.0);
+
+        let fin_json = eng.finish_detector_job().unwrap();
+        let fin_resp: DetectorRunResponse = serde_json::from_str(&fin_json).unwrap();
+        assert_eq!(fin_resp.chunks_run, chunked_resp.chunks_run);
+        assert_eq!(fin_resp.detections.len(), chunked_resp.detections.len());
+        for (a, b) in fin_resp.detections.iter().zip(chunked_resp.detections.iter()) {
+            assert!((a.start_sec - b.start_sec).abs() < 1e-6);
+            assert!((a.end_sec - b.end_sec).abs() < 1e-6);
+            assert_eq!(a.label, b.label);
+        }
+    }
+
+    #[test]
+    fn detector_job_mid_cancel_preserves_partial_detections() {
+        // 120 kHz * 18 s -> 2 chunks; burst in chunk 1 at 2.0 s and chunk 2 at 15.0 s
+        let sr = 120_000u32;
+        let wav = synth_burst_wav_bytes(sr, 18.0, &[2.0, 15.0], 2000.0);
+        let mut eng = SonicletEngine::new("test");
+        eng.open_audio_bytes("cancel_test.wav".into(), wav).unwrap();
+
+        let _ = eng
+            .start_detector_job(
+                "bled".into(),
+                0,
+                0.0,
+                18.0,
+                1000.0,
+                4000.0,
+                8.0,
+                false,
+                false,
+                true,
+                None,
+            )
+            .unwrap();
+        // Step 1 chunk (covers 0..12.5 s -> detects the 2.0 s burst)
+        let ev1: ProgressEventPayload =
+            serde_json::from_str(&eng.step_detector_chunk().unwrap()).unwrap();
+        assert!(!ev1.done);
+        assert!(ev1.detections_so_far >= 1);
+
+        // Cancel mid-job
+        let cancel_ev: ProgressEventPayload =
+            serde_json::from_str(&eng.cancel_detector_job().unwrap()).unwrap();
+        assert!(cancel_ev.cancelled);
+        assert!(cancel_ev.done);
+
+        // Finish and verify partial detections are preserved
+        let fin: DetectorRunResponse =
+            serde_json::from_str(&eng.finish_detector_job().unwrap()).unwrap();
+        assert!(fin.cancelled);
+        assert_eq!(fin.chunks_run, 1);
+        assert!(!fin.detections.is_empty(), "Partial detections from chunk 1 must be preserved");
+        assert!(fin.scanned_end_sec < 18.0);
+    }
+
+    #[test]
+    fn zero_detections_populates_diagnostic_note() {
+        let mut eng = SonicletEngine::new("test");
+        // 16 kHz mono file (Nyquist = 8 kHz)
+        let wav = synth_wav_bytes(16_000, 1.0, 1000.0);
+        eng.open_audio_bytes("mono_16k.wav".into(), wav).unwrap();
+
+        // 1. Nyquist violation on NBHF
+        let nbhf_json = eng
+            .run_detector_chunked(
+                "nbhf".into(),
+                0,
+                0.0,
+                1.0,
+                110_000.0,
+                150_000.0,
+                6.0,
+                false,
+                false,
+                true,
+                None,
+            )
+            .unwrap();
+        let nbhf: DetectorRunResponse = serde_json::from_str(&nbhf_json).unwrap();
+        assert!(nbhf.detections.is_empty());
+        let note = nbhf.diagnostic_note.expect("diagnostic_note must be populated");
+        assert!(note.contains("Nyquist"), "Expected Nyquist explanation, got: {note}");
+
+        // 2. Mono file on Stereo TDOA Bearing
+        let brg_json = eng
+            .run_detector_chunked(
+                "bearing".into(),
+                0,
+                0.0,
+                1.0,
+                500.0,
+                4000.0,
+                6.0,
+                false,
+                false,
+                true,
+                None,
+            )
+            .unwrap();
+        let brg: DetectorRunResponse = serde_json::from_str(&brg_json).unwrap();
+        assert!(brg.detections.is_empty());
+        let note_brg = brg.diagnostic_note.expect("diagnostic_note must be populated");
+        assert!(note_brg.contains("2 audio channels") || note_brg.contains("mono"));
+
+        // 3. Impossible SNR threshold on BLED
+        let bled_json = eng
+            .run_detector_chunked(
+                "bled".into(),
+                0,
+                0.0,
+                1.0,
+                500.0,
+                4000.0,
+                99.0,
+                false,
+                false,
+                true,
+                None,
+            )
+            .unwrap();
+        let bled: DetectorRunResponse = serde_json::from_str(&bled_json).unwrap();
+        assert!(bled.detections.is_empty());
+        let note_bled = bled.diagnostic_note.expect("diagnostic_note must be populated");
+        assert!(note_bled.contains("0 events exceeded threshold"));
+    }
+
+    #[test]
+    fn full_ltsa_streaming_emits_progress_and_valid_tile() {
+        let mut eng = SonicletEngine::new("test");
+        let wav = synth_wav_bytes(16_000, 3.0, 1000.0);
+        eng.open_audio_bytes("ltsa_test.wav".into(), wav).unwrap();
+        let mut evs = Vec::new();
+        let tile = eng
+            .compute_full_ltsa_streaming_with_progress(0, 512, Some(0.25), |ev| evs.push(ev))
+            .unwrap();
+        assert!(tile.len() > 48);
+        let cols = u32::from_le_bytes(tile[0..4].try_into().unwrap()) as usize;
+        let rows = u32::from_le_bytes(tile[4..8].try_into().unwrap()) as usize;
+        assert!(cols > 0 && cols <= 1024);
+        assert_eq!(rows, 257);
+        assert_eq!(tile.len(), 48 + cols * rows * 4);
+        assert!(!evs.is_empty());
+        assert_eq!(evs.first().unwrap().op, "ltsa");
+        assert!(evs.last().unwrap().done);
+    }
+
+    #[test]
+    fn negative_control_quiet_noise_and_idle_cancel_regression() {
+        // Idle cancel must return clean cancelled payload with op == "detector" (never Err)
+        let mut eng = SonicletEngine::new("test");
+        let idle_ev: ProgressEventPayload =
+            serde_json::from_str(&eng.cancel_detector_job().unwrap()).unwrap();
+        assert_eq!(idle_ev.op, "detector");
+        assert!(idle_ev.cancelled);
+        assert!(idle_ev.done);
+
+        // 2 s of -70 dBFS stationary white noise at 96 kHz (RMS ~ 3.16e-4 FS -> ~10 counts in 16-bit)
+        let sr = 96_000u32;
+        let n = (sr * 2) as usize;
+        let data_bytes = (n * 2) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..n {
+            // Simple Box-Muller-like sum of 4 uniforms -> approx Gaussian with std ~ 0.000316 (-70 dBFS)
+            let mut s = 0.0_f64;
+            for _ in 0..4 {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                s += (rng >> 33) as f64 / (u32::MAX as f64) - 0.5;
+            }
+            let sample = (s * 0.000316 * 32768.0).round().clamp(-60.0, 60.0) as i16;
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+        eng.open_audio_bytes("neg_ctrl_minus70dbfs.wav".into(), wav)
+            .unwrap();
+
+        for method in [
+            "click_classifier",
+            "cti",
+            "chinese_whispers",
+            "click_template",
+            "sperm_ipi",
+            "whistle",
+            "rocca",
+            "fin_whale",
+        ] {
+            let mut ops = Vec::new();
+            let json = eng
+                .run_detector_chunked_with_progress(
+                    method.into(),
+                    0,
+                    0.0,
+                    2.0,
+                    500.0,
+                    40_000.0,
+                    6.0,
+                    false,
+                    false,
+                    true,
+                    None,
+                    |ev| ops.push(ev.op),
+                )
+                .unwrap();
+            assert!(ops.iter().all(|o| o == "detector"));
+            let resp: DetectorRunResponse = serde_json::from_str(&json).unwrap();
+            assert!(
+                resp.detections.is_empty(),
+                "Detector '{method}' produced {} false positives on -70 dBFS noise",
+                resp.detections.len()
+            );
+            let note = resp
+                .diagnostic_note
+                .expect("diagnostic_note must be populated on -70 dBFS noise");
+            assert!(
+                note.contains("-62.0 dBFS"),
+                "Expected floor explanation for '{method}', got: {note}"
+            );
+        }
     }
 }

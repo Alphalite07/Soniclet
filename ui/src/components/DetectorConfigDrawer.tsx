@@ -16,12 +16,30 @@ import {
   getDetectorSchema,
   type DetectorParamField,
 } from '../data/detectorSchemas';
+import type { DetectorScope } from '../types/soniclet';
+
+function formatDurationMMSS(sec: number): string {
+  const safe = Math.max(0, Math.round(sec));
+  const h = Math.floor(safe / 3600);
+  const m = Math.floor((safe % 3600) / 60);
+  const s = safe % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
 
 interface DetectorConfigDrawerProps {
   open: boolean;
   detectorId: string;
   params: Record<string, number | boolean | string>;
   running: boolean;
+  scope?: DetectorScope;
+  rangeStartSec?: number;
+  rangeEndSec?: number;
+  durationSec?: number;
+  onChangeScope?: (scope: DetectorScope) => void;
+  onChangeRange?: (startSec: number, endSec: number) => void;
   onChangeParams: (next: Record<string, number | boolean | string>) => void;
   onClose: () => void;
   onRun: () => void;
@@ -33,6 +51,12 @@ export const DetectorConfigDrawer: React.FC<DetectorConfigDrawerProps> = ({
   detectorId,
   params,
   running,
+  scope = 'view',
+  rangeStartSec = 0,
+  rangeEndSec = 30,
+  durationSec = 0,
+  onChangeScope,
+  onChangeRange,
   onChangeParams,
   onClose,
   onRun,
@@ -235,6 +259,78 @@ export const DetectorConfigDrawer: React.FC<DetectorConfigDrawerProps> = ({
 
         {/* Scrollable 2-Tier Config Body */}
         <div className="flex-1 overflow-y-auto p-4 space-y-4">
+          {/* Mirrored 3-Mode Scan Scope Picker */}
+          {onChangeScope && (
+            <div className="p-3 rounded-md bg-[var(--bg-app)] border border-[var(--border)] space-y-2">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                Scan Scope
+              </div>
+              <div className="grid grid-cols-3 gap-1 p-0.5 rounded-sm bg-[var(--bg-surface)] border border-[var(--border)]">
+                {(
+                  [
+                    ['view', 'View'],
+                    ['range', 'Range'],
+                    ['full', `Entire File (${formatDurationMMSS(durationSec)})`],
+                  ] as [DetectorScope, string][]
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => onChangeScope(id)}
+                    className={`px-1.5 py-1 rounded-xs text-[10.5px] font-medium truncate transition-colors ${
+                      scope === id
+                        ? 'bg-[var(--accent)] text-[var(--accent-text)] font-semibold'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                    }`}
+                    title={label}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {scope === 'range' && onChangeRange && (
+                <div className="grid grid-cols-2 gap-2 pt-0.5">
+                  <label className="block space-y-0.5 text-[10.5px]">
+                    <span className="text-[var(--text-muted)]">Start (s)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={Math.max(0, durationSec)}
+                      step="any"
+                      value={Number(rangeStartSec.toFixed(2))}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) {
+                          const clamped = Math.max(0, Math.min(durationSec, v));
+                          onChangeRange(clamped, Math.max(clamped + 0.1, rangeEndSec));
+                        }
+                      }}
+                      className="w-full px-2 py-1 rounded-xs bg-[var(--bg-elevated)] border border-[var(--border)] text-[11px] font-mono-num text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                    />
+                  </label>
+                  <label className="block space-y-0.5 text-[10.5px]">
+                    <span className="text-[var(--text-muted)]">End (s)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={Math.max(0, durationSec)}
+                      step="any"
+                      value={Number(rangeEndSec.toFixed(2))}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) {
+                          const clamped = Math.max(rangeStartSec + 0.1, Math.min(durationSec, v));
+                          onChangeRange(rangeStartSec, clamped);
+                        }
+                      }}
+                      className="w-full px-2 py-1 rounded-xs bg-[var(--bg-elevated)] border border-[var(--border)] text-[11px] font-mono-num text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                    />
+                  </label>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Tier 1: Commonly-Modified */}
           <div className="p-3 rounded-md bg-[var(--bg-app)] border border-[var(--border)] space-y-2.5">
             <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--accent)]">

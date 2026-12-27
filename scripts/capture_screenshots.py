@@ -90,15 +90,15 @@ def _run_flowchart(page):
 
 
 def _run_ai_pca_and_train(page):
-    # First run BLED detector on the loaded Workspace so real selections exist
+    # First run VAD detector on the loaded avian chorus so real selections exist
     det_sel = page.locator("select[aria-label='Select Detector']").first
     if det_sel.count() > 0:
-        det_sel.select_option(value="bled")
+        det_sel.select_option(value="vad")
         time.sleep(0.3)
     run_btn = page.get_by_role("button", name="Run Detector")
     if run_btn.count() > 0:
         run_btn.first.click()
-        time.sleep(2.0)
+        time.sleep(2.2)
     # Navigate to AI Studio via left activity rail
     ai_nav = page.locator("button[title*='AI Studio']").first
     if ai_nav.count() > 0:

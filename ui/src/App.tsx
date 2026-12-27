@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   AlertCircle,
+  ArrowRightToLine,
   AudioWaveform,
   BookOpen,
   Brain,
@@ -38,10 +39,12 @@ import type {
   AudioSummary,
   CalibrationState,
   DetectorHit,
+  DetectorScope,
   DiagnosticEntry,
   DspParams,
   HubTabId,
   PopoutSyncPayload,
+  ProgressEventPayload,
   SelectionRow,
   SelfTestReport,
   SpeciesPreset,
@@ -185,9 +188,20 @@ export const App: React.FC = () => {
   const [playheadSec, setPlayheadSec] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
+  const [followPlayhead, setFollowPlayhead] = useState(true);
   const [detectorBusy, setDetectorBusy] = useState(false);
+  const [activeProgress, setActiveProgress] = useState<ProgressEventPayload | null>(null);
+  const [showOverlays, setShowOverlays] = useState(true);
+  const [replaceDetections, setReplaceDetections] = useState(true);
   const [toastBanner, setToastBanner] = useState<{ kind: 'ok' | 'info' | 'warn'; text: string } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+
+  const viewRangeRef = useRef({ start: 0, end: 6 });
+  viewRangeRef.current = { start: viewStartSec, end: viewEndSec };
+  const followPlayheadRef = useRef(followPlayhead);
+  followPlayheadRef.current = followPlayhead;
+  const summaryRef = useRef(summary);
+  summaryRef.current = summary;
 
   // Selections with bounded Undo / Redo history (auto-restored across reload!)
   const [selections, setSelections] = useState<SelectionRow[]>(() =>
@@ -222,6 +236,7 @@ export const App: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const workspaceInputRef = useRef<HTMLInputElement | null>(null);
   const autoRangeFileIdRef = useRef<string | null>(null);
+  const ltsaCacheKeyRef = useRef<string | null>(null);
 
   const logDiag = useCallback(
     (message: string, level: DiagnosticEntry['level'] = 'info', source = 'Studio') => {
@@ -380,6 +395,8 @@ export const App: React.FC = () => {
       setIsPlaying(false);
       setIsPaused(false);
       setHits([]);
+      setLtsaTile(null);
+      ltsaCacheKeyRef.current = null;
       autoRangeFileIdRef.current = s.id;
       setErrorBanner(null);
       if (switchView) setView('workspace');
@@ -397,6 +414,7 @@ export const App: React.FC = () => {
     setActiveChannel(0);
     setTile(null);
     setLtsaTile(null);
+    ltsaCacheKeyRef.current = null;
     setWaveform(null);
     setHits([]);
     setIsPlaying(false);
@@ -623,7 +641,56 @@ export const App: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Recompute spectrogram tile, optional LTSA tile (for Triton 4-Panel), & waveform
+  // Dedicated cached full-file LTSA streaming effect (decoupled from viewStartSec/viewEndSec!)
+  useEffect(() => {
+    if (!summary || (submode !== 'triton' && submode !== 'ltsa')) return;
+    const cacheKey = `${summary.id}|${summary.name}|${activeChannel}|${params.nfft}|${calVersion}`;
+    if (ltsaCacheKeyRef.current === cacheKey) return;
+
+    let cancelled = false;
+    setActiveProgress({
+      op: 'ltsa',
+      detector: 'Full-File LTSA',
+      pct: 0,
+      processed_sec: 0,
+      total_sec: summary.durationSec,
+      detections_so_far: 0,
+      eta_sec: null,
+      stage: 'Streaming LTSA…',
+      done: false,
+    });
+
+    void sonicBackend
+      .computeFullLtsaStreaming(activeChannel, params.nfft, undefined, (ev) => {
+        if (!cancelled) setActiveProgress(ev);
+      })
+      .then((nextLtsa) => {
+        if (cancelled) return;
+        ltsaCacheKeyRef.current = cacheKey;
+        setLtsaTile(nextLtsa);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          logDiag(
+            `Full-file LTSA failed: ${err instanceof Error ? err.message : String(err)}`,
+            'error',
+            'LTSA',
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setActiveProgress((prev) => (prev?.op === 'ltsa' ? null : prev));
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      setActiveProgress((prev) => (prev?.op === 'ltsa' ? null : prev));
+    };
+  }, [summary, activeChannel, params.nfft, calVersion, submode, logDiag]);
+
+  // Recompute viewport spectrogram tile & waveform (never re-streams full-file LTSA on pan/zoom!)
   useEffect(() => {
     if (!summary) return;
     let cancelled = false;
@@ -632,33 +699,25 @@ export const App: React.FC = () => {
         ? 'wavelet'
         : submode === 'cepstrogram'
           ? 'cepstrogram'
-          : submode === 'ltsa'
-            ? 'ltsa'
-            : submode === 'mel'
-              ? 'mel'
-              : 'stft';
+          : submode === 'mel'
+            ? 'mel'
+            : 'stft';
 
-    const jobs: [
-      Promise<SpectrogramTile>,
-      Promise<WaveformData>,
-      Promise<SpectrogramTile | null>,
-    ] = [
-      sonicBackend.computeSpectrogramTile(activeChannel, viewStartSec, viewEndSec, params, dspMode),
+    const jobs: [Promise<SpectrogramTile | null>, Promise<WaveformData>] = [
+      submode === 'ltsa'
+        ? Promise.resolve(null)
+        : sonicBackend.computeSpectrogramTile(activeChannel, viewStartSec, viewEndSec, params, dspMode),
       sonicBackend.getWaveformAsync(activeChannel, viewStartSec, viewEndSec, 600),
-      submode === 'triton'
-        ? sonicBackend.computeSpectrogramTile(activeChannel, 0, summary.durationSec, params, 'ltsa')
-        : Promise.resolve(null),
     ];
 
     void Promise.all(jobs)
-      .then(async ([nextTile, nextWaveform, nextLtsa]) => {
+      .then(async ([nextTile, nextWaveform]) => {
         if (cancelled) return;
-        setTile(nextTile);
+        if (nextTile) setTile(nextTile);
         setWaveform(nextWaveform);
-        if (nextLtsa) setLtsaTile(nextLtsa);
 
         // Auto-calibrate minDb / maxDb from 5th and 99th percentiles once per newly loaded file
-        if (autoRangeFileIdRef.current === summary.id && nextTile.data.length > 0) {
+        if (autoRangeFileIdRef.current === summary.id && nextTile && nextTile.data.length > 0) {
           autoRangeFileIdRef.current = null;
           const stride = Math.max(1, Math.floor(nextTile.data.length / 4096));
           const sampleVals: number[] = [];
@@ -680,7 +739,7 @@ export const App: React.FC = () => {
         if (!cancelled) {
           setTelemetry((t) => ({
             ...t,
-            dspMs: Number(nextTile.computeMs.toFixed(1)),
+            dspMs: nextTile ? Number(nextTile.computeMs.toFixed(1)) : t.dspMs,
             cacheUsedMb: snap ? Number(snap.cache_used_mb.toFixed(1)) : t.cacheUsedMb,
             cacheLimitMb: snap ? snap.total_budget_mb : ramLimitMb,
           }));
@@ -716,7 +775,7 @@ export const App: React.FC = () => {
     logDiag,
   ]);
 
-  // Playhead animation loop
+  // Playhead animation loop + Follow Playhead auto-paging
   useEffect(() => {
     if (!isPlaying) return;
     let raf = 0;
@@ -727,6 +786,25 @@ export const App: React.FC = () => {
         return;
       }
       setPlayheadSec(pos);
+      const curSummary = summaryRef.current;
+      if (followPlayheadRef.current && curSummary && curSummary.durationSec > 0) {
+        const { start: curStart, end: curEnd } = viewRangeRef.current;
+        const span = Math.max(0.25, curEnd - curStart);
+        const dur = curSummary.durationSec;
+        if (pos >= curEnd - 0.05 * span && curEnd < dur - 0.01) {
+          const nextStart = Math.max(0, Math.min(dur - span, pos - 0.05 * span));
+          const nextEnd = Math.min(dur, nextStart + span);
+          viewRangeRef.current = { start: nextStart, end: nextEnd };
+          setViewStartSec(nextStart);
+          setViewEndSec(nextEnd);
+        } else if (pos < curStart) {
+          const nextStart = Math.max(0, Math.min(dur - span, pos));
+          const nextEnd = Math.min(dur, nextStart + span);
+          viewRangeRef.current = { start: nextStart, end: nextEnd };
+          setViewStartSec(nextStart);
+          setViewEndSec(nextEnd);
+        }
+      }
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
@@ -813,18 +891,63 @@ export const App: React.FC = () => {
     (
       detectorMethod?: string,
       snrDb = 6.0,
-      opts?: { lowHz?: number; highHz?: number; fullFile?: boolean; paramsJson?: string },
+      opts?: {
+        lowHz?: number;
+        highHz?: number;
+        fullFile?: boolean;
+        scope?: DetectorScope;
+        rangeStartSec?: number;
+        rangeEndSec?: number;
+        replace?: boolean;
+        paramsJson?: string;
+      },
     ) => {
       if (!summary) {
         setErrorBanner({ source: 'Detector', message: 'Load an audio file before running a detector.' });
         return;
       }
       const det = detectorMethod ?? activeSpecies?.recommended_detector ?? 'WhistleMoan + ROCCA';
+      const scope: DetectorScope = opts?.scope ?? (opts?.fullFile ? 'full' : 'view');
+      const fullFile = scope === 'full';
+      const scanStart =
+        scope === 'full'
+          ? 0
+          : scope === 'range'
+            ? Math.max(0, Math.min(summary.durationSec, opts?.rangeStartSec ?? viewStartSec))
+            : viewStartSec;
+      const scanEnd =
+        scope === 'full'
+          ? summary.durationSec
+          : scope === 'range'
+            ? Math.max(scanStart + 0.1, Math.min(summary.durationSec, opts?.rangeEndSec ?? viewEndSec))
+            : viewEndSec;
+      const shouldReplace = opts?.replace ?? replaceDetections;
+
       setDetectorBusy(true);
+      setActiveProgress({
+        op: 'detector',
+        detector: det,
+        pct: 0,
+        processed_sec: 0,
+        total_sec: Math.max(0.1, scanEnd - scanStart),
+        detections_so_far: 0,
+        eta_sec: null,
+        stage: 'Scanning…',
+        done: false,
+      });
+
       void sonicBackend
-        .runDetectorsAsync(det, activeChannel, viewStartSec, viewEndSec, params, snrDb, opts)
+        .runDetectorsAsync(det, activeChannel, scanStart, scanEnd, params, snrDb, {
+          lowHz: opts?.lowHz,
+          highHz: opts?.highHz,
+          fullFile,
+          paramsJson: opts?.paramsJson,
+          onProgress: (ev) => {
+            setActiveProgress(ev);
+          },
+        })
         .then((res) => {
-          setHits(res.hits);
+          setHits((prev) => (shouldReplace ? res.hits : [...prev, ...res.hits]));
           const asRows: SelectionRow[] = res.hits.map((h) => ({
             id: h.id,
             beginTimeSec: Number(h.tStart.toFixed(3)),
@@ -843,25 +966,93 @@ export const App: React.FC = () => {
             channel: activeChannel,
             notes: h.notes ?? '',
           }));
-          if (asRows.length > 0) {
-            pushSelectionHistory([...selections, ...asRows]);
+
+          const baseSelections = shouldReplace
+            ? selections.filter((s) => s.source !== 'detector')
+            : selections;
+          if (asRows.length > 0 || (shouldReplace && baseSelections.length !== selections.length)) {
+            pushSelectionHistory([...baseSelections, ...asRows]);
+          }
+
+          if (res.cancelled) {
+            const msg = `Scan cancelled — kept ${res.hits.length.toLocaleString()} partial detections (${res.computeMs.toFixed(0)} ms)`;
+            showToast(msg, 'info');
+            logDiag(msg, 'warn', 'Detector');
+          } else if (asRows.length > 0) {
             showToast(`${res.summary} (${res.computeMs.toFixed(1)} ms)`, 'ok');
+            logDiag(`${res.summary} [${res.computeMs.toFixed(1)} ms]`, 'info', 'Detector');
+          } else if (res.diagnosticNote) {
+            showToast(`0 detections — ${res.diagnosticNote}`, 'warn');
+            logDiag(`0 detections: ${res.diagnosticNote} [${res.computeMs.toFixed(1)} ms]`, 'warn', 'Detector');
           } else {
             showToast(
               `${res.summary} (${res.computeMs.toFixed(1)} ms) — try lowering threshold or widening band`,
               'warn',
             );
+            logDiag(`${res.summary} [${res.computeMs.toFixed(1)} ms]`, 'info', 'Detector');
           }
-          logDiag(`${res.summary} [${res.computeMs.toFixed(1)} ms]`, 'info', 'Detector');
         })
         .catch((err) => {
           logDiag(`Detector failed: ${err instanceof Error ? err.message : String(err)}`, 'error', 'Detector');
         })
         .finally(() => {
           setDetectorBusy(false);
+          setActiveProgress(null);
         });
     },
-    [summary, activeSpecies, activeChannel, viewStartSec, viewEndSec, params, pushSelectionHistory, selections, logDiag, showToast],
+    [
+      summary,
+      activeSpecies,
+      activeChannel,
+      viewStartSec,
+      viewEndSec,
+      params,
+      replaceDetections,
+      pushSelectionHistory,
+      selections,
+      logDiag,
+      showToast,
+    ],
+  );
+
+  const handleClearHits = useCallback(() => {
+    setHits([]);
+    const hasDetectorRows = selections.some((s) => s.source === 'detector');
+    if (hasDetectorRows) {
+      const remaining = selections.filter((s) => s.source !== 'detector');
+      pushSelectionHistory(remaining);
+      if (selectedRowId && !remaining.some((s) => s.id === selectedRowId)) {
+        setSelectedRowId(null);
+      }
+    }
+    showToast('Cleared detector hits and overlays.', 'info');
+  }, [selections, selectedRowId, pushSelectionHistory, showToast]);
+
+  const handleStepDetection = useCallback(
+    (dir: -1 | 1) => {
+      if (!summary || selections.length === 0) return;
+      const ordered = [...selections].sort((a, b) => a.beginTimeSec - b.beginTimeSec);
+      const curIdx = selectedRowId ? ordered.findIndex((s) => s.id === selectedRowId) : -1;
+      const nextIdx =
+        curIdx === -1
+          ? dir === 1
+            ? 0
+            : ordered.length - 1
+          : (curIdx + dir + ordered.length) % ordered.length;
+      const target = ordered[nextIdx];
+      if (!target) return;
+      setSelectedRowId(target.id);
+      const detDur = Math.max(0.05, target.endTimeSec - target.beginTimeSec);
+      const curSpan = Math.max(0.5, viewEndSec - viewStartSec);
+      const span = Math.min(summary.durationSec, Math.max(curSpan, detDur * 2.5));
+      const mid = (target.beginTimeSec + target.endTimeSec) * 0.5;
+      const nextStart = Math.max(0, Math.min(summary.durationSec - span, mid - span * 0.5));
+      const nextEnd = Math.min(summary.durationSec, nextStart + span);
+      setViewStartSec(nextStart);
+      setViewEndSec(nextEnd);
+      setPlayheadSec(target.beginTimeSec);
+    },
+    [summary, selections, selectedRowId, viewStartSec, viewEndSec],
   );
 
   const handleAddSelection = useCallback(
@@ -1043,6 +1234,21 @@ export const App: React.FC = () => {
       if (e.code === 'Space' && view === 'workspace') {
         e.preventDefault();
         togglePlay();
+      } else if (e.key === '[' && view === 'workspace') {
+        e.preventDefault();
+        handleStepDetection(-1);
+      } else if (e.key === ']' && view === 'workspace') {
+        e.preventDefault();
+        handleStepDetection(1);
+      } else if ((e.key === 'h' || e.key === 'H') && !e.ctrlKey && !e.metaKey && view === 'workspace') {
+        e.preventDefault();
+        setShowOverlays((v) => !v);
+      } else if (e.key === 'Enter' && view === 'workspace' && selectedRowId) {
+        const sel = selections.find((s) => s.id === selectedRowId);
+        if (sel) {
+          e.preventDefault();
+          handlePlayRange(sel.beginTimeSec, sel.endTimeSec);
+        }
       } else if ((e.key === 'b' || e.key === 'B') && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         setParams((p) => ({ ...p, bypassFilters: !p.bypassFilters }));
@@ -1074,6 +1280,8 @@ export const App: React.FC = () => {
     handleRedo,
     togglePlay,
     triggerOpenFile,
+    handleStepDetection,
+    handlePlayRange,
     view,
     selectedRowId,
     selections,
@@ -1431,6 +1639,21 @@ export const App: React.FC = () => {
           >
             <Repeat className="w-3.5 h-3.5" />
           </button>
+          <button
+            type="button"
+            onClick={() => setFollowPlayhead((v) => !v)}
+            disabled={!summary}
+            className={`px-1.5 py-1 rounded-sm border disabled:opacity-40 text-[10.5px] font-medium flex items-center gap-1 transition-colors ${
+              followPlayhead
+                ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                : 'border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+            }`}
+            title="Follow Playhead: Auto-page spectrogram & waveform during playback"
+            aria-label="Follow Playhead"
+          >
+            <ArrowRightToLine className="w-3 h-3" />
+            <span className="hidden md:inline">Follow</span>
+          </button>
 
           <select
             value={params.playbackSpeed}
@@ -1755,6 +1978,9 @@ export const App: React.FC = () => {
                 selectedRowId={selectedRowId}
                 hits={hits}
                 detectorBusy={detectorBusy}
+                activeProgress={activeProgress}
+                showOverlays={showOverlays}
+                replaceDetections={replaceDetections}
                 onChangeSubmode={setSubmode}
                 onChangeParams={(patch) => setParams((p) => ({ ...p, ...patch }))}
                 onChangeViewRange={(s, e) => {
@@ -1766,7 +1992,7 @@ export const App: React.FC = () => {
                   if (isPlaying && summary) {
                     sonicBackend.startPlayback(
                       sec,
-                      viewEndSec,
+                      summary.durationSec,
                       activeChannel,
                       params,
                       params.loopPlayback,
@@ -1788,6 +2014,10 @@ export const App: React.FC = () => {
                 }}
                 onUpdateSelection={handleUpdateSelection}
                 onPlaySelection={(sel) => handlePlayRange(sel.beginTimeSec, sel.endTimeSec)}
+                onToggleShowOverlays={() => setShowOverlays((v) => !v)}
+                onToggleReplaceDetections={() => setReplaceDetections((v) => !v)}
+                onClearHits={handleClearHits}
+                onStepDetection={handleStepDetection}
                 onRunDetector={handleRunDetector}
                 onCancelDetector={() => void sonicBackend.cancelActiveOperation()}
                 onExportRaven={() => void sonicBackend.exportSelections('raven_tsv', selections)}

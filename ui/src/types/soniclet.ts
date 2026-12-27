@@ -191,6 +191,21 @@ export interface Localization2DInfo {
   iterations: number;
 }
 
+export type DetectorScope = 'view' | 'range' | 'full';
+
+export interface ProgressEventPayload {
+  op: 'detector' | 'detect' | 'ltsa' | 'flowchart' | 'soundscape' | 'batch';
+  detector: string;
+  pct: number;
+  processed_sec: number;
+  total_sec: number;
+  detections_so_far: number;
+  eta_sec: number | null;
+  stage: string;
+  done?: boolean;
+  cancelled?: boolean;
+}
+
 export interface DetectorRunOutput {
   hits: DetectorHit[];
   clicks: ClickQaItem[];
@@ -202,6 +217,11 @@ export interface DetectorRunOutput {
   reefEcology?: ReefSnapEcology;
   computeMs: number;
   summary: string;
+  cancelled?: boolean;
+  scannedStartSec?: number;
+  scannedEndSec?: number;
+  chunksRun?: number;
+  diagnosticNote?: string | null;
 }
 
 export interface SpeciesPreset {

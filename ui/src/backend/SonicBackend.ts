@@ -12,6 +12,7 @@ import type {
   HubTabId,
   LiveFrameData,
   Localization2DInfo,
+  ProgressEventPayload,
   ReefSnapEcology,
   ReferenceItem,
   RustFlowGraph,
@@ -221,6 +222,11 @@ interface RustDetectorRunResponse {
   } | null;
   compute_ms: number;
   summary: string;
+  cancelled?: boolean;
+  scanned_start_sec?: number;
+  scanned_end_sec?: number;
+  chunks_run?: number;
+  diagnostic_note?: string | null;
 }
 
 interface RustSoundscapeDielResponse {
@@ -457,6 +463,23 @@ interface WasmEngineHandle {
     full_file: boolean,
     params_json?: string,
   ) => string;
+  start_detector_job?: (
+    method: string,
+    channel: number,
+    start_sec: number,
+    span_sec: number,
+    low_hz: number,
+    high_hz: number,
+    snr_db: number,
+    shrimp_veto: boolean,
+    denoise_enabled: boolean,
+    full_file: boolean,
+    params_json?: string,
+  ) => string;
+  step_detector_chunk?: () => string;
+  finish_detector_job?: () => string;
+  cancel_detector_job?: () => void;
+  compute_full_ltsa_streaming?: (channel: number, nfft: number, tave_sec?: number) => Uint8Array;
   export_tpws_mat_bytes?: () => Uint8Array;
   cancel_active_operation: () => void;
   decimate_audio_wav_bytes: (channel: number, factor: number) => Uint8Array;
@@ -556,11 +579,52 @@ export class SonicBackend {
   private lastPlayParams: DspParams | null = null;
   private lastOnEnded?: () => void;
   private tauriPlayTimer: number | null = null;
+  private progressListeners = new Set<(ev: ProgressEventPayload) => void>();
+  private tauriProgressListening = false;
+  private tauriProgressPromise: Promise<void> | null = null;
 
   constructor() {
     this.isTauri =
       typeof window !== 'undefined' &&
       Boolean((window as unknown as Record<string, unknown>).__TAURI_INTERNALS__);
+  }
+
+  private emitProgress(ev: ProgressEventPayload): void {
+    for (const cb of this.progressListeners) {
+      try {
+        cb(ev);
+      } catch (err) {
+        console.error('[Soniclet:ProgressListener]', err);
+      }
+    }
+  }
+
+  private ensureTauriProgressSubscription(): void {
+    if (!this.isTauri || this.tauriProgressListening || this.tauriProgressPromise) return;
+    this.tauriProgressPromise = (async () => {
+      try {
+        const { listen } = await import('@tauri-apps/api/event');
+        await listen<ProgressEventPayload>('soniclet-progress', (event) => {
+          if (event.payload) {
+            this.emitProgress(event.payload);
+          }
+        });
+        this.tauriProgressListening = true;
+      } catch (err) {
+        this.tauriProgressPromise = null;
+        this.reportError('ProgressEvent', err);
+      }
+    })();
+  }
+
+  public onProgress(cb: (ev: ProgressEventPayload) => void): () => void {
+    this.progressListeners.add(cb);
+    if (this.isTauri) {
+      this.ensureTauriProgressSubscription();
+    }
+    return () => {
+      this.progressListeners.delete(cb);
+    };
   }
 
   public get engineMode(): 'tauri' | 'wasm' | 'web-dsp' {
@@ -1237,6 +1301,59 @@ export class SonicBackend {
     }
   }
 
+  public async computeFullLtsaStreaming(
+    channel: number,
+    nfft: number,
+    taveSec?: number,
+    onProgress?: (ev: ProgressEventPayload) => void,
+  ): Promise<SpectrogramTile> {
+    const unsub = onProgress
+      ? this.onProgress((ev) => {
+          if (ev.op === 'ltsa') onProgress(ev);
+        })
+      : null;
+    try {
+      let raw: ArrayBuffer | Uint8Array | number[];
+      if (this.isTauri) {
+        try {
+          raw = await this.invokeTauri<ArrayBuffer | Uint8Array | number[]>(
+            'compute_full_ltsa_streaming',
+            {
+              channel,
+              nfft,
+              taveSec: taveSec ?? null,
+            },
+          );
+        } catch {
+          const spanSec = Math.max(0.05, this.summary?.durationSec ?? 30);
+          raw = await this.invokeTauri<ArrayBuffer | Uint8Array | number[]>(
+            'compute_transform_tile',
+            {
+              kind: 'ltsa',
+              channel,
+              startSec: 0,
+              spanSec,
+              nfft,
+            },
+          );
+        }
+      } else {
+        const wasm = this.requireWasm();
+        if (typeof wasm.compute_full_ltsa_streaming === 'function') {
+          raw = wasm.compute_full_ltsa_streaming(channel, nfft, taveSec);
+        } else {
+          const spanSec = Math.max(0.05, this.summary?.durationSec ?? 30);
+          raw = wasm.compute_transform_tile('ltsa', channel, 0, spanSec, nfft);
+        }
+      }
+      return decodeBinaryTile(toAlignedArrayBuffer(raw));
+    } catch (err) {
+      throw this.reportError('LTSA', err);
+    } finally {
+      unsub?.();
+    }
+  }
+
   public async runDetectorsAsync(
     detectorLabel: string,
     channel: number,
@@ -1244,7 +1361,14 @@ export class SonicBackend {
     tEnd: number,
     params: DspParams,
     snrDb = 6.0,
-    opts?: { lowHz?: number; highHz?: number; fullFile?: boolean; paramsJson?: string },
+    opts?: {
+      lowHz?: number;
+      highHz?: number;
+      fullFile?: boolean;
+      paramsJson?: string;
+      onProgress?: (ev: ProgressEventPayload) => void;
+    },
+    onProgressArg?: (ev: ProgressEventPayload) => void,
   ): Promise<DetectorRunOutput> {
     const method = mapDetectorMethodName(detectorLabel);
     const spanSec = Math.max(0.1, tEnd - tStart);
@@ -1255,23 +1379,39 @@ export class SonicBackend {
     const highHz = Math.max(lowHz + 5, Math.min(nyq * 0.99, reqHigh));
     const fullFile = Boolean(opts?.fullFile);
     const paramsJson = opts?.paramsJson;
+    const onProgress = onProgressArg ?? opts?.onProgress;
+
+    const unsubProgress = onProgress
+      ? this.onProgress((ev) => {
+          if (ev.op === 'detector' || ev.op === 'detect') onProgress(ev);
+        })
+      : null;
 
     try {
-      const raw = this.isTauri
-        ? await this.invokeTauri<string>('run_detector_chunked', {
-            method,
-            channel,
-            startSec: tStart,
-            spanSec,
-            lowHz,
-            highHz,
-            snrDb,
-            shrimpVeto: params.shrimpVetoEnabled,
-            denoiseEnabled: params.denoiseEnabled,
-            fullFile,
-            paramsJson: paramsJson ?? null,
-          })
-        : this.requireWasm().run_detector_chunked(
+      let raw: string;
+      if (this.isTauri) {
+        this.ensureTauriProgressSubscription();
+        raw = await this.invokeTauri<string>('run_detector_chunked', {
+          method,
+          channel,
+          startSec: tStart,
+          spanSec,
+          lowHz,
+          highHz,
+          snrDb,
+          shrimpVeto: params.shrimpVetoEnabled,
+          denoiseEnabled: params.denoiseEnabled,
+          fullFile,
+          paramsJson: paramsJson ?? null,
+        });
+      } else {
+        const wasm = this.requireWasm();
+        if (
+          typeof wasm.start_detector_job === 'function' &&
+          typeof wasm.step_detector_chunk === 'function' &&
+          typeof wasm.finish_detector_job === 'function'
+        ) {
+          const startRaw = wasm.start_detector_job(
             method,
             channel,
             tStart,
@@ -1284,6 +1424,49 @@ export class SonicBackend {
             fullFile,
             paramsJson,
           );
+          let ev: ProgressEventPayload = {
+            op: 'detector',
+            detector: detectorLabel,
+            pct: 0,
+            processed_sec: 0,
+            total_sec: fullFile ? (this.summary?.durationSec ?? spanSec) : spanSec,
+            detections_so_far: 0,
+            eta_sec: null,
+            stage: 'Starting scan…',
+            done: false,
+          };
+          try {
+            const parsedStart = JSON.parse(startRaw) as Partial<ProgressEventPayload>;
+            if (parsedStart && typeof parsedStart.pct === 'number') {
+              ev = { ...ev, ...parsedStart };
+            }
+          } catch {
+            // Non-JSON status string from start_detector_job is fine
+          }
+          this.emitProgress(ev);
+          while (!ev.done) {
+            await new Promise((r) => setTimeout(r, 0));
+            const stepRaw = wasm.step_detector_chunk();
+            ev = JSON.parse(stepRaw) as ProgressEventPayload;
+            this.emitProgress(ev);
+          }
+          raw = wasm.finish_detector_job();
+        } else {
+          raw = wasm.run_detector_chunked(
+            method,
+            channel,
+            tStart,
+            spanSec,
+            lowHz,
+            highHz,
+            snrDb,
+            params.shrimpVetoEnabled,
+            params.denoiseEnabled,
+            fullFile,
+            paramsJson,
+          );
+        }
+      }
 
       const resp = JSON.parse(raw) as RustDetectorRunResponse;
       const hits: DetectorHit[] = (resp.detections ?? []).map((d, idx) => ({
@@ -1352,9 +1535,16 @@ export class SonicBackend {
         reefEcology: resp.reef_ecology ? mapReefEcology(resp.reef_ecology) : undefined,
         computeMs: resp.compute_ms ?? 0,
         summary: resp.summary || `${detectorLabel} produced ${hits.length} detections`,
+        cancelled: resp.cancelled,
+        scannedStartSec: resp.scanned_start_sec,
+        scannedEndSec: resp.scanned_end_sec,
+        chunksRun: resp.chunks_run,
+        diagnosticNote: resp.diagnostic_note ?? null,
       };
     } catch (err) {
       throw this.reportError('Detector', err);
+    } finally {
+      unsubProgress?.();
     }
   }
 
@@ -2052,6 +2242,11 @@ export class SonicBackend {
         await this.invokeTauri('cancel_active_operation');
       } else if (this.wasmEngine) {
         this.wasmEngine.cancel_active_operation();
+        try {
+          this.wasmEngine.cancel_detector_job?.();
+        } catch {
+          /* no active detector job */
+        }
       }
     } catch (err) {
       this.reportError('Cancel', err);

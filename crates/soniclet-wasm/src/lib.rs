@@ -439,4 +439,67 @@ impl SonicletWasmEngine {
             .run_live_detector_smoke_test()
             .map_err(|e| JsValue::from_str(&e))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_detector_job(
+        &mut self,
+        method: String,
+        channel: usize,
+        start_sec: f64,
+        span_sec: f64,
+        low_hz: f64,
+        high_hz: f64,
+        snr_db: f64,
+        shrimp_veto: bool,
+        denoise_enabled: bool,
+        full_file: bool,
+        params_json: Option<String>,
+    ) -> Result<String, JsValue> {
+        self.inner
+            .start_detector_job(
+                method,
+                channel,
+                start_sec,
+                span_sec,
+                low_hz,
+                high_hz,
+                snr_db,
+                shrimp_veto,
+                denoise_enabled,
+                full_file,
+                params_json,
+            )
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn step_detector_chunk(&mut self) -> Result<String, JsValue> {
+        self.inner
+            .step_detector_chunk()
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn cancel_detector_job(&mut self) -> Result<String, JsValue> {
+        self.inner
+            .cancel_detector_job()
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn finish_detector_job(&mut self) -> Result<String, JsValue> {
+        self.inner
+            .finish_detector_job()
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn compute_full_ltsa_streaming(
+        &mut self,
+        channel: usize,
+        nfft: usize,
+        tave_sec: Option<f64>,
+    ) -> Result<Uint8Array, JsValue> {
+        let bytes = self
+            .inner
+            .compute_full_ltsa_streaming(channel, nfft, tave_sec)
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(Uint8Array::from(bytes.as_slice()))
+    }
 }

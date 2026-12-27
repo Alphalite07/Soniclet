@@ -13,7 +13,7 @@ use soniclet_store::{export_detection_clips, SelectionRecord};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{ipc::Response, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{ipc::Response, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
 
 struct AppState {
@@ -258,6 +258,24 @@ async fn compute_transform_tile(
 }
 
 #[tauri::command]
+async fn compute_full_ltsa_streaming(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    channel: usize,
+    nfft: usize,
+    tave_sec: Option<f64>,
+) -> Result<Response, String> {
+    let app_handle = app.clone();
+    let bytes = run_engine_blocking(&state, move |eng| {
+        eng.compute_full_ltsa_streaming_with_progress(channel, nfft, tave_sec, move |ev| {
+            let _ = app_handle.emit("soniclet-progress", &ev);
+        })
+    })
+    .await?;
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 fn get_playback_pcm(
     state: State<'_, AppState>,
@@ -331,6 +349,7 @@ async fn run_detector(
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn run_detector_chunked(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     method: String,
     channel: usize,
@@ -344,8 +363,9 @@ async fn run_detector_chunked(
     full_file: bool,
     params_json: Option<String>,
 ) -> Result<String, String> {
+    let app_handle = app.clone();
     run_engine_blocking(&state, move |eng| {
-        eng.run_detector_chunked(
+        eng.run_detector_chunked_with_progress(
             method,
             channel,
             start_sec,
@@ -357,6 +377,9 @@ async fn run_detector_chunked(
             denoise_enabled,
             full_file,
             params_json,
+            move |ev| {
+                let _ = app_handle.emit("soniclet-progress", &ev);
+            },
         )
     })
     .await
@@ -1006,6 +1029,7 @@ fn main() {
             clear_calibration,
             compute_spectrogram_tile,
             compute_transform_tile,
+            compute_full_ltsa_streaming,
             get_playback_pcm,
             list_regional_presets,
             run_detector,
