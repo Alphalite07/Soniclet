@@ -38,6 +38,7 @@ import { DEMO_CLIPS, REGIONAL_PRESET_PACKS } from './data/presets';
 import type {
   AudioSummary,
   CalibrationState,
+  ClearCacheResult,
   DetectorHit,
   DetectorScope,
   DiagnosticEntry,
@@ -45,6 +46,7 @@ import type {
   HubTabId,
   PopoutSyncPayload,
   ProgressEventPayload,
+  RecentFileEntry,
   SelectionRow,
   SelfTestReport,
   SpeciesPreset,
@@ -52,6 +54,7 @@ import type {
   SubModeId,
   TelemetryState,
   ThemeId,
+  UserSettings,
   ViewId,
   WaveformData,
 } from './types/soniclet';
@@ -118,6 +121,53 @@ const RAIL_ITEMS: { id: ViewId; label: string; icon: React.ComponentType<{ class
 ];
 
 const SESSION_STORAGE_KEY = 'soniclet.session.v1';
+const SETTINGS_STORAGE_KEY = 'soniclet.settings.v1';
+const FLOWCHART_STORAGE_KEY = 'soniclet.flowchart.v1';
+
+const DEFAULT_USER_SETTINGS: UserSettings = {
+  theme: 'obsidian',
+  defaultColormap: 'ocean',
+  defaultNfft: 1024,
+  defaultWindow: 'hann',
+  defaultOverlapPct: 75,
+  defaultWelchMode: 'mean',
+  defaultRegionPack: REGIONAL_PRESET_PACKS[0].pack_id,
+  defaultScope: 'view',
+  defaultReplaceDetections: true,
+  defaultPlaybackSpeed: 1.0,
+  defaultFollowPlayhead: true,
+  autoSaveSession: true,
+  ramLimitMb: 4096,
+  recentFiles: [],
+};
+
+function parseUserSettings(raw: string | null): UserSettings | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<UserSettings>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      ...DEFAULT_USER_SETTINGS,
+      ...parsed,
+      recentFiles: Array.isArray(parsed.recentFiles)
+        ? parsed.recentFiles
+            .filter((r) => r && typeof r.name === 'string' && typeof r.path === 'string')
+            .slice(0, 8)
+        : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+function loadLocalUserSettings(): UserSettings {
+  try {
+    if (typeof localStorage === 'undefined') return DEFAULT_USER_SETTINGS;
+    return parseUserSettings(localStorage.getItem(SETTINGS_STORAGE_KEY)) ?? DEFAULT_USER_SETTINGS;
+  } catch {
+    return DEFAULT_USER_SETTINGS;
+  }
+}
 
 interface SavedSessionSnapshot {
   theme?: ThemeId;
@@ -143,9 +193,13 @@ function loadSavedSession(): SavedSessionSnapshot {
 
 export const App: React.FC = () => {
   const launchCfg = useMemo(() => parseUrlLaunchConfig(), []);
+  const initialSettings = useMemo(() => loadLocalUserSettings(), []);
   const savedSession = useMemo(() => loadSavedSession(), []);
 
-  const [theme, setTheme] = useState<ThemeId>(launchCfg.theme ?? savedSession.theme ?? 'obsidian');
+  const [userSettings, setUserSettings] = useState<UserSettings>(initialSettings);
+  const [theme, setTheme] = useState<ThemeId>(
+    launchCfg.theme ?? savedSession.theme ?? initialSettings.theme,
+  );
   const [view, setView] = useState<ViewId>(
     launchCfg.welcome ? 'welcome' : launchCfg.view ?? (launchCfg.demo ? 'workspace' : 'welcome'),
   );
@@ -164,15 +218,27 @@ export const App: React.FC = () => {
   const [audioPopOpen, setAudioPopOpen] = useState(false);
   const [popoutMenuOpen, setPopoutMenuOpen] = useState(false);
 
-  const [packId, setPackId] = useState(savedSession.packId ?? REGIONAL_PRESET_PACKS[0].pack_id);
-  const [activeSpecies, setActiveSpecies] = useState<SpeciesPreset | null>(
-    REGIONAL_PRESET_PACKS[0].presets[0],
+  const [packId, setPackId] = useState(
+    savedSession.packId ?? initialSettings.defaultRegionPack ?? REGIONAL_PRESET_PACKS[0].pack_id,
   );
+  const [activeSpecies, setActiveSpecies] = useState<SpeciesPreset | null>(() => {
+    const targetPackId =
+      savedSession.packId ?? initialSettings.defaultRegionPack ?? REGIONAL_PRESET_PACKS[0].pack_id;
+    const found = REGIONAL_PRESET_PACKS.find((p) => p.pack_id === targetPackId);
+    return found?.presets[0] ?? REGIONAL_PRESET_PACKS[0].presets[0];
+  });
 
   const [summary, setSummary] = useState<AudioSummary | null>(null);
   const [activeChannel, setActiveChannel] = useState(0);
   const [params, setParams] = useState<DspParams>(() => ({
     ...DEFAULT_DSP,
+    colormap: initialSettings.defaultColormap,
+    nfft: initialSettings.defaultNfft,
+    winLen: initialSettings.defaultNfft,
+    windowType: initialSettings.defaultWindow,
+    overlapPct: initialSettings.defaultOverlapPct,
+    welchMode: initialSettings.defaultWelchMode,
+    playbackSpeed: initialSettings.defaultPlaybackSpeed,
     ...(savedSession.params ?? {}),
   }));
   const [calibration, setCalibration] = useState<CalibrationState>(() => ({
@@ -188,11 +254,13 @@ export const App: React.FC = () => {
   const [playheadSec, setPlayheadSec] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
-  const [followPlayhead, setFollowPlayhead] = useState(true);
+  const [followPlayhead, setFollowPlayhead] = useState(initialSettings.defaultFollowPlayhead);
   const [detectorBusy, setDetectorBusy] = useState(false);
   const [activeProgress, setActiveProgress] = useState<ProgressEventPayload | null>(null);
   const [showOverlays, setShowOverlays] = useState(true);
-  const [replaceDetections, setReplaceDetections] = useState(true);
+  const [replaceDetections, setReplaceDetections] = useState(
+    initialSettings.defaultReplaceDetections,
+  );
   const [toastBanner, setToastBanner] = useState<{ kind: 'ok' | 'info' | 'warn'; text: string } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -213,12 +281,17 @@ export const App: React.FC = () => {
   const [hits, setHits] = useState<DetectorHit[]>([]);
 
   const [selfTest, setSelfTest] = useState<SelfTestReport | null>(null);
-  const [ramLimitMb, setRamLimitMb] = useState(savedSession.ramLimitMb ?? 4096);
+  const [ramLimitMb, setRamLimitMb] = useState(
+    savedSession.ramLimitMb ?? initialSettings.ramLimitMb ?? 4096,
+  );
   const [lastNativePath, setLastNativePath] = useState<string | null>(savedSession.lastNativePath ?? null);
   const [telemetry, setTelemetry] = useState<TelemetryState>({
     dspMs: 0,
     cacheUsedMb: 0,
-    cacheLimitMb: 4096,
+    cacheLimitMb: savedSession.ramLimitMb ?? initialSettings.ramLimitMb ?? 4096,
+    audioCacheMb: 0,
+    specCacheMb: 0,
+    systemRamMb: 0,
     engineMode: sonicBackend.engineMode,
     fps: 120,
   });
@@ -260,8 +333,79 @@ export const App: React.FC = () => {
     toastTimerRef.current = window.setTimeout(() => setToastBanner(null), 6500);
   }, []);
 
-  // Auto-persist session state across reloads (selections capped safely to 2,000 for quota safety)
+  const persistUserSettings = useCallback((next: UserSettings) => {
+    const json = JSON.stringify(next, null, 2);
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(SETTINGS_STORAGE_KEY, json);
+      }
+    } catch {
+      // Ignore storage quota errors in private browsing
+    }
+    void sonicBackend.saveUserSettingsFile(json);
+  }, []);
+
+  const recordRecentFile = useCallback(
+    (path: string, name: string) => {
+      if (!name) return;
+      const entry: RecentFileEntry = {
+        path: path || name,
+        name,
+        openedAt: new Date().toISOString(),
+      };
+      setUserSettings((prev) => {
+        const filtered = prev.recentFiles.filter(
+          (r) => !(r.path === entry.path && r.name === entry.name),
+        );
+        const next: UserSettings = {
+          ...prev,
+          recentFiles: [entry, ...filtered].slice(0, 8),
+        };
+        persistUserSettings(next);
+        return next;
+      });
+    },
+    [persistUserSettings],
+  );
+
+  const handleClearRecentFiles = useCallback(() => {
+    setUserSettings((prev) => {
+      const next: UserSettings = { ...prev, recentFiles: [] };
+      persistUserSettings(next);
+      return next;
+    });
+    showToast('Cleared recent files list.', 'info');
+  }, [persistUserSettings, showToast]);
+
+  const refreshTelemetry = useCallback(async () => {
+    const snap = await sonicBackend.getTelemetry();
+    if (snap) {
+      setTelemetry((t) => ({
+        ...t,
+        cacheUsedMb: Number((snap.cache_used_mb ?? 0).toFixed(1)),
+        cacheLimitMb: snap.total_budget_mb ?? t.cacheLimitMb,
+        audioCacheMb:
+          typeof snap.audio_cache_mb === 'number'
+            ? Number(snap.audio_cache_mb.toFixed(1))
+            : t.audioCacheMb,
+        specCacheMb:
+          typeof snap.spec_cache_mb === 'number'
+            ? Number(snap.spec_cache_mb.toFixed(1))
+            : t.specCacheMb,
+        systemRamMb: snap.system_ram_mb ?? t.systemRamMb,
+      }));
+    }
+  }, []);
+
+  const skipNextSessionSaveRef = useRef(false);
+
+  // Auto-persist session state across reloads (respects userSettings.autoSaveSession toggle)
   useEffect(() => {
+    if (skipNextSessionSaveRef.current) {
+      skipNextSessionSaveRef.current = false;
+      return;
+    }
+    if (!userSettings.autoSaveSession) return;
     try {
       if (typeof localStorage === 'undefined') return;
       const snap: SavedSessionSnapshot = {
@@ -277,7 +421,16 @@ export const App: React.FC = () => {
     } catch {
       // Storage quota exceeded in private browsing; ignore without crashing
     }
-  }, [theme, packId, params, calibration, selections, ramLimitMb, lastNativePath]);
+  }, [
+    userSettings.autoSaveSession,
+    theme,
+    packId,
+    params,
+    calibration,
+    selections,
+    ramLimitMb,
+    lastNativePath,
+  ]);
 
   // Sync theme to <html data-theme="...">
   useEffect(() => {
@@ -428,6 +581,7 @@ export const App: React.FC = () => {
     async (demoIndex: 1 | 2 | 3, switchView = true) => {
       try {
         const s = await sonicBackend.loadDemoClip(demoIndex);
+        recordRecentFile(s.path, s.name);
         applyLoadedSummary(
           s,
           switchView,
@@ -437,19 +591,20 @@ export const App: React.FC = () => {
         logDiag(`Demo load failed: ${err instanceof Error ? err.message : String(err)}`, 'error', 'Demo');
       }
     },
-    [applyLoadedSummary, logDiag],
+    [applyLoadedSummary, recordRecentFile, logDiag],
   );
 
   const handleOpenLocalFile = useCallback(
     async (file: File) => {
       try {
         const s = await sonicBackend.loadLocalFile(file);
+        recordRecentFile(file.name, s.name);
         applyLoadedSummary(s, true);
       } catch (err) {
         logDiag(`Local file load failed: ${err instanceof Error ? err.message : String(err)}`, 'error', 'IO');
       }
     },
-    [applyLoadedSummary, logDiag],
+    [applyLoadedSummary, recordRecentFile, logDiag],
   );
 
   const handleOpenAudioPath = useCallback(
@@ -457,12 +612,13 @@ export const App: React.FC = () => {
       try {
         const s = await sonicBackend.openAudioPath(path);
         setLastNativePath(path);
+        recordRecentFile(path, s.name);
         applyLoadedSummary(s, true, `Opened native file: ${s.name} (${s.sampleRateHz} Hz, ${s.durationSec.toFixed(2)}s)`);
       } catch (err) {
         logDiag(`Native file load failed: ${err instanceof Error ? err.message : String(err)}`, 'error', 'IO');
       }
     },
-    [applyLoadedSummary, logDiag],
+    [applyLoadedSummary, recordRecentFile, logDiag],
   );
 
   const handleOpenNativeDialog = useCallback(async () => {
@@ -470,12 +626,30 @@ export const App: React.FC = () => {
       const s = await sonicBackend.openNativeFileDialog();
       if (s) {
         if (s.path) setLastNativePath(s.path);
+        recordRecentFile(s.path, s.name);
         applyLoadedSummary(s, true, `Opened native file: ${s.name} (${s.sampleRateHz} Hz, ${s.durationSec.toFixed(2)}s)`);
       }
     } catch (err) {
       logDiag(`File dialog failed: ${err instanceof Error ? err.message : String(err)}`, 'error', 'IO');
     }
-  }, [applyLoadedSummary, logDiag]);
+  }, [applyLoadedSummary, recordRecentFile, logDiag]);
+
+  const handleOpenRecentFile = useCallback(
+    (entry: RecentFileEntry) => {
+      const demo = DEMO_CLIPS.find((c) => c.url === entry.path || c.fileName === entry.name);
+      if (demo) {
+        void handleLoadDemo(demo.index);
+        return;
+      }
+      if (sonicBackend.isTauri && entry.path) {
+        void handleOpenAudioPath(entry.path);
+        return;
+      }
+      showToast(`Select "${entry.name}" in the file picker to reopen in browser mode.`, 'info');
+      fileInputRef.current?.click();
+    },
+    [handleLoadDemo, handleOpenAudioPath, showToast],
+  );
 
   const triggerOpenFile = useCallback(() => {
     if (sonicBackend.isTauri) {
@@ -559,28 +733,153 @@ export const App: React.FC = () => {
   const handleChangeRamLimitMb = useCallback(
     (mb: number) => {
       setRamLimitMb(mb);
+      setUserSettings((prev) => {
+        if (prev.ramLimitMb === mb) return prev;
+        const next = { ...prev, ramLimitMb: mb };
+        persistUserSettings(next);
+        return next;
+      });
       void sonicBackend.setMemoryBudget(mb).then((snap) => {
         if (snap) {
           setTelemetry((t) => ({
             ...t,
-            cacheUsedMb: Number(snap.cache_used_mb.toFixed(1)),
-            cacheLimitMb: snap.total_budget_mb,
+            cacheUsedMb: Number((snap.cache_used_mb ?? 0).toFixed(1)),
+            cacheLimitMb: snap.total_budget_mb ?? mb,
+            audioCacheMb:
+              typeof snap.audio_cache_mb === 'number'
+                ? Number(snap.audio_cache_mb.toFixed(1))
+                : t.audioCacheMb,
+            specCacheMb:
+              typeof snap.spec_cache_mb === 'number'
+                ? Number(snap.spec_cache_mb.toFixed(1))
+                : t.specCacheMb,
+            systemRamMb: snap.system_ram_mb ?? t.systemRamMb,
           }));
         }
         logDiag(`LRU cache budget updated to ${mb} MB`, 'info', 'Memory');
       });
     },
-    [logDiag],
+    [persistUserSettings, logDiag],
   );
 
+  const handleSaveSettings = useCallback(
+    (next: UserSettings) => {
+      setUserSettings(next);
+      persistUserSettings(next);
+      setTheme(next.theme);
+      setPackId(next.defaultRegionPack);
+      const foundPack = REGIONAL_PRESET_PACKS.find((p) => p.pack_id === next.defaultRegionPack);
+      if (foundPack?.presets[0]) setActiveSpecies(foundPack.presets[0]);
+      setReplaceDetections(next.defaultReplaceDetections);
+      setFollowPlayhead(next.defaultFollowPlayhead);
+      setParams((p) => ({
+        ...p,
+        colormap: next.defaultColormap,
+        nfft: next.defaultNfft,
+        winLen: next.defaultNfft,
+        windowType: next.defaultWindow,
+        overlapPct: next.defaultOverlapPct,
+        welchMode: next.defaultWelchMode,
+        playbackSpeed: next.defaultPlaybackSpeed,
+      }));
+      if (next.ramLimitMb !== ramLimitMb) {
+        handleChangeRamLimitMb(next.ramLimitMb);
+      }
+      logDiag('Saved user settings and applied studio defaults.', 'info', 'Settings');
+    },
+    [persistUserSettings, ramLimitMb, handleChangeRamLimitMb, logDiag],
+  );
+
+  const handleClearCaches = useCallback(async (): Promise<ClearCacheResult> => {
+    const res = await sonicBackend.clearCaches();
+    await refreshTelemetry();
+    logDiag(
+      `Cleared caches: ${res.totalFreedMb.toFixed(1)} MB freed (Audio ${res.freedAudioMb.toFixed(1)} MB, FFT ${res.freedSpecMb.toFixed(1)} MB).`,
+      'info',
+      'Memory',
+    );
+    return res;
+  }, [refreshTelemetry, logDiag]);
+
+  const handleClearSavedSession = useCallback(() => {
+    skipNextSessionSaveRef.current = true;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.removeItem(SESSION_STORAGE_KEY);
+        localStorage.removeItem(FLOWCHART_STORAGE_KEY);
+      }
+    } catch {
+      // ignore
+    }
+    logDiag('Cleared saved session and flowchart cache (settings preserved).', 'info', 'Storage');
+  }, [logDiag]);
+
+  const handleClearCrashAndConsoleLogs = useCallback(async () => {
+    const res = await sonicBackend.clearCrashLogs();
+    setDiagnostics([]);
+    return res;
+  }, []);
+
   const handleResetDefaults = useCallback(() => {
+    const nextSettings: UserSettings = {
+      ...DEFAULT_USER_SETTINGS,
+      recentFiles: userSettings.recentFiles,
+    };
+    setUserSettings(nextSettings);
+    persistUserSettings(nextSettings);
     setTheme('obsidian');
+    setPackId(DEFAULT_USER_SETTINGS.defaultRegionPack);
+    setActiveSpecies(REGIONAL_PRESET_PACKS[0].presets[0]);
+    setReplaceDetections(DEFAULT_USER_SETTINGS.defaultReplaceDetections);
+    setFollowPlayhead(DEFAULT_USER_SETTINGS.defaultFollowPlayhead);
     setParams(DEFAULT_DSP);
     setCalibration(DEFAULT_CAL);
     handleChangeRamLimitMb(4096);
     void sonicBackend.clearCalibration().then(() => setCalVersion((v) => v + 1));
     logDiag('Reset all Studio Settings (Theme, DSP, Calibration, RAM Budget) to defaults.', 'info', 'Settings');
-  }, [handleChangeRamLimitMb, logDiag]);
+  }, [userSettings.recentFiles, persistUserSettings, handleChangeRamLimitMb, logDiag]);
+
+  const handleFactoryReset = useCallback(async () => {
+    try {
+      await sonicBackend.clearCaches();
+    } catch {
+      // continue factory reset even if backend cache clear is unavailable
+    }
+    try {
+      await sonicBackend.clearCrashLogs();
+    } catch {
+      // continue
+    }
+    skipNextSessionSaveRef.current = true;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.removeItem(SESSION_STORAGE_KEY);
+        localStorage.removeItem(FLOWCHART_STORAGE_KEY);
+        localStorage.removeItem(SETTINGS_STORAGE_KEY);
+      }
+    } catch {
+      // ignore
+    }
+    setUserSettings(DEFAULT_USER_SETTINGS);
+    persistUserSettings(DEFAULT_USER_SETTINGS);
+    setTheme(DEFAULT_USER_SETTINGS.theme);
+    setPackId(DEFAULT_USER_SETTINGS.defaultRegionPack);
+    setActiveSpecies(REGIONAL_PRESET_PACKS[0].presets[0]);
+    setReplaceDetections(DEFAULT_USER_SETTINGS.defaultReplaceDetections);
+    setFollowPlayhead(DEFAULT_USER_SETTINGS.defaultFollowPlayhead);
+    setParams(DEFAULT_DSP);
+    setCalibration(DEFAULT_CAL);
+    setSelections([]);
+    setUndoStack([]);
+    setRedoStack([]);
+    setSelectedRowId(null);
+    setHits([]);
+    setLastNativePath(null);
+    handleChangeRamLimitMb(DEFAULT_USER_SETTINGS.ramLimitMb);
+    void sonicBackend.clearCalibration().then(() => setCalVersion((v) => v + 1));
+    await refreshTelemetry();
+    logDiag('Factory reset completed: cleared caches, session, recent files, and settings.', 'warn', 'Settings');
+  }, [persistUserSettings, handleChangeRamLimitMb, refreshTelemetry, logDiag]);
 
   const handleRunSelfTest = useCallback(async () => {
     try {
@@ -619,11 +918,58 @@ export const App: React.FC = () => {
     };
   }, [handleOpenAudioPath, logDiag]);
 
-  // Initial boot: initialize backend, honor URL query parameters
+  // Initial boot: initialize backend, load desktop settings file, honor URL query parameters
   useEffect(() => {
     void (async () => {
       await sonicBackend.init();
       setTelemetry((t) => ({ ...t, engineMode: sonicBackend.engineMode }));
+
+      const desktopSettingsRaw = await sonicBackend.loadUserSettingsFile();
+      const desktopSettings = parseUserSettings(desktopSettingsRaw);
+      if (desktopSettings) {
+        setUserSettings(desktopSettings);
+        try {
+          if (typeof localStorage !== 'undefined') {
+            localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(desktopSettings, null, 2));
+          }
+        } catch {
+          // ignore
+        }
+        if (!launchCfg.theme && !savedSession.theme) {
+          setTheme(desktopSettings.theme);
+        }
+        if (!savedSession.packId) {
+          setPackId(desktopSettings.defaultRegionPack);
+          const foundPack = REGIONAL_PRESET_PACKS.find(
+            (p) => p.pack_id === desktopSettings.defaultRegionPack,
+          );
+          if (foundPack?.presets[0]) setActiveSpecies(foundPack.presets[0]);
+        }
+        if (!savedSession.params) {
+          setParams((p) => ({
+            ...p,
+            colormap: desktopSettings.defaultColormap,
+            nfft: desktopSettings.defaultNfft,
+            winLen: desktopSettings.defaultNfft,
+            windowType: desktopSettings.defaultWindow,
+            overlapPct: desktopSettings.defaultOverlapPct,
+            welchMode: desktopSettings.defaultWelchMode,
+            playbackSpeed: desktopSettings.defaultPlaybackSpeed,
+          }));
+        }
+        setReplaceDetections(desktopSettings.defaultReplaceDetections);
+        setFollowPlayhead(desktopSettings.defaultFollowPlayhead);
+        if (!savedSession.ramLimitMb) {
+          setRamLimitMb(desktopSettings.ramLimitMb);
+        }
+        await sonicBackend.setMemoryBudget(
+          savedSession.ramLimitMb ?? desktopSettings.ramLimitMb,
+        );
+      } else {
+        await sonicBackend.setMemoryBudget(ramLimitMb);
+      }
+      await refreshTelemetry();
+
       if (launchCfg.demo) {
         await handleLoadDemo(launchCfg.demo, !launchCfg.view);
       } else if (!launchCfg.welcome && launchCfg.view && launchCfg.view !== 'welcome' && !launchCfg.popout) {
@@ -740,8 +1086,17 @@ export const App: React.FC = () => {
           setTelemetry((t) => ({
             ...t,
             dspMs: nextTile ? Number(nextTile.computeMs.toFixed(1)) : t.dspMs,
-            cacheUsedMb: snap ? Number(snap.cache_used_mb.toFixed(1)) : t.cacheUsedMb,
+            cacheUsedMb: snap ? Number((snap.cache_used_mb ?? 0).toFixed(1)) : t.cacheUsedMb,
             cacheLimitMb: snap ? snap.total_budget_mb : ramLimitMb,
+            audioCacheMb:
+              snap && typeof snap.audio_cache_mb === 'number'
+                ? Number(snap.audio_cache_mb.toFixed(1))
+                : t.audioCacheMb,
+            specCacheMb:
+              snap && typeof snap.spec_cache_mb === 'number'
+                ? Number(snap.spec_cache_mb.toFixed(1))
+                : t.specCacheMb,
+            systemRamMb: snap?.system_ram_mb ?? t.systemRamMb,
           }));
         }
       })
@@ -907,7 +1262,8 @@ export const App: React.FC = () => {
         return;
       }
       const det = detectorMethod ?? activeSpecies?.recommended_detector ?? 'WhistleMoan + ROCCA';
-      const scope: DetectorScope = opts?.scope ?? (opts?.fullFile ? 'full' : 'view');
+      const scope: DetectorScope =
+        opts?.scope ?? (opts?.fullFile ? 'full' : userSettings.defaultScope);
       const fullFile = scope === 'full';
       const scanStart =
         scope === 'full'
@@ -1008,6 +1364,7 @@ export const App: React.FC = () => {
       viewEndSec,
       params,
       replaceDetections,
+      userSettings.defaultScope,
       pushSelectionHistory,
       selections,
       logDiag,
@@ -1491,6 +1848,40 @@ export const App: React.FC = () => {
                     Close Active Recording
                   </button>
                 )}
+                {userSettings.recentFiles.length > 0 && (
+                  <>
+                    <div className="my-1 border-t border-[var(--border)]" />
+                    <div className="px-3 py-1 flex items-center justify-between">
+                      <span className="text-[10px] uppercase text-[var(--text-muted)]">
+                        Recent Files
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFileMenuOpen(false);
+                          handleClearRecentFiles();
+                        }}
+                        className="text-[10px] text-[var(--text-muted)] hover:text-[var(--err)]"
+                      >
+                        Clear Recent
+                      </button>
+                    </div>
+                    {userSettings.recentFiles.slice(0, 8).map((entry) => (
+                      <button
+                        key={`${entry.path}-${entry.name}`}
+                        type="button"
+                        onClick={() => {
+                          setFileMenuOpen(false);
+                          handleOpenRecentFile(entry);
+                        }}
+                        title={entry.path}
+                        className="w-full px-4 py-1 text-left hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] truncate"
+                      >
+                        {entry.name}
+                      </button>
+                    ))}
+                  </>
+                )}
                 <div className="my-1 border-t border-[var(--border)]" />
                 <div className="px-3 py-1 text-[10px] uppercase text-[var(--text-muted)]">
                   Load Real Demo Clip
@@ -1752,7 +2143,7 @@ export const App: React.FC = () => {
         {/* Right Cluster: Telemetry Pill + Pop Out + Shortcuts (?) + Command Palette */}
         <div className="flex items-center gap-1.5 shrink-0">
           <div className="hidden xl:flex items-center px-2 py-0.5 rounded-sm bg-[var(--bg-app)] border border-[var(--border)] font-mono-num text-[10.5px] text-[var(--text-muted)]">
-            DSP {telemetry.dspMs.toFixed(1)} ms · Cache {telemetry.cacheUsedMb.toFixed(0)} MB /{' '}
+            DSP {telemetry.dspMs.toFixed(1)} ms · Cache {telemetry.cacheUsedMb.toFixed(1)} MB /{' '}
             {(telemetry.cacheLimitMb / 1024).toFixed(0)} GB
           </div>
 
@@ -1958,6 +2349,9 @@ export const App: React.FC = () => {
                 onOpenNativeDialog={() => void handleOpenNativeDialog()}
                 onLoadDemo={(idx) => void handleLoadDemo(idx)}
                 onRunSelfTest={() => void handleRunSelfTest()}
+                recentFiles={userSettings.recentFiles}
+                onOpenRecentFile={handleOpenRecentFile}
+                onClearRecentFiles={handleClearRecentFiles}
                 isTauri={sonicBackend.isTauri}
               />
             )}
@@ -2233,11 +2627,17 @@ export const App: React.FC = () => {
 
       <SettingsModal
         open={settingsOpen}
-        theme={theme}
-        ramLimitMb={ramLimitMb}
-        onChangeTheme={setTheme}
+        settings={{ ...userSettings, theme, ramLimitMb }}
+        telemetry={telemetry}
+        onSaveSettings={handleSaveSettings}
+        onChangeThemeLive={setTheme}
         onChangeRamLimitMb={handleChangeRamLimitMb}
-        onResetDefaults={handleResetDefaults}
+        onClearCaches={handleClearCaches}
+        onClearSavedSession={handleClearSavedSession}
+        onClearCrashAndConsoleLogs={handleClearCrashAndConsoleLogs}
+        onResetSettingsDefaults={handleResetDefaults}
+        onFactoryReset={handleFactoryReset}
+        onNotify={showToast}
         onClose={() => setSettingsOpen(false)}
       />
 

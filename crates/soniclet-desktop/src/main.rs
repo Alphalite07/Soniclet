@@ -544,6 +544,133 @@ fn set_memory_budget(state: State<'_, AppState>, budget_mb: usize) -> Result<Str
     lock_engine(&state)?.set_memory_budget(budget_mb)
 }
 
+#[tauri::command]
+fn clear_caches(state: State<'_, AppState>) -> Result<String, String> {
+    lock_engine(&state)?.clear_caches()
+}
+
+fn resolve_crash_log_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("soniclet_logs")))
+        .unwrap_or_else(|| PathBuf::from("soniclet_logs"))
+}
+
+fn resolve_user_settings_path(app: &tauri::AppHandle) -> PathBuf {
+    app.path()
+        .app_config_dir()
+        .ok()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("soniclet_settings.json")
+}
+
+fn is_crash_log_filename(name: &str) -> bool {
+    name.starts_with("crash-") && name.ends_with(".log")
+}
+
+#[tauri::command]
+fn get_storage_stats(app: tauri::AppHandle) -> Result<String, String> {
+    let log_dir = resolve_crash_log_dir();
+    let mut crash_log_count: usize = 0;
+    let mut crash_log_bytes: u64 = 0;
+    if let Ok(entries) = std::fs::read_dir(&log_dir) {
+        for entry in entries.flatten() {
+            let is_file = entry.file_type().map(|ft| ft.is_file()).unwrap_or(false);
+            if !is_file {
+                continue;
+            }
+            let matches = entry
+                .file_name()
+                .to_str()
+                .map(is_crash_log_filename)
+                .unwrap_or(false);
+            if matches {
+                crash_log_count += 1;
+                if let Ok(meta) = entry.metadata() {
+                    crash_log_bytes = crash_log_bytes.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+
+    let settings_path = resolve_user_settings_path(&app);
+    let settings_bytes = std::fs::metadata(&settings_path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .unwrap_or(0);
+
+    serde_json::to_string(&serde_json::json!({
+        "crash_log_count": crash_log_count,
+        "crash_log_kb": crash_log_bytes as f64 / 1024.0,
+        "settings_path": settings_path.to_string_lossy().to_string(),
+        "settings_kb": settings_bytes as f64 / 1024.0,
+    }))
+    .map_err(|e| format!("JSON encode error: {e}"))
+}
+
+#[tauri::command]
+fn clear_crash_logs() -> Result<String, String> {
+    let log_dir = resolve_crash_log_dir();
+    let mut deleted_count: usize = 0;
+    let mut freed_bytes: u64 = 0;
+    if let Ok(entries) = std::fs::read_dir(&log_dir) {
+        for entry in entries.flatten() {
+            let is_file = entry.file_type().map(|ft| ft.is_file()).unwrap_or(false);
+            if !is_file {
+                continue;
+            }
+            let matches = entry
+                .file_name()
+                .to_str()
+                .map(is_crash_log_filename)
+                .unwrap_or(false);
+            if matches {
+                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if std::fs::remove_file(entry.path()).is_ok() {
+                    deleted_count += 1;
+                    freed_bytes = freed_bytes.saturating_add(sz);
+                }
+            }
+        }
+    }
+
+    serde_json::to_string(&serde_json::json!({
+        "deleted_count": deleted_count,
+        "freed_kb": freed_bytes as f64 / 1024.0,
+    }))
+    .map_err(|e| format!("JSON encode error: {e}"))
+}
+
+#[tauri::command]
+fn save_user_settings_file(app: tauri::AppHandle, json: String) -> Result<String, String> {
+    serde_json::from_str::<serde_json::Value>(&json)
+        .map_err(|e| format!("Invalid settings JSON: {e}"))?;
+    let settings_path = resolve_user_settings_path(&app);
+    if let Some(parent) = settings_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create settings directory '{}': {e}", parent.display()))?;
+    }
+    let bytes = json.len();
+    std::fs::write(&settings_path, json.as_bytes())
+        .map_err(|e| format!("Failed to write settings '{}': {e}", settings_path.display()))?;
+    serde_json::to_string(&serde_json::json!({
+        "path": settings_path.to_string_lossy().to_string(),
+        "bytes": bytes,
+    }))
+    .map_err(|e| format!("JSON encode error: {e}"))
+}
+
+#[tauri::command]
+fn load_user_settings_file(app: tauri::AppHandle) -> Result<String, String> {
+    let settings_path = resolve_user_settings_path(&app);
+    if !settings_path.is_file() {
+        return Ok("{}".into());
+    }
+    std::fs::read_to_string(&settings_path)
+        .map_err(|e| format!("Failed to read settings '{}': {e}", settings_path.display()))
+}
+
 // ============================================================================
 // DESKTOP-ONLY EXTRAS (cpal, Pop-out OS Windows, Workspace/Batch/Clips, Live)
 // ============================================================================
@@ -995,10 +1122,7 @@ fn load_live_recording_to_workspace(
 
 fn install_crash_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
-        let log_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("soniclet_logs")))
-            .unwrap_or_else(|| PathBuf::from("soniclet_logs"));
+        let log_dir = resolve_crash_log_dir();
         let _ = std::fs::create_dir_all(&log_dir);
         let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
         let path = log_dir.join(format!("crash-{ts}.log"));
@@ -1053,6 +1177,11 @@ fn main() {
             export_selections_text,
             get_telemetry,
             set_memory_budget,
+            clear_caches,
+            get_storage_stats,
+            clear_crash_logs,
+            save_user_settings_file,
+            load_user_settings_file,
             play_range,
             set_playback_volume,
             get_playback_state,

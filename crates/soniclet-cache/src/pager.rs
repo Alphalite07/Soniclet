@@ -243,6 +243,15 @@ impl PagedAudioEngine {
         self.spec_tiles.clear();
     }
 
+    pub fn clear_all_caches(&self) -> (usize, usize) {
+        let (a_stats, s_stats) = self.stats();
+        let freed_audio = a_stats.bytes_used;
+        let freed_spec = s_stats.bytes_used;
+        self.audio_pages.clear();
+        self.spec_tiles.clear();
+        (freed_audio, freed_spec)
+    }
+
     pub fn stats(&self) -> (CacheStats, CacheStats) {
         (self.audio_pages.stats(), self.spec_tiles.stats())
     }
@@ -399,5 +408,43 @@ mod tests {
         assert!(zero.get(&1).is_none());
         assert_eq!(zero.stats().bytes_used, 0);
         assert_eq!(zero.stats().max_bytes, 0);
+    }
+
+    #[test]
+    fn clear_all_caches_frees_pages_and_resets_bytes_used() {
+        let path = std::env::temp_dir().join("soniclet_clear_all_caches_test.wav");
+        let fs = 16_000u32;
+        let n = 16_000usize;
+        let raw_i16: Vec<i16> = (0..n)
+            .map(|i| {
+                let t = i as f64 / fs as f64;
+                (4000.0 * (2.0 * PI * 1000.0 * t).sin()).round() as i16
+            })
+            .collect();
+        write_xwav_i16(&path, fs, 1, &raw_i16, None).unwrap();
+
+        let log = DiagnosticLog::new();
+        let src = Arc::new(UniversalAudioSource::open(&path, &log).unwrap());
+        let pager = PagedAudioEngine::with_default_budgets(src);
+
+        let _ = pager.read_cached_window(0, 0, 8_000).unwrap();
+        let cfg = SpectrogramConfig::default();
+        let _ = pager
+            .get_or_compute_spec_tile(0, 0, 8_000, &cfg, None, &CalibrationMode::Uncalibrated)
+            .unwrap();
+
+        let (a_before, s_before) = pager.stats();
+        assert!(a_before.bytes_used > 0, "expected audio cache to be populated");
+        assert!(s_before.bytes_used > 0, "expected spec cache to be populated");
+
+        let (freed_audio, freed_spec) = pager.clear_all_caches();
+        assert_eq!(freed_audio, a_before.bytes_used);
+        assert_eq!(freed_spec, s_before.bytes_used);
+
+        let (a_after, s_after) = pager.stats();
+        assert_eq!(a_after.bytes_used, 0);
+        assert_eq!(s_after.bytes_used, 0);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

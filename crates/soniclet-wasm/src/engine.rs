@@ -253,6 +253,10 @@ pub struct SimilaritySearchResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelemetrySnapshot {
     pub cache_used_mb: f64,
+    #[serde(default)]
+    pub audio_cache_mb: f64,
+    #[serde(default)]
+    pub spec_cache_mb: f64,
     pub total_budget_mb: usize,
     pub system_ram_mb: usize,
     pub last_dsp_ms: f64,
@@ -2346,7 +2350,11 @@ impl SonicletEngine {
         let below_noise_floor = sig_rms_db < -62.0 && sig_peak_db < -48.0;
         let is_scale_invariant_detector = matches!(
             m.as_str(),
-            "click_classifier"
+            "spice"
+                | "spice_batch"
+                | "spice_click"
+                | "click"
+                | "click_classifier"
                 | "pamguard_click"
                 | "beaked"
                 | "nbhf"
@@ -2362,6 +2370,14 @@ impl SonicletEngine {
                 | "fin"
                 | "sperm_ipi"
                 | "sperm"
+                | "xcorr"
+                | "template_match"
+                | "xcorr_blue_bcall"
+                | "xcorr_fish"
+                | "beamformer"
+                | "localize_2d"
+                | "bearing"
+                | "tdoa_bearing"
         );
         let summary = if below_noise_floor && is_scale_invariant_detector {
             format!(
@@ -2554,6 +2570,7 @@ impl SonicletEngine {
                             low_freq_hz: lo,
                             high_freq_hz: hi,
                             tkeo_mad_multiplier: snr_db.max(4.0),
+                            min_ici_ms: if m == "nbhf" { 2.0 } else { 5.0 },
                             ..SpiceClickConfig::default()
                         },
                     )
@@ -2956,7 +2973,7 @@ impl SonicletEngine {
                     repr,
                 )
                 .map_err(|e| format!("Ship LTSA failed: {e}"))?;
-                let min_dur = (dur_sec * 0.2).clamp(2.0, 120.0);
+                let min_dur = p_f64("min_duration_sec", 10.0).max(2.0);
                 detections = run_ship_detector(
                     &ltsa,
                     &ShipDetectorConfig {
@@ -3195,14 +3212,46 @@ impl SonicletEngine {
                 sum
             }
             "xcorr" | "template_match" | "xcorr_blue_bcall" | "xcorr_fish" => {
-                let spec = compute_spectrogram(&samples, sr, &spec_cfg, &self.calibration, repr)
+                // Auto-decimate high-SR recordings for Blue Whale B-Call (38-54 Hz needs ~1 Hz bin resolution)
+                let (xc_samples, xc_sr, xc_cfg) = if m == "xcorr_blue_bcall" && sr > 4000.0 {
+                    let factor = ((sr / 1000.0).floor() as usize).clamp(2, 96);
+                    match decimate_signal(&samples, sr, factor) {
+                        Ok((dec, new_sr)) if dec.len() >= 128 => {
+                            let lf_nfft = 1024usize.min(dec.len());
+                            let lf_nfft = if lf_nfft.is_multiple_of(2) {
+                                lf_nfft
+                            } else {
+                                lf_nfft.saturating_sub(1).max(64)
+                            };
+                            (
+                                dec,
+                                new_sr,
+                                SpectrogramConfig {
+                                    nfft: lf_nfft,
+                                    overlap_pct: 75.0,
+                                    window: WindowKind::HannSymmetric,
+                                    detrend_mean: true,
+                                    window_len: None,
+                                },
+                            )
+                        }
+                        _ => (samples.clone(), sr, spec_cfg),
+                    }
+                } else {
+                    (samples.clone(), sr, spec_cfg)
+                };
+                let spec = compute_spectrogram(&xc_samples, xc_sr, &xc_cfg, &self.calibration, repr)
                     .map_err(|e| format!("XCorr spectrogram failed: {e}"))?;
                 let dt = if spec.times_sec.len() > 1 {
                     (spec.times_sec[1] - spec.times_sec[0]).max(0.005)
                 } else {
                     0.05
                 };
-                let min_score = (snr_db / 15.0).clamp(0.45, 0.92);
+                let min_score = if m == "xcorr_fish" {
+                    (snr_db / 18.0).clamp(0.35, 0.85)
+                } else {
+                    (snr_db / 15.0).clamp(0.45, 0.92)
+                };
                 let preset_tpl = if m == "xcorr_blue_bcall" {
                     generate_blue_whale_bcall_template(&spec.freqs_hz, dt)
                         .map(|(k, c, b, t)| (k, c, b, t, "BlueWhale_BCall"))
@@ -3213,6 +3262,13 @@ impl SonicletEngine {
                     None
                 };
                 if let Some((k_lo, tpl_cols, tpl_bins, tpl, lbl)) = preset_tpl {
+                    let min_sep = if m == "xcorr_blue_bcall" {
+                        4.0
+                    } else if m == "xcorr_fish" {
+                        0.5
+                    } else {
+                        0.25
+                    };
                     detections = run_template_match(
                         &spec,
                         k_lo,
@@ -3221,7 +3277,7 @@ impl SonicletEngine {
                         &tpl,
                         &TemplateMatchConfig {
                             min_score,
-                            min_separation_sec: 0.25,
+                            min_separation_sec: min_sep,
                             label: lbl.into(),
                         },
                     );
@@ -3294,19 +3350,24 @@ impl SonicletEngine {
                     let spacing_m = 1.5;
                     let hydro_x: Vec<f64> = (0..slices.len()).map(|i| i as f64 * spacing_m).collect();
                     let scan = beamform_scan_response(&slices, sr, &hydro_x, 1500.0, 5.0);
+                    let mut scan_dbs: Vec<f64> = scan.iter().map(|s| s.1).filter(|v| v.is_finite()).collect();
+                    scan_dbs.sort_by(|a, b| a.total_cmp(b));
+                    let median_scan_db = scan_dbs.get(scan_dbs.len() / 2).copied().unwrap_or(0.0);
                     let mut best_peak = None;
                     if let Some((best_deg, best_db)) = scan
                         .iter()
                         .copied()
                         .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
                     {
-                        best_peak = Some((best_deg, best_db));
-                        bearings_deg.push(BearingPoint {
-                            time_sec: t_offset,
-                            bearing_deg: best_deg,
-                            confidence: 0.9,
-                            label: format!("Beamformer ({best_db:.1} dB)"),
-                        });
+                        if best_db.is_finite() && (best_db - median_scan_db) >= 2.0 {
+                            best_peak = Some((best_deg, best_db));
+                            bearings_deg.push(BearingPoint {
+                                time_sec: t_offset,
+                                bearing_deg: best_deg,
+                                confidence: 0.9,
+                                label: format!("Beamformer ({best_db:.1} dB)"),
+                            });
+                        }
                     }
                     if ch_bufs.len() >= 3 {
                         let mut tdoas = Vec::new();
@@ -4102,16 +4163,20 @@ impl SonicletEngine {
     }
 
     pub fn get_telemetry(&self) -> Result<String, String> {
-        let cache_used_bytes = self
+        let (audio_bytes, spec_bytes) = self
             .pager
             .as_ref()
             .map(|p| {
                 let (a, s) = p.stats();
-                a.bytes_used + s.bytes_used
+                (a.bytes_used, s.bytes_used)
             })
-            .unwrap_or(0);
+            .unwrap_or((0, 0));
+        let audio_cache_mb = audio_bytes as f64 / (1024.0 * 1024.0);
+        let spec_cache_mb = spec_bytes as f64 / (1024.0 * 1024.0);
         let snap = TelemetrySnapshot {
-            cache_used_mb: cache_used_bytes as f64 / (1024.0 * 1024.0),
+            cache_used_mb: audio_cache_mb + spec_cache_mb,
+            audio_cache_mb,
+            spec_cache_mb,
             total_budget_mb: self.memory_cfg.total_budget_mb,
             system_ram_mb: self.memory_cfg.system_ram_mb,
             last_dsp_ms: self.last_dsp_ms,
@@ -4119,6 +4184,28 @@ impl SonicletEngine {
             diagnostics: self.log.snapshot(),
         };
         to_safe_json(&snap)
+    }
+
+    pub fn clear_caches(&mut self) -> Result<String, String> {
+        let (fa, fs) = if let Some(pager) = &self.pager {
+            pager.clear_all_caches()
+        } else {
+            (0, 0)
+        };
+        let fa_mb = fa as f64 / (1024.0 * 1024.0);
+        let fs_mb = fs as f64 / (1024.0 * 1024.0);
+        let total_mb = fa_mb + fs_mb;
+        self.log.info(
+            Subsystem::System,
+            format!(
+                "Cleared RAM & tile caches ({total_mb:.2} MB freed: {fa_mb:.2} MB audio, {fs_mb:.2} MB spec)"
+            ),
+        );
+        to_safe_json(&serde_json::json!({
+            "freed_audio_mb": fa_mb,
+            "freed_spec_mb": fs_mb,
+            "total_freed_mb": total_mb
+        }))
     }
 
     pub fn set_memory_budget(&mut self, budget_mb: usize) -> Result<String, String> {
@@ -4775,5 +4862,58 @@ mod tests {
                 "Expected floor explanation for '{method}', got: {note}"
             );
         }
+    }
+
+    #[test]
+    fn clear_caches_returns_finite_json_and_resets_telemetry_cache_usage() {
+        let mut eng = SonicletEngine::new("test");
+        let wav = synth_wav_bytes(16_000, 1.0, 1000.0);
+        eng.open_audio_bytes("cache_clear_test.wav".into(), wav)
+            .unwrap();
+
+        let _ = eng
+            .compute_spectrogram_tile(
+                0,
+                0.0,
+                1.0,
+                512,
+                None,
+                50.0,
+                "triton_hanning".into(),
+                "none".into(),
+                0.0,
+                0.0,
+                false,
+                false,
+                1.5,
+                false,
+            )
+            .unwrap();
+
+        let before: TelemetrySnapshot =
+            serde_json::from_str(&eng.get_telemetry().unwrap()).unwrap();
+        assert!(
+            before.cache_used_mb > 0.0,
+            "expected non-zero cache usage before clear_caches"
+        );
+        assert!(
+            (before.cache_used_mb - (before.audio_cache_mb + before.spec_cache_mb)).abs() < 1e-12
+        );
+
+        let cleared_json = eng.clear_caches().unwrap();
+        let cleared: serde_json::Value = serde_json::from_str(&cleared_json).unwrap();
+        let freed_audio_mb = cleared["freed_audio_mb"].as_f64().unwrap();
+        let freed_spec_mb = cleared["freed_spec_mb"].as_f64().unwrap();
+        let total_freed_mb = cleared["total_freed_mb"].as_f64().unwrap();
+        assert!(freed_audio_mb.is_finite() && freed_audio_mb >= 0.0);
+        assert!(freed_spec_mb.is_finite() && freed_spec_mb >= 0.0);
+        assert!(total_freed_mb.is_finite() && total_freed_mb > 0.0);
+        assert!((total_freed_mb - (freed_audio_mb + freed_spec_mb)).abs() < 1e-12);
+
+        let after: TelemetrySnapshot =
+            serde_json::from_str(&eng.get_telemetry().unwrap()).unwrap();
+        assert_eq!(after.cache_used_mb, 0.0);
+        assert_eq!(after.audio_cache_mb, 0.0);
+        assert_eq!(after.spec_cache_mb, 0.0);
     }
 }

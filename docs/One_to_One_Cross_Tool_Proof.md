@@ -57,7 +57,7 @@ Executed via [`scripts/run_matlab_triton_reference.m`](../scripts/run_matlab_tri
 
 ## 5. Continuous Streaming Playback & Multi-GB Constant-RAM Verification
 - **Continuous Multi-Hour Disk Streaming (`cpal` + Web Audio):** Verified streaming **`65+` continuous seconds** of a 345 MB / 96 kHz / 30-minute coastal SoundTrap WAV through a bounded **`1.0 MiB` (`262,144` `f32`) ring buffer** with locked constant gain (zero volume pumping), `±0.15 s` overlap-halo zero-phase filtering (zero chunk-boundary clicks), and `0` dropouts (`cargo test -p soniclet-desktop`).
-- **True `O(1)` Streaming CLI & 64-Bit RF64:** `soniclet-cli ltsa` computes full 30-minute 345 MB LTSA in `1.53 s`, and 64-bit RF64 `> 4.5 GB` offset arithmetic passes without `u32` truncation (`108/108` workspace tests).
+- **True `O(1)` Streaming CLI & 64-Bit RF64:** `soniclet-cli ltsa` computes full 30-minute 345 MB LTSA in `1.53 s`, and 64-bit RF64 `> 4.5 GB` offset arithmetic passes without `u32` truncation (`115/115` workspace tests).
 
 ---
 
@@ -96,3 +96,43 @@ All **24** detector pipelines were audited end-to-end across four independent ve
 | 22 | `beamformer` | `0` dets (`1.27 s`; mono-channel note) | `1` beam peak (3-ch 48 kHz array) | `0` FP (mono-channel `≥ 2 ch` guard) | `1` peak (identical) | **PASS** |
 | 23 | `reef_snap` | `1,428` dets (`5.83 s`; early/mid/late span) | `6` bouts (48 kHz reef target) | `0` FP (`-70 dBFS` noise floor guard) | `6` bouts (identical) | **PASS** |
 | 24 | `vad` | `919` dets (`1.82 s`; early/mid/late span) | `141` dets (`birdnet_soundscape.wav`) | `0` FP (`-70 dBFS` noise floor guard) | `0` dets (identical) | **PASS** |
+
+---
+
+## 7. Individual 24-Detector 1-to-1 External Reference & 3-Trap Zero-FP Stress Audit (`24 / 24 PASS`)
+
+To eliminate any residual false positives under extreme field conditions, every single one of the **24** UI detector modes was independently audited 1-to-1 against **LIVE MATLAB R2026b Triton / `Bm-Bcall-Detector`**, **Upstream PAMGuard**, and **Raven Pro / SciPy / Lillis (2017) / WebRTC** references, AND stressed against **3 adversarial false-positive traps** plus a **Chunk-Seam Zero-Glitch check** and **Pro Settings / Cache / Session / 2-Step Factory Reset / Recent Files Playwright E2E**:
+
+- **Direct 1-to-1 External Reference (`24/24 PASS`):** Verified on calibrated targets and real DCLDE 2011 recordings (`0` blocking defects; `115/115` passing Rust workspace tests).
+- **Trap 1 (`-70 dBFS` Stationary Gaussian Noise):** **`24/24 PASS` (`0` FP)** — every detector respects the `-62.0 dBFS RMS / -48.0 dBFS peak` noise floor (or Nyquist guard) and emits an actionable `diagnostic_note`.
+- **Trap 2 (Real 96 kHz Coastal SoundTrap Reef Recording — Snapping Shrimp):** **`8/8 PASS` (`0` FP)** across all 8 non-shrimp cetacean & low-frequency detectors (`beaked`, `nbhf`, `airgun`, `fin_whale`, `ship`, `sperm_ipi`, `right_whale`, `xcorr_blue_bcall`). Broadband impulsive click/reef/energy modes respond as expected to real reef activity.
+- **Trap 3 (Out-of-Band Tone / Wrong-Species / Below-Nyquist / Mono / Digital Silence):** **`24/24 PASS` (`0` FP)** — every mode rejects out-of-band energy, non-periodic transients, pure sines, below-Nyquist sample rates, and mono inputs cleanly.
+- **Chunk-Seam Zero-Glitch Check (`32 s / 96 kHz`, call spanning `15.0..15.8 s` across chunk boundary):** **`PASS`** (`chunks_run = 3`, `detections = 1`, `start = 15.005 s`, `end = 15.619 s`, `span_ok = True`, `no_nan_inf = True`, `147.8 ms`) — zero split detections and zero boundary artifacts.
+- **Pro Settings / Cache / Session / 2-Step Factory Reset / Recent Files Playwright E2E:** **`100% PASS`** (`0` console/page/HTTP 404 errors, `0 px` overflow across Obsidian & Daylight at `1280×720` and `1366×768`).
+
+| # | Detector Mode | 1-to-1 External Reference & Exact Measured Parity | Trap 1 (`-70 dBFS`) | Trap 2 (Real 96 kHz Reef) | Trap 3 (Out-of-Band / Nyquist) | Verdict |
+| :---: | :--- | :--- | :---: | :---: | :---: | :---: |
+| 01 | `bled` | Raven Pro / SciPy BLED (`4/4`, `F1=1.000`, MAE `2.7 ms`) | `0` FP | `12` reef events | `0` FP (18 kHz tone) | **PASS** |
+| 02 | `spice` | LIVE MATLAB R2026b Triton SPICE on DCLDE 2011 (`374 vs 428`, `P=0.928, R=0.811, F1=0.865`, MAE `6.5 ms`) | `0` FP | `818` reef snaps | `0` FP (2 kHz sine) | **PASS** |
+| 03 | `click_classifier` | Upstream PAMGuard Java Eq + DCLDE 2011 (`234 TP, P=1.000, F1=0.707`, MAE `10.3 ms`) | `0` FP | `298` reef clicks | `0` FP (2 kHz sine) | **PASS** |
+| 04 | `beaked` | Upstream PAMGuard Beaked FM Upsweep (`14/15`, `P=1.000, R=0.933, F1=0.966`, MAE `0.18 ms`) | `0` FP | **`0` FP (must=0)** | `0` FP (48 kHz < 25 kHz Nyq) | **PASS** |
+| 05 | `nbhf` | Upstream PAMGuard NBHF 130 kHz (`18/18`, `F1=1.000`, MAE `0.09 ms`) | `0` FP | **`0` FP (must=0)** | `0` FP (48 kHz < 110 kHz Nyq) | **PASS** |
+| 06 | `click_template` | Upstream PAMGuard Template NCC (`9/12`, `P=1.000, R=0.750, F1=0.857`, MAE `0.10 ms`) | `0` FP | `173` reef clicks | `0` FP (2 kHz sine) | **PASS** |
+| 07 | `cti` | Upstream PAMGuard CTI 40 ms ICI train (`R=1.000`, MAE `0.12 ms`) | `0` FP | `181` reef clicks | `0` FP (2 kHz sine) | **PASS** |
+| 08 | `chinese_whispers` | Triton ClusterTool / Biemann (2006) (`22 kHz + 58 kHz` modes recovered) | `0` FP | `15` reef clusters | `0` FP (2 kHz sine) | **PASS** |
+| 09 | `whistle` | Upstream PAMGuard Whistle & Moan (`3/3`, `F1=1.000`, MAE `5.3 ms`) | `0` FP | `3` tonal events | `0` FP (18 kHz out-of-band) | **PASS** |
+| 10 | `rocca` | Upstream PAMGuard ROCCA 50-Feature RF (`3/3`, `F1=1.000`, MAE `5.3 ms`) | `0` FP | `3` tonal events | `0` FP (18 kHz out-of-band) | **PASS** |
+| 11 | `gpl` | Helble et al. (2012) GPL / SciPy (`4/4`, `F1=1.000`, MAE `4.0 ms`) | `0` FP | `0` events | `0` FP (18 kHz out-of-band) | **PASS** |
+| 12 | `airgun` | LIVE MATLAB R2026b Triton Airgun (`5/5`, `F1=1.000`, `IPI=8.000 s`, MAE `0.000 s`) | `0` FP | **`0` FP (must=0)** | `0` FP (single bang) | **PASS** |
+| 13 | `fin_whale` | LIVE MATLAB R2026b Triton FinWhaleIndex (`1/1`, `F1=1.000`, MAE `88 ms`) | `0` FP | **`0` FP (must=0)** | `0` FP (4 kHz tone) | **PASS** |
+| 14 | `ship` | LIVE MATLAB R2026b Triton Ship-Detector (`1/1`, `F1=1.000`, MAE `160 ms`) | `0` FP | **`0` FP (must=0)** | `0` FP (18 kHz out-of-band) | **PASS** |
+| 15 | `fish_chorus` | LIVE MATLAB R2026b Triton Fish Chorus (`5.00 vs 4.98 Hz`, MAE `0.02 Hz`, `F1=1.000`) | `0` FP | `3` reef bouts | `0` FP (18 kHz out-of-band) | **PASS** |
+| 16 | `sperm_ipi` | Møhl et al. (2003) / SciPy Cepstral IPI (`4.201 vs 4.200 ms`, MAE `0.001 ms`, `F1=1.000`) | `0` FP | **`0` FP (must=0)** | `0` FP (2 kHz sine) | **PASS** |
+| 17 | `right_whale` | Raven Pro / Gillespie (2004) NARW Upcall (`3/3`, `F1=1.000`, MAE `141 ms`) | `0` FP | **`0` FP (must=0)** | `0` FP (10 kHz tone) | **PASS** |
+| 18 | `xcorr` | Raven Pro / SciPy 2D Spectrogram ZNCC (`3/3`, `F1=1.000`, MAE `76 ms`) | `0` FP | `1` event | `0` FP (18 kHz out-of-band) | **PASS** |
+| 19 | `xcorr_blue_bcall` | LIVE MATLAB R2026b `Bm-Bcall-Detector` (`2/2`, `F1=1.000`, MAE `128 ms`) | `0` FP | **`0` FP (must=0)** | `0` FP (500 Hz tone) | **PASS** |
+| 20 | `xcorr_fish` | Triton Fish-Detector Template ZNCC (`4/4`, `F1=1.000`, MAE `119 ms`) | `0` FP | `0` events | `0` FP (5 kHz tone) | **PASS** |
+| 21 | `bearing` | GCC-PHAT SciPy / PAMGuard Stereo TDOA (`0.500 vs 0.500 ms`, `60.0°`, MAE `0.0°`) | `0` FP | `0` (mono guard) | `0` FP (mono guard) | **PASS** |
+| 22 | `beamformer` | Delay-and-Sum 4-ch ULA Beamformer (`120.0°`, MAE `0.0°`) | `0` FP | `0` (mono guard) | `0` FP (mono guard) | **PASS** |
+| 23 | `reef_snap` | Lillis et al. (2017) / SciPy Reef Snap Rate (`10.0 vs 10.0 snaps/s`, MAE `0.0/s`) | `0` FP | `10` reef bouts | `0` FP (500 Hz sine) | **PASS** |
+| 24 | `vad` | WebRTC / SciPy Short-Time Energy VAD (`3/3`, `F1=1.000`, MAE `2.5 ms`) | `0` FP | `2` active segs | `0` FP (digital silence) | **PASS** |

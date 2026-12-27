@@ -1353,7 +1353,11 @@ fn cmd_detect(
         let below_noise_floor = chunk_rms_db < -62.0 && chunk_peak_db < -48.0;
         let is_scale_invariant_detector = matches!(
             mode_lc.as_str(),
-            "click_classifier"
+            "spice"
+                | "spice_batch"
+                | "spice_click"
+                | "click"
+                | "click_classifier"
                 | "pamguard_click"
                 | "beaked"
                 | "nbhf"
@@ -1369,6 +1373,14 @@ fn cmd_detect(
                 | "fin"
                 | "sperm_ipi"
                 | "sperm"
+                | "xcorr"
+                | "template_match"
+                | "xcorr_blue_bcall"
+                | "xcorr_fish"
+                | "beamformer"
+                | "localize_2d"
+                | "bearing"
+                | "tdoa_bearing"
         );
 
         if !(below_noise_floor && is_scale_invariant_detector) {
@@ -1443,6 +1455,7 @@ fn cmd_detect(
                             low_freq_hz: lo,
                             high_freq_hz: hi,
                             tkeo_mad_multiplier: snr_db.max(4.0),
+                            min_ici_ms: if mode_lc == "nbhf" { 2.0 } else { 5.0 },
                             ..SpiceClickConfig::default()
                         },
                     )
@@ -1742,7 +1755,9 @@ fn cmd_detect(
                     repr,
                 )
                 .map_err(|e| e.to_string())?;
-                let min_dur = min_duration_sec.unwrap_or_else(|| (dur_sec * 0.2).clamp(2.0, 120.0));
+                let min_dur = min_duration_sec
+                    .unwrap_or_else(|| p_f64("min_duration_sec", 10.0))
+                    .max(2.0);
                 chunk_events = run_ship_detector(
                     &ltsa,
                     &ShipDetectorConfig {
@@ -1827,14 +1842,45 @@ fn cmd_detect(
                 chunk_events = run_right_whale_upsweep_detector(&lf_samples, lf_sr, min_sc);
             }
             "xcorr" | "template_match" | "xcorr_blue_bcall" | "xcorr_fish" => {
-                let spec = compute_spectrogram(&samples, fs, &spec_cfg, &cal, repr)
+                let (xc_samples, xc_sr, xc_cfg) = if mode_lc == "xcorr_blue_bcall" && fs > 4000.0 {
+                    let factor = ((fs / 1000.0).floor() as usize).clamp(2, 96);
+                    match decimate_signal(&samples, fs, factor) {
+                        Ok((dec, new_sr)) if dec.len() >= 128 => {
+                            let lf_nfft = 1024usize.min(dec.len());
+                            let lf_nfft = if lf_nfft.is_multiple_of(2) {
+                                lf_nfft
+                            } else {
+                                lf_nfft.saturating_sub(1).max(64)
+                            };
+                            (
+                                dec,
+                                new_sr,
+                                SpectrogramConfig {
+                                    nfft: lf_nfft,
+                                    overlap_pct: 75.0,
+                                    window: WindowKind::HannSymmetric,
+                                    detrend_mean: true,
+                                    window_len: None,
+                                },
+                            )
+                        }
+                        _ => (samples.clone(), fs, spec_cfg),
+                    }
+                } else {
+                    (samples.clone(), fs, spec_cfg)
+                };
+                let spec = compute_spectrogram(&xc_samples, xc_sr, &xc_cfg, &cal, repr)
                     .map_err(|e| e.to_string())?;
                 let dt = if spec.times_sec.len() > 1 {
                     (spec.times_sec[1] - spec.times_sec[0]).max(0.005)
                 } else {
                     0.05
                 };
-                let min_score = (snr_db / 15.0).clamp(0.45, 0.92);
+                let min_score = if mode_lc == "xcorr_fish" {
+                    (snr_db / 18.0).clamp(0.35, 0.85)
+                } else {
+                    (snr_db / 15.0).clamp(0.45, 0.92)
+                };
                 let preset_tpl = if mode_lc == "xcorr_blue_bcall" {
                     generate_blue_whale_bcall_template(&spec.freqs_hz, dt)
                         .map(|(k, c, b, t)| (k, c, b, t, "BlueWhale_BCall"))
@@ -1845,6 +1891,13 @@ fn cmd_detect(
                     None
                 };
                 if let Some((k_lo, tpl_cols, tpl_bins, tpl, lbl)) = preset_tpl {
+                    let min_sep = if mode_lc == "xcorr_blue_bcall" {
+                        4.0
+                    } else if mode_lc == "xcorr_fish" {
+                        0.5
+                    } else {
+                        0.25
+                    };
                     chunk_events = run_template_match(
                         &spec,
                         k_lo,
@@ -1853,7 +1906,7 @@ fn cmd_detect(
                         &tpl,
                         &TemplateMatchConfig {
                             min_score,
-                            min_separation_sec: 0.25,
+                            min_separation_sec: min_sep,
                             label: lbl.into(),
                         },
                     );
@@ -1960,6 +2013,9 @@ fn cmd_detect(
                     let hydro_x: Vec<f64> =
                         (0..slices.len()).map(|i| i as f64 * spacing_m).collect();
                     let scan = beamform_scan_response(&slices, fs, &hydro_x, 1500.0, 5.0);
+                    let mut scan_dbs: Vec<f64> = scan.iter().map(|s| s.1).filter(|v| v.is_finite()).collect();
+                    scan_dbs.sort_by(|a, b| a.total_cmp(b));
+                    let median_scan_db = scan_dbs.get(scan_dbs.len() / 2).copied().unwrap_or(0.0);
                     if ch_bufs.len() >= 3 {
                         let mut tdoas = Vec::new();
                         for c_idx in 1..ch_bufs.len() {
@@ -1989,24 +2045,27 @@ fn cmd_detect(
                         .copied()
                         .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
                     {
-                        bearings_count += 1;
-                        chunk_events.push(DetectionEvent {
-                            start_sec: 0.0,
-                            end_sec: dur_sec.min(5.0),
-                            low_freq_hz: lo,
-                            high_freq_hz: hi,
-                            peak_freq_hz: Some(0.5 * (lo + hi)),
-                            snr_db: if best_db.is_finite() { best_db } else { 0.0 },
-                            confidence: 0.9,
-                            label: format!("Beamformer_{:.0}deg", best_deg),
-                            detector: "Beamformer_2D".into(),
-                            notes: format!(
-                                "Peak {:.0} deg ({:.1} dB, {}ch)",
-                                best_deg,
-                                best_db,
-                                slices.len()
-                            ),
-                        });
+                        if best_db.is_finite() && (best_db - median_scan_db) >= 2.0 {
+                            bearings_count += 1;
+                            chunk_events.push(DetectionEvent {
+                                start_sec: 0.0,
+                                end_sec: dur_sec.min(5.0),
+                                low_freq_hz: lo,
+                                high_freq_hz: hi,
+                                peak_freq_hz: Some(0.5 * (lo + hi)),
+                                snr_db: best_db,
+                                confidence: 0.9,
+                                label: format!("Beamformer_{:.0}deg", best_deg),
+                                detector: "Beamformer_2D".into(),
+                                notes: format!(
+                                    "Peak {:.0} deg ({:.1} dB, gain {:.1} dB, {}ch)",
+                                    best_deg,
+                                    best_db,
+                                    best_db - median_scan_db,
+                                    slices.len()
+                                ),
+                            });
+                        }
                     }
                 }
             }

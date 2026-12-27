@@ -400,7 +400,7 @@ def build_dossier_html(md_text: str) -> str:
       <span class="pill">24/24 Multi-Scenario Audit</span>
       <span class="pill">10/10 Live Self-Test</span>
       <span class="pill">ISO 18405 / MANTA HMS</span>
-      <span class="pill">108/108 Passing Tests</span>
+      <span class="pill">115/115 Passing Tests</span>
     </div>
     <div class="kpi-strip">
       <div class="kpi"><div class="val">7.105e-15 dB</div><div class="lbl">Welch PSD vs SciPy/Triton</div></div>
@@ -450,7 +450,7 @@ def build_chronicle_html(md_text: str) -> str:
     <div class="sub">Genesis, Tauri v2 + React 19 + WebGL2 + React Flow Architecture, Arabian Sea &amp; Regional Marine Suite, 6 Visual Benchmarks, Honest Limitations &amp; 18-Question Viva Q&amp;A</div>
     <div>
       <span class="pill">11-Crate Rust Core</span>
-      <span class="pill">108/108 Passing Tests</span>
+      <span class="pill">115/115 Passing Tests</span>
       <span class="pill">24/24 Detector Audit</span>
       <span class="pill">12/12 1-to-1 Proof</span>
       <span class="pill">69 Verified References</span>

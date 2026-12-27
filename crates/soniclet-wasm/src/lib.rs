@@ -336,6 +336,12 @@ impl SonicletWasmEngine {
             .map_err(|e| JsValue::from_str(&e))
     }
 
+    pub fn clear_caches(&mut self) -> Result<String, JsValue> {
+        self.inner
+            .clear_caches()
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn get_playback_pcm_chunk(
         &mut self,

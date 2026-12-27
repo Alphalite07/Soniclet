@@ -69,25 +69,37 @@ pub fn run_template_match(
     let pos_iter = 0..max_pos;
     let scores: Vec<f64> = pos_iter
         .map(|t0| {
+            let mut patch_vals = Vec::with_capacity(template_db.len());
             let mut patch_sum = 0.0;
+            let mut patch_max = f64::NEG_INFINITY;
             for c in 0..tpl_cols {
                 let base = (t0 + c) * target.nfreq + k_lo;
                 for b in 0..tpl_bins {
-                    patch_sum += target.psd_db_f32[base + b] as f64;
+                    let v = target.psd_db_f32[base + b] as f64;
+                    patch_vals.push(v);
+                    patch_sum += v;
+                    if v > patch_max {
+                        patch_max = v;
+                    }
                 }
             }
             let patch_mean = patch_sum / n_elem;
 
             let mut dot = 0.0;
             let mut patch_sq = 0.0;
-            for c in 0..tpl_cols {
-                let base = (t0 + c) * target.nfreq + k_lo;
-                let tbase = c * tpl_bins;
-                for b in 0..tpl_bins {
-                    let v = target.psd_db_f32[base + b] as f64 - patch_mean;
-                    dot += v * tpl_zm[tbase + b];
-                    patch_sq += v * v;
-                }
+            for (idx, &raw_v) in patch_vals.iter().enumerate() {
+                let v = raw_v - patch_mean;
+                dot += v * tpl_zm[idx];
+                patch_sq += v * v;
+            }
+            let patch_std = (patch_sq / n_elem).sqrt();
+            if patch_std < 2.5 {
+                return 0.0;
+            }
+            patch_vals.sort_by(|a, b| a.total_cmp(b));
+            let patch_median = patch_vals[patch_vals.len() / 2];
+            if (patch_max - patch_median) < 5.0 {
+                return 0.0;
             }
             let denom = tpl_norm * patch_sq.sqrt();
             if denom > 1e-12 {
@@ -98,11 +110,15 @@ pub fn run_template_match(
         })
         .collect();
 
-    // Non-maximum suppression (greedy descending score)
+    // Non-maximum suppression over local correlation peaks (greedy descending score)
     let mut candidates: Vec<(usize, f64)> = scores
         .iter()
         .enumerate()
-        .filter(|&(_, &s)| s >= cfg.min_score)
+        .filter(|&(i, &s)| {
+            s >= cfg.min_score
+                && (i == 0 || s >= scores[i - 1])
+                && (i + 1 >= scores.len() || s >= scores[i + 1])
+        })
         .map(|(i, &s)| (i, s))
         .collect();
     candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -154,4 +170,104 @@ pub fn run_template_match(
             notes: format!("ZNCC={:.3}", score),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod xcorr_tests {
+    use super::*;
+    use crate::pamguard::generate_fish_chorus_template;
+    use soniclet_core::{CalibrationMode, SampleRepresentation};
+    use soniclet_dsp::{compute_spectrogram, SpectrogramConfig, WindowKind};
+    use std::f64::consts::PI;
+
+    #[test]
+    fn template_match_rejects_flat_noise_and_out_of_band_tone_while_matching_fish_grunts() {
+        let sr = 4_000.0;
+        let n = (sr * 6.0) as usize;
+        let cfg = SpectrogramConfig {
+            nfft: 256,
+            overlap_pct: 50.0,
+            window: WindowKind::HannSymmetric,
+            detrend_mean: true,
+            window_len: None,
+        };
+
+        // 1. Flat/low-contrast out-of-band tone (1500 Hz, outside 100-450 Hz fish band)
+        let mut oob = vec![0.0f64; n];
+        let mut rng: u64 = 777;
+        for (i, s) in oob.iter_mut().enumerate() {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let noise = (((rng >> 33) as f64) / (u32::MAX as f64) - 0.5) * 0.002;
+            *s = noise + 0.5 * (2.0 * PI * 1500.0 * i as f64 / sr).sin();
+        }
+        let spec_oob = compute_spectrogram(
+            &oob,
+            sr,
+            &cfg,
+            &CalibrationMode::Uncalibrated,
+            SampleRepresentation::NormalizedFullScale,
+        )
+        .unwrap();
+        let dt = spec_oob.times_sec[1] - spec_oob.times_sec[0];
+        let (k_lo, cols, bins, tpl) =
+            generate_fish_chorus_template(&spec_oob.freqs_hz, dt).unwrap();
+        let oob_hits = run_template_match(
+            &spec_oob,
+            k_lo,
+            cols,
+            bins,
+            &tpl,
+            &TemplateMatchConfig {
+                min_score: 0.45,
+                min_separation_sec: 0.25,
+                label: "Fish_Chorus_XCorr".into(),
+            },
+        );
+        assert!(
+            oob_hits.is_empty(),
+            "Out-of-band 1500 Hz tone must produce 0 fish XCorr FPs, got {}",
+            oob_hits.len()
+        );
+
+        // 2. 4 clean 250 Hz fish grunts
+        let mut fish = vec![0.0f64; n];
+        for (i, s) in fish.iter_mut().enumerate() {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let noise = (((rng >> 33) as f64) / (u32::MAX as f64) - 0.5) * 0.01;
+            let t = i as f64 / sr;
+            let mut g = 0.0;
+            for &tc in &[1.0, 2.2, 3.4, 4.6] {
+                let u = (t - tc) / 0.12;
+                let env = (-0.5 * u * u).exp();
+                g += 0.5 * env * (2.0 * PI * 250.0 * t).sin();
+            }
+            *s = noise + g;
+        }
+        let spec_fish = compute_spectrogram(
+            &fish,
+            sr,
+            &cfg,
+            &CalibrationMode::Uncalibrated,
+            SampleRepresentation::NormalizedFullScale,
+        )
+        .unwrap();
+        let fish_hits = run_template_match(
+            &spec_fish,
+            k_lo,
+            cols,
+            bins,
+            &tpl,
+            &TemplateMatchConfig {
+                min_score: 0.45,
+                min_separation_sec: 0.5,
+                label: "Fish_Chorus_XCorr".into(),
+            },
+        );
+        assert_eq!(
+            fish_hits.len(),
+            4,
+            "Expected 4 matched 250 Hz fish grunts, got {}",
+            fish_hits.len()
+        );
+    }
 }

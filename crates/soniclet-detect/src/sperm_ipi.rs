@@ -6,7 +6,8 @@
 //! - Miller, B. S., Growcott, A., Slooten, E., & Dawson, S. M. (2013). *JASA*, 134(3), 2438-2447.
 
 use serde::{Deserialize, Serialize};
-use soniclet_dsp::compute_power_cepstrum;
+use soniclet_core::{CalibrationMode, SampleRepresentation};
+use soniclet_dsp::{compute_power_cepstrum, compute_welch_psd, SpectrogramConfig, WindowKind};
 
 /// Result of Sperm Whale cepstral IPI & acoustic body-length estimation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,8 +36,81 @@ pub fn estimate_sperm_whale_ipi(clicks: &[Vec<f64>], sr: f64) -> Option<SpermIpi
         return None;
     }
     let valid_clicks: Vec<&Vec<f64>> = clicks.iter().filter(|c| c.len() >= 16).collect();
-    if valid_clicks.is_empty() {
+    if valid_clicks.len() < 3 {
         return None;
+    }
+
+    // Verify snippets are impulsive clicks (crest factor >= 2.2), rejecting continuous pure tones (crest ~ 1.414)
+    let mut crest_sum = 0.0_f64;
+    for clk in &valid_clicks {
+        let mean = clk.iter().sum::<f64>() / clk.len() as f64;
+        let mut peak = 0.0_f64;
+        let mut sq = 0.0_f64;
+        for &v in *clk {
+            let dv = v - mean;
+            peak = peak.max(dv.abs());
+            sq += dv * dv;
+        }
+        let rms = (sq / clk.len() as f64).sqrt();
+        if rms > 1e-12 {
+            crest_sum += peak / rms;
+        }
+    }
+    if (crest_sum / valid_clicks.len() as f64) < 2.2 {
+        return None;
+    }
+
+    // Verify ensemble click spectrum is dominated by < 18 kHz sperm whale energy
+    // (rejects broadband 20-45 kHz snapping shrimp cavitation spikes).
+    if sr > 42_000.0 {
+        let spec_nfft = 256usize;
+        let mut lf_sum = 0.0_f64;
+        let mut hf_sum = 0.0_f64;
+        let mut counted = 0usize;
+        let hf_hi = (sr * 0.48).min(45_000.0);
+        for clk in &valid_clicks {
+            let mut padded = vec![0.0_f64; spec_nfft];
+            let take = clk.len().min(spec_nfft);
+            padded[..take].copy_from_slice(&clk[..take]);
+            if let Ok(w) = compute_welch_psd(
+                &padded,
+                sr,
+                &SpectrogramConfig {
+                    nfft: spec_nfft,
+                    overlap_pct: 0.0,
+                    window: WindowKind::HannSymmetric,
+                    detrend_mean: true,
+                    window_len: None,
+                },
+                &CalibrationMode::Uncalibrated,
+                SampleRepresentation::NormalizedFullScale,
+            ) {
+                let mut lf_e = 0.0;
+                let mut lf_c = 0usize;
+                let mut hf_e = 0.0;
+                let mut hf_c = 0usize;
+                for (k, &f) in w.freqs_hz.iter().enumerate() {
+                    if (1_500.0..=18_000.0).contains(&f) {
+                        lf_e += w.psd_linear[k];
+                        lf_c += 1;
+                    } else if f >= 20_000.0 && f <= hf_hi {
+                        hf_e += w.psd_linear[k];
+                        hf_c += 1;
+                    }
+                }
+                if lf_c > 0 && hf_c > 0 {
+                    lf_sum += lf_e / lf_c as f64;
+                    hf_sum += hf_e / hf_c as f64;
+                    counted += 1;
+                }
+            }
+        }
+        if counted > 0 {
+            let lf_hf_db = 10.0 * (lf_sum.max(1e-300) / hf_sum.max(1e-300)).log10();
+            if lf_hf_db < 4.0 {
+                return None;
+            }
+        }
     }
 
     // Ensure FFT is long enough to resolve up to >= 12 ms quefrency without wrap-around aliasing
@@ -97,6 +171,9 @@ pub fn estimate_sperm_whale_ipi(clicks: &[Vec<f64>], sr: f64) -> Option<SpermIpi
     let mad = (abs_dev[abs_dev.len() / 2] * 1.4826).max(1e-9);
     let z_score = ((peak_val - med) / mad).max(0.0);
     let confidence = (z_score / (z_score + 4.0)).clamp(0.0, 1.0);
+    if z_score < 5.0 || confidence < 0.55 {
+        return None;
+    }
 
     let cepstrum_quefrency_ms: Vec<f64> = (q_min..=q_max)
         .map(|q| (q as f64 / sr) * 1000.0)
@@ -163,5 +240,42 @@ mod tests {
         );
         assert_eq!(res.click_count, 8);
         assert!(res.confidence > 0.5);
+    }
+
+    #[test]
+    fn sperm_whale_ipi_rejects_broadband_shrimp_and_pure_sine() {
+        let sr: f64 = 96_000.0;
+        let click_len = 2048usize;
+
+        // 1. Broadband 20-45 kHz snapping-shrimp-like impulsive snaps
+        let mut shrimp_clicks = Vec::new();
+        let mut rng: u64 = 4242;
+        for _ in 0..8usize {
+            let mut w = vec![0.0_f64; click_len];
+            for d in 0..16 {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let u = ((rng >> 33) as f64) / (u32::MAX as f64) - 0.5;
+                let t = d as f64 / sr;
+                w[200 + d] = 1.0 * (-t / 0.00004).exp() * (2.0 * PI * 30_000.0 * t).sin() + 0.3 * u;
+            }
+            shrimp_clicks.push(w);
+        }
+        assert!(
+            estimate_sperm_whale_ipi(&shrimp_clicks, sr).is_none(),
+            "Broadband/HF snapping shrimp clicks must not yield a Sperm Whale IPI"
+        );
+
+        // 2. Pure 2 kHz continuous sine snippets (no multi-pulse echo)
+        let mut sine_clicks = Vec::new();
+        for _ in 0..6usize {
+            let w: Vec<f64> = (0..click_len)
+                .map(|i| 0.7 * (2.0 * PI * 2_000.0 * i as f64 / sr).sin())
+                .collect();
+            sine_clicks.push(w);
+        }
+        assert!(
+            estimate_sperm_whale_ipi(&sine_clicks, sr).is_none(),
+            "Pure 2 kHz sine wave must not yield a Sperm Whale IPI"
+        );
     }
 }

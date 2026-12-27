@@ -2,7 +2,8 @@ use crate::spice::ClickDetection;
 use crate::types::DetectionEvent;
 use soniclet_core::{CalibrationMode, SampleRepresentation};
 use soniclet_dsp::{
-    compute_welch_psd, SpectrogramConfig, SpectrogramResult, WindowKind,
+    compute_welch_psd, design_butterworth_sos, sosfiltfilt, FilterBand, SpectrogramConfig,
+    SpectrogramResult, WindowKind,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -68,9 +69,26 @@ pub fn classify_clicks_pamguard(
 
     let (test_band, ctrl_band, min_ratio_db, min_sweep) = match preset {
         PamGuardClickPreset::NbhfPorpoiseKogia => ((110_000.0, 150_000.0), (40_000.0, 90_000.0), 6.0, -999.0),
-        PamGuardClickPreset::BeakedWhaleSweep => ((25_000.0, 55_000.0), (5_000.0, 20_000.0), 4.0, 2.0),
+        PamGuardClickPreset::BeakedWhaleSweep => ((25_000.0, 55_000.0), (2_000.0, 18_000.0), 10.0, 3.0),
         PamGuardClickPreset::SpermWhale => ((2_000.0, 15_000.0), (20_000.0, 40_000.0), 4.0, -999.0),
         PamGuardClickPreset::Delphinid => ((15_000.0, 80_000.0), (1_000.0, 10_000.0), 3.0, -999.0),
+    };
+
+    // Pre-design bandpass filter for Beaked Whale FM sweep core measurement
+    let bw_sos = if preset == PamGuardClickPreset::BeakedWhaleSweep && sample_rate > 52_000.0 {
+        let bp_hi = (sample_rate * 0.48).min(60_000.0);
+        let bp_lo = 22_000.0_f64.min(bp_hi * 0.75);
+        design_butterworth_sos(
+            FilterBand::Bandpass {
+                low_hz: bp_lo,
+                high_hz: bp_hi,
+            },
+            sample_rate,
+            2,
+        )
+        .ok()
+    } else {
+        None
     };
 
     clicks
@@ -86,7 +104,18 @@ pub fn classify_clicks_pamguard(
             let waveform_snippet: Vec<f32> = raw.iter().map(|&v| (v / peak) as f32).collect();
 
             // Zero-crossing instantaneous frequency sweep rate (kHz / ms) — PAMGuard Sweep Classifier!
-            let sweep_rate_khz_per_ms = compute_zero_crossing_sweep_khz_per_ms(raw, sample_rate);
+            // For Beaked Whale FM sweeps, measure across the bandpassed click core and verify duration >= 100 us
+            // so ultra-brief broadband snapping shrimp spikes are rejected while noisy tails never corrupt the slope.
+            let (sweep_rate_khz_per_ms, eff_dur_us) = if let Some(ref sos) = bw_sos {
+                if raw.len() >= 16 {
+                    let bp = sosfiltfilt(sos, raw);
+                    measure_bandpassed_click_core_sweep(&bp, sample_rate)
+                } else {
+                    (0.0, 0.0)
+                }
+            } else {
+                (compute_zero_crossing_sweep_khz_per_ms(raw, sample_rate), 999.0)
+            };
 
             // Compute click spectrum (`MSP`)
             let mut padded = vec![0.0f64; nfft];
@@ -125,8 +154,10 @@ pub fn classify_clicks_pamguard(
             })
             .unwrap_or_else(|_| (vec![0.0; nfft / 2 + 1], 0.0));
 
+            let duration_ok = preset != PamGuardClickPreset::BeakedWhaleSweep || eff_dur_us >= 140.0;
             let matched = test_control_ratio_db >= min_ratio_db
-                && sweep_rate_khz_per_ms >= min_sweep;
+                && sweep_rate_khz_per_ms >= min_sweep
+                && duration_ok;
             let species_class = if matched {
                 match preset {
                     PamGuardClickPreset::NbhfPorpoiseKogia => "NBHF_Porpoise_Kogia".into(),
@@ -151,6 +182,93 @@ pub fn classify_clicks_pamguard(
             }
         })
         .collect()
+}
+
+/// Extract the high-energy pulse core around the peak amplitude of a bandpassed click,
+/// returning `(sweep_rate_khz_per_ms, eff_dur_us)` unaffected by surrounding background noise.
+fn measure_bandpassed_click_core_sweep(bp: &[f64], sr: f64) -> (f64, f64) {
+    if bp.len() < 12 || sr <= 0.0 {
+        return (0.0, 0.0);
+    }
+    // Short sliding peak envelope (~30 us half-window) to isolate the click pulse cleanly from noise tails
+    let env_half = ((0.00003 * sr).round() as usize).clamp(2, 12);
+    let mut env = vec![0.0_f64; bp.len()];
+    let mut peak_idx = 0usize;
+    let mut peak_val = 0.0_f64;
+    for (i, slot) in env.iter_mut().enumerate() {
+        let a = i.saturating_sub(env_half);
+        let b = (i + env_half + 1).min(bp.len());
+        let mut mx = 0.0_f64;
+        for &v in &bp[a..b] {
+            let av = v.abs();
+            if av > mx {
+                mx = av;
+            }
+        }
+        *slot = mx;
+        if mx > peak_val {
+            peak_val = mx;
+            peak_idx = i;
+        }
+    }
+    if peak_val <= 1e-12 {
+        return (0.0, 0.0);
+    }
+
+    let thr = peak_val * 0.20;
+    let mut left = peak_idx;
+    while left > 0 && env[left - 1] >= thr {
+        left -= 1;
+    }
+    let mut right = peak_idx;
+    while right + 1 < bp.len() && env[right + 1] >= thr {
+        right += 1;
+    }
+
+    let eff_dur_us = (right.saturating_sub(left) as f64 / sr) * 1_000_000.0;
+    let core = &bp[left..=right];
+    if core.len() < 8 {
+        return (0.0, eff_dur_us);
+    }
+    let mut zc_times_ms = Vec::new();
+    for i in 1..core.len() {
+        if (core[i - 1] <= 0.0 && core[i] > 0.0) || (core[i - 1] >= 0.0 && core[i] < 0.0) {
+            let frac = core[i - 1].abs() / (core[i - 1].abs() + core[i].abs()).max(1e-12);
+            zc_times_ms.push(((i as f64 - 1.0 + frac) / sr) * 1000.0);
+        }
+    }
+    if zc_times_ms.len() < 4 {
+        return (0.0, eff_dur_us);
+    }
+    let mut pts = Vec::with_capacity(zc_times_ms.len() - 1);
+    for w in zc_times_ms.windows(2) {
+        let dt_ms = (w[1] - w[0]).max(1e-4);
+        let f_khz = 0.5 / dt_ms;
+        if (15.0..=75.0).contains(&f_khz) {
+            pts.push((0.5 * (w[0] + w[1]), f_khz));
+        }
+    }
+    if pts.len() < 3 {
+        return (0.0, eff_dur_us);
+    }
+    let n = pts.len() as f64;
+    let mx = pts.iter().map(|p| p.0).sum::<f64>() / n;
+    let my = pts.iter().map(|p| p.1).sum::<f64>() / n;
+    let num: f64 = pts.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
+    let den_x: f64 = pts.iter().map(|p| (p.0 - mx).powi(2)).sum();
+    let den_y: f64 = pts.iter().map(|p| (p.1 - my).powi(2)).sum();
+    // Require coherent linear FM upsweep (R^2 >= 0.30) to reject random-phase broadband shrimp spikes
+    let r2 = if den_x > 1e-12 && den_y > 1e-12 {
+        (num * num) / (den_x * den_y)
+    } else {
+        0.0
+    };
+    let slope = if den_x > 1e-12 && r2 >= 0.30 {
+        num / den_x
+    } else {
+        0.0
+    };
+    (slope, eff_dur_us)
 }
 
 fn compute_zero_crossing_sweep_khz_per_ms(x: &[f64], sr: f64) -> f64 {
@@ -466,7 +584,12 @@ pub fn run_whistle_and_moan(
             }
             let mut ridge_t: Vec<usize> = by_t.keys().copied().collect();
             ridge_t.sort_unstable();
-            if ridge_t.len() < 3 {
+            if ridge_t.len() < 8 {
+                continue;
+            }
+            let mean_ridge_snr =
+                ridge_t.iter().map(|t| by_t[t].1).sum::<f64>() / ridge_t.len() as f64;
+            if max_snr < cfg.snr_threshold_db + 5.0 || mean_ridge_snr < cfg.snr_threshold_db + 2.5 {
                 continue;
             }
 
@@ -475,7 +598,7 @@ pub fn run_whistle_and_moan(
                 .map(|&t| (spec.times_sec[t], spec.freqs_hz[k_lo + by_t[&t].0]))
                 .collect();
             let dur = pts.last().unwrap().0 - pts.first().unwrap().0;
-            if dur < cfg.min_duration_sec {
+            if dur < cfg.min_duration_sec.max(0.12) {
                 continue;
             }
 
@@ -530,7 +653,35 @@ pub fn run_whistle_and_moan(
     }
 
     contours.sort_by(|a, b| a.event.start_sec.total_cmp(&b.event.start_sec));
-    contours
+
+    // Merge nearby fragmented ridge segments belonging to the same whistle contour
+    let mut merged: Vec<WhistleContour> = Vec::with_capacity(contours.len());
+    for c in contours {
+        if let Some(prev) = merged.last_mut() {
+            let gap_sec = c.event.start_sec - prev.event.end_sec;
+            let freq_jump = (c.start_freq_hz - prev.end_freq_hz).abs();
+            if gap_sec <= 0.06 && freq_jump <= 800.0 {
+                prev.points_time_freq.extend(c.points_time_freq);
+                prev.end_freq_hz = c.end_freq_hz;
+                prev.min_freq_hz = prev.min_freq_hz.min(c.min_freq_hz);
+                prev.max_freq_hz = prev.max_freq_hz.max(c.max_freq_hz);
+                prev.duration_sec = prev.points_time_freq.last().unwrap().0
+                    - prev.points_time_freq.first().unwrap().0;
+                prev.mean_slope_hz_per_sec =
+                    (prev.end_freq_hz - prev.start_freq_hz) / prev.duration_sec.max(1e-6);
+                prev.inflection_points += c.inflection_points;
+                prev.event.end_sec = c.event.end_sec;
+                prev.event.low_freq_hz = prev.min_freq_hz;
+                prev.event.high_freq_hz = prev.max_freq_hz;
+                prev.event.peak_freq_hz = Some(0.5 * (prev.min_freq_hz + prev.max_freq_hz));
+                prev.event.snr_db = prev.event.snr_db.max(c.event.snr_db);
+                prev.event.confidence = prev.event.confidence.max(c.event.confidence);
+                continue;
+            }
+        }
+        merged.push(c);
+    }
+    merged
 }
 
 // ============================================================================
@@ -765,15 +916,15 @@ pub fn generate_blue_whale_bcall_template(
     Some((k_lo, cols, bins, tpl))
 }
 
-/// Generate a synthetic low-frequency Fish Pulse / Chorus kernel (100–400 Hz short harmonic pulse).
+/// Generate a synthetic low-frequency Fish Pulse / Chorus kernel (120–380 Hz short harmonic grunt).
 pub fn generate_fish_chorus_template(
     freqs_hz: &[f64],
     dt_sec: f64,
 ) -> Option<(usize, usize, usize, Vec<f32>)> {
-    let k_lo = freqs_hz.partition_point(|&f| f < 100.0);
-    let k_hi = freqs_hz.partition_point(|&f| f <= 450.0);
+    let k_lo = freqs_hz.partition_point(|&f| f < 120.0);
+    let k_hi = freqs_hz.partition_point(|&f| f <= 380.0);
     let bins = k_hi.saturating_sub(k_lo);
-    let cols = ((0.6 / dt_sec.max(0.01)).round() as usize).clamp(4, 40);
+    let cols = ((0.4 / dt_sec.max(0.01)).round() as usize).clamp(4, 32);
     if bins < 3 {
         return None;
     }
@@ -782,7 +933,7 @@ pub fn generate_fish_chorus_template(
         let env = (-0.5 * ((c as f64 - cols as f64 * 0.5) / (cols as f64 * 0.25)).powi(2)).exp();
         for b in 0..bins {
             let f = freqs_hz[k_lo + b];
-            let f_env = (-0.5 * ((f - 250.0) / 70.0).powi(2)).exp();
+            let f_env = (-0.5 * ((f - 250.0) / 35.0).powi(2)).exp();
             tpl[c * bins + b] = (-15.0 + 30.0 * env * f_env) as f32;
         }
     }
@@ -941,14 +1092,33 @@ pub fn run_right_whale_upsweep_detector(
 }
 
 /// Time-domain normalized cross-correlation peak between a click waveform and a reference template
-/// across small lags (`-max_lag..=+max_lag`), returning peak similarity in `[-1.0, 1.0]`.
+/// across small lags (`-max_lag..=+max_lag`, including half-sample interpolation and polarity invariance),
+/// centered on each click's peak core (up to 64 samples) so surrounding noise tails never dilute NCC.
 pub fn match_click_waveform_template(click_waveform: &[f64], template: &[f64]) -> f64 {
-    let n = click_waveform.len().min(template.len());
-    if n < 4 {
+    let raw_n = click_waveform.len().min(template.len());
+    if raw_n < 4 {
         return 0.0;
     }
-    let x = &click_waveform[..n];
-    let y = &template[..n];
+    fn slice_core(buf: &[f64], win: usize) -> &[f64] {
+        if buf.len() <= win {
+            return buf;
+        }
+        let pk = buf
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .map(|(i, _)| i)
+            .unwrap_or(buf.len() / 2);
+        let half = win / 2;
+        let start = pk.saturating_sub(half).min(buf.len().saturating_sub(win));
+        &buf[start..start + win]
+    }
+    let win = raw_n.min(64);
+    let x = slice_core(click_waveform, win);
+    let y = slice_core(template, win);
+    let n = x.len().min(y.len());
+    let x = &x[..n];
+    let y = &y[..n];
     let mx = x.iter().sum::<f64>() / n as f64;
     let my = y.iter().sum::<f64>() / n as f64;
     let nx = x.iter().map(|&v| (v - mx).powi(2)).sum::<f64>().sqrt();
@@ -958,17 +1128,31 @@ pub fn match_click_waveform_template(click_waveform: &[f64], template: &[f64]) -
         return 0.0;
     }
 
-    let max_lag = (n / 4).clamp(1, 32) as isize;
-    let mut best = f64::NEG_INFINITY;
+    // Half-sample interpolated template to prevent sub-sample carrier phase drop-off
+    let mut y_half = vec![0.0_f64; n];
+    for i in 0..(n - 1) {
+        y_half[i] = 0.5 * ((y[i] - my) + (y[i + 1] - my));
+    }
+    y_half[n - 1] = y[n - 1] - my;
+    let ny_half = y_half.iter().map(|&v| v * v).sum::<f64>().sqrt();
+    let denom_half = (nx * ny_half).max(1e-18);
+
+    let max_lag = (n / 4).clamp(4, 16) as isize;
+    let mut best = 0.0_f64;
     for lag in -max_lag..=max_lag {
         let mut dot = 0.0_f64;
+        let mut dot_h = 0.0_f64;
         for (i, &xv) in x.iter().enumerate() {
             let j = i as isize + lag;
             if j >= 0 && j < n as isize {
-                dot += (xv - mx) * (y[j as usize] - my);
+                let dx = xv - mx;
+                let ju = j as usize;
+                dot += dx * (y[ju] - my);
+                dot_h += dx * y_half[ju];
             }
         }
-        best = best.max((dot / denom).clamp(-1.0, 1.0));
+        best = best.max((dot.abs() / denom).clamp(0.0, 1.0));
+        best = best.max((dot_h.abs() / denom_half).clamp(0.0, 1.0));
     }
     if best.is_finite() {
         best

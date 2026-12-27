@@ -37,6 +37,7 @@ export type ColormapId =
   | 'inverted_gray';
 
 export type WindowType = 'hann' | 'hamming' | 'blackman' | 'blackman_harris' | 'kaiser';
+export type WindowFn = WindowType;
 
 export interface AudioSummary {
   id: string;
@@ -252,8 +253,57 @@ export interface TelemetryState {
   dspMs: number;
   cacheUsedMb: number;
   cacheLimitMb: number;
+  audioCacheMb?: number;
+  specCacheMb?: number;
+  systemRamMb?: number;
   engineMode: 'tauri' | 'wasm' | 'web-dsp';
   fps: number;
+}
+
+export interface TelemetrySnapshot {
+  cacheUsedMb: number;
+  totalBudgetMb: number;
+  systemRamMb: number;
+  lastDspMs: number;
+  renderer: string;
+  audioCacheMb?: number;
+  specCacheMb?: number;
+}
+
+export interface RecentFileEntry {
+  path: string;
+  name: string;
+  openedAt: string;
+}
+
+export interface UserSettings {
+  theme: ThemeId;
+  defaultColormap: ColormapId;
+  defaultNfft: number;
+  defaultWindow: WindowFn;
+  defaultOverlapPct: number;
+  defaultWelchMode: 'mean' | 'median';
+  defaultRegionPack: string;
+  defaultScope: DetectorScope;
+  defaultReplaceDetections: boolean;
+  defaultPlaybackSpeed: number;
+  defaultFollowPlayhead: boolean;
+  autoSaveSession: boolean;
+  ramLimitMb: number;
+  recentFiles: Array<{ path: string; name: string; openedAt: string }>;
+}
+
+export interface ClearCacheResult {
+  freedAudioMb: number;
+  freedSpecMb: number;
+  totalFreedMb: number;
+}
+
+export interface StorageStats {
+  crashLogCount: number;
+  crashLogKb: number;
+  settingsPath: string;
+  settingsKb: number;
 }
 
 export interface DiagnosticEntry {

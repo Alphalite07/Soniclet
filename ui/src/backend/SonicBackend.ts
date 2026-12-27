@@ -4,6 +4,7 @@ import type {
   AudioSummary,
   BearingTrackPoint,
   CalibrationState,
+  ClearCacheResult,
   ClickQaItem,
   DetectorHit,
   DetectorRunOutput,
@@ -21,6 +22,7 @@ import type {
   SoundscapeResult,
   SpectrogramTile,
   SpermIpiInfo,
+  StorageStats,
   SubModeId,
   ThemeId,
   ViewId,
@@ -334,6 +336,8 @@ interface RustTelemetrySnapshot {
   system_ram_mb: number;
   last_dsp_ms: number;
   renderer: string;
+  audio_cache_mb?: number;
+  spec_cache_mb?: number;
 }
 
 interface WasmEngineHandle {
@@ -433,6 +437,7 @@ interface WasmEngineHandle {
   export_selections_text: (format: string, selections_json: string) => string;
   get_telemetry: () => string;
   set_memory_budget: (budget_mb: number) => string;
+  clear_caches?: () => string;
   get_playback_pcm_chunk?: (
     channel: number,
     start_sec: number,
@@ -2075,7 +2080,28 @@ export class SonicBackend {
         : this.wasmEngine
           ? this.wasmEngine.get_telemetry()
           : null;
-      return raw ? (JSON.parse(raw) as RustTelemetrySnapshot) : null;
+      if (!raw) return null;
+      const parsed = (typeof raw === 'string' ? JSON.parse(raw) : raw) as RustTelemetrySnapshot & {
+        audioCacheMb?: number;
+        specCacheMb?: number;
+      };
+      const audioCacheMb =
+        typeof parsed.audio_cache_mb === 'number'
+          ? parsed.audio_cache_mb
+          : typeof parsed.audioCacheMb === 'number'
+            ? parsed.audioCacheMb
+            : undefined;
+      const specCacheMb =
+        typeof parsed.spec_cache_mb === 'number'
+          ? parsed.spec_cache_mb
+          : typeof parsed.specCacheMb === 'number'
+            ? parsed.specCacheMb
+            : undefined;
+      return {
+        ...parsed,
+        audio_cache_mb: audioCacheMb,
+        spec_cache_mb: specCacheMb,
+      };
     } catch (err) {
       this.reportError('Telemetry', err);
       return null;
@@ -2092,6 +2118,107 @@ export class SonicBackend {
       return raw ? (JSON.parse(raw) as RustTelemetrySnapshot) : null;
     } catch (err) {
       this.reportError('MemoryBudget', err);
+      return null;
+    }
+  }
+
+  public async clearCaches(): Promise<ClearCacheResult> {
+    try {
+      const raw = this.isTauri
+        ? await this.invokeTauri<string | Record<string, unknown>>('clear_caches')
+        : this.wasmEngine?.clear_caches
+          ? this.wasmEngine.clear_caches()
+          : null;
+      let freedAudioMb = 0;
+      let freedSpecMb = 0;
+      let totalFreedMb = 0;
+      if (raw) {
+        const obj = (typeof raw === 'string' ? JSON.parse(raw) : raw) as Record<string, unknown>;
+        freedAudioMb = Number(obj.freed_audio_mb ?? obj.freedAudioMb ?? 0) || 0;
+        freedSpecMb = Number(obj.freed_spec_mb ?? obj.freedSpecMb ?? 0) || 0;
+        totalFreedMb =
+          Number(obj.total_freed_mb ?? obj.totalFreedMb ?? freedAudioMb + freedSpecMb) || 0;
+      }
+      await this.getTelemetry();
+      return {
+        freedAudioMb: Number(freedAudioMb.toFixed(2)),
+        freedSpecMb: Number(freedSpecMb.toFixed(2)),
+        totalFreedMb: Number(totalFreedMb.toFixed(2)),
+      };
+    } catch (err) {
+      throw this.reportError('ClearCaches', err);
+    }
+  }
+
+  public async getStorageStats(): Promise<StorageStats> {
+    if (this.isTauri) {
+      try {
+        const raw = await this.invokeTauri<string | Record<string, unknown>>('get_storage_stats');
+        const obj = (typeof raw === 'string' ? JSON.parse(raw) : raw) as Record<string, unknown>;
+        return {
+          crashLogCount: Number(obj.crash_log_count ?? obj.crashLogCount ?? 0) || 0,
+          crashLogKb: Number(obj.crash_log_kb ?? obj.crashLogKb ?? 0) || 0,
+          settingsPath: String(obj.settings_path ?? obj.settingsPath ?? 'soniclet_settings.json'),
+          settingsKb: Number(obj.settings_kb ?? obj.settingsKb ?? 0) || 0,
+        };
+      } catch (err) {
+        this.reportError('StorageStats', err);
+        return {
+          crashLogCount: 0,
+          crashLogKb: 0,
+          settingsPath: 'soniclet_settings.json',
+          settingsKb: 0,
+        };
+      }
+    }
+    let settingsBytes = 0;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem('soniclet.settings.v1') ?? '';
+        settingsBytes = new Blob([raw]).size;
+      }
+    } catch {
+      settingsBytes = 0;
+    }
+    return {
+      crashLogCount: 0,
+      crashLogKb: 0,
+      settingsPath: 'Browser localStorage (soniclet.settings.v1)',
+      settingsKb: Number((settingsBytes / 1024).toFixed(2)),
+    };
+  }
+
+  public async clearCrashLogs(): Promise<{ deletedCount: number; freedKb: number }> {
+    if (!this.isTauri) {
+      return { deletedCount: 0, freedKb: 0 };
+    }
+    try {
+      const raw = await this.invokeTauri<string | Record<string, unknown>>('clear_crash_logs');
+      const obj = (typeof raw === 'string' ? JSON.parse(raw) : raw) as Record<string, unknown>;
+      return {
+        deletedCount: Number(obj.deleted_count ?? obj.deletedCount ?? 0) || 0,
+        freedKb: Number(obj.freed_kb ?? obj.freedKb ?? 0) || 0,
+      };
+    } catch (err) {
+      throw this.reportError('ClearCrashLogs', err);
+    }
+  }
+
+  public async saveUserSettingsFile(json: string): Promise<void> {
+    if (!this.isTauri) return;
+    try {
+      await this.invokeTauri<void>('save_user_settings_file', { json });
+    } catch (err) {
+      this.reportError('SaveUserSettings', err);
+    }
+  }
+
+  public async loadUserSettingsFile(): Promise<string | null> {
+    if (!this.isTauri) return null;
+    try {
+      const raw = await this.invokeTauri<string | null>('load_user_settings_file');
+      return typeof raw === 'string' && raw.trim().length > 0 ? raw : null;
+    } catch {
       return null;
     }
   }

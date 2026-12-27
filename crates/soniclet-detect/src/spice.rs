@@ -404,7 +404,7 @@ pub fn run_spice_batch_detector(
     let use_snr_mode = cfg.threshold_mode == SpiceThresholdMode::SnrDb
         || matches!(calibration, CalibrationMode::Uncalibrated) && cfg.db_pp_threshold > 100.0 && median_tf_db == 0.0;
 
-    let (count_thresh_sq, median_noise, snr_lin_ratio) = if !use_snr_mode {
+    let (count_thresh_sq, _median_noise, _snr_lin_ratio) = if !use_snr_mode {
         // sp_dt_set_count_threshold.m: countThresh = (10^((dBppThreshold - median(xfrOffset))/20)) / 2
         let ct = 10.0_f64.powf((cfg.db_pp_threshold - median_tf_db) / 20.0) * 0.5;
         (ct * ct, 0.0, 0.0)
@@ -412,28 +412,19 @@ pub fn run_spice_batch_detector(
         let stride = (n / 16_384).max(1);
         let mut samp_e: Vec<f64> = energy.iter().step_by(stride).copied().collect();
         samp_e.sort_by(|a, b| a.total_cmp(b));
+        // Median amplitude scaled by 1.15 accounts for dense click-bout inflation (~2 dB) while remaining scale-invariant
         let med_e = samp_e[samp_e.len() / 2].max(1e-24);
-        let med_n = med_e.sqrt();
-        // Ratio form (10^(snr/10) * med_n) is scale-invariant across 16-bit counts & normalized floats!
-        let lin_ratio = 10.0_f64.powf(cfg.snr_threshold_db / 10.0);
-        (0.0, med_n, lin_ratio)
+        let rms_noise = med_e.sqrt() * 1.15;
+        let lin_ratio = 10.0_f64.powf(cfg.snr_threshold_db / 20.0);
+        let ct = rms_noise * lin_ratio.max(2.0);
+        (ct * ct, rms_noise, lin_ratio)
     };
 
     // --- STAGE 1: Low-Resolution Detector (`sp_dt_LR.m`) ---
     let lr_buf = ((cfg.lr_buffer_sec * sample_rate).round() as usize).max(4);
-    let smooth_lr = if use_snr_mode {
-        fast_smooth(&energy, min_dur_samps)
-    } else {
-        Vec::new()
-    };
     let mut lr_spans: Vec<(usize, usize)> = Vec::new();
-    for i in 0..n {
-        let hit = if !use_snr_mode {
-            energy[i] > count_thresh_sq
-        } else {
-            smooth_lr[i].sqrt() > median_noise * snr_lin_ratio.max(1.5)
-        };
-        if hit {
+    for (i, &ev) in energy.iter().enumerate() {
+        if ev > count_thresh_sq {
             let s = i.saturating_sub(lr_buf);
             let e = (i + lr_buf).min(n - 1);
             if let Some(last) = lr_spans.last_mut() {
@@ -463,18 +454,9 @@ pub fn run_spice_batch_detector(
         let exp_thresh = percentile(&sorted_e, cfg.energy_prctile);
 
         let mut cand_indices: Vec<usize> = Vec::new();
-        if !use_snr_mode {
-            for (k, &ev) in seg_e.iter().enumerate() {
-                if ev > count_thresh_sq {
-                    cand_indices.push(k);
-                }
-            }
-        } else {
-            let seg_sm_dur = fast_smooth(seg_e, min_dur_samps);
-            for (k, &sv) in seg_sm_dur.iter().enumerate() {
-                if sv.sqrt() > median_noise * snr_lin_ratio.max(1.5) {
-                    cand_indices.push(k);
-                }
+        for (k, &ev) in seg_e.iter().enumerate() {
+            if ev > count_thresh_sq {
+                cand_indices.push(k);
             }
         }
         if cand_indices.is_empty() {
@@ -567,12 +549,22 @@ pub fn run_spice_batch_detector(
         }
     }
     bg_sq_samples.sort_by(|a, b| a.total_cmp(b));
-    let est_noise = bg_sq_samples
-        .get(bg_sq_samples.len() / 2)
-        .copied()
-        .unwrap_or(1e-24)
-        .max(1e-24)
-        .sqrt();
+    let est_noise = if use_snr_mode {
+        bg_sq_samples
+            .get(bg_sq_samples.len() / 2)
+            .copied()
+            .unwrap_or(1e-24)
+            .max(1e-24)
+            .sqrt()
+            * 1.15
+    } else {
+        bg_sq_samples
+            .get(bg_sq_samples.len() / 2)
+            .copied()
+            .unwrap_or(1e-24)
+            .max(1e-24)
+            .sqrt()
+    };
 
     let sub_db = 10.0 * (sample_rate / fft_size as f64).log10();
     let hr_buf_samps = (cfg.hr_buffer_sec * sample_rate).round() as usize;
@@ -712,8 +704,13 @@ pub fn run_spice_batch_detector(
         let tf_peak = tf_offsets_db.get(pos_mx).copied().unwrap_or(0.0);
         let pp_signal_db = 20.0 * pp_count.log10() + tf_peak;
 
-        let est_sig = (click.iter().map(|v| v * v).sum::<f64>() / click.len().max(1) as f64).sqrt();
-        let snr_db = 10.0 * (est_sig / est_noise).max(1e-12).log10();
+        let est_sig = if use_snr_mode {
+            c_max.abs().max(c_min.abs())
+        } else {
+            (click.iter().map(|v| v * v).sum::<f64>() / click.len().max(1) as f64).sqrt()
+        };
+        let eff_noise = est_noise.max(1e-12);
+        let snr_db = 20.0 * (est_sig / eff_noise).max(1e-12).log10();
 
         // Exact SPICE pruning conditions (`sp_dt_parameters.m` lines 242-255)
         let fails_thresh = if !use_snr_mode {
@@ -999,22 +996,45 @@ pub fn run_spice_click_detector(
         tkeo[i] = (filtered[i] * filtered[i] - filtered[i - 1] * filtered[i + 1]).abs();
     }
 
-    // Robust Median + MAD noise floor (strided subsample for O(N) speed on massive segments)
-    let stride = (n / 16_384).max(1);
-    let mut sample_tkeo: Vec<f64> = tkeo.iter().step_by(stride).copied().collect();
-    sample_tkeo.sort_by(|a, b| a.total_cmp(b));
-    let median = sample_tkeo[sample_tkeo.len() / 2];
+    // Guard first/last 5 ms against bandpass onset/offset filter ringing on continuous tones
+    let edge_guard = ((0.005 * sample_rate).round() as usize).min(n / 4);
+    let inner_start = edge_guard.max(1);
+    let inner_end = n.saturating_sub(edge_guard).saturating_sub(1);
+    if inner_start >= inner_end {
+        return Ok(Vec::new());
+    }
 
-    let mut abs_devs: Vec<f64> = sample_tkeo.iter().map(|&v| (v - median).abs()).collect();
-    abs_devs.sort_by(|a, b| a.total_cmp(b));
-    let mad_raw = abs_devs[abs_devs.len() / 2] * 1.4826;
-    let max_tkeo = tkeo.iter().copied().fold(0.0f64, f64::max);
-    let mad = if mad_raw < 1e-12 {
-        (max_tkeo * 1e-5).max(1e-18)
+    // Lower-tail quantile noise estimator in linear amplitude domain (sqrt(TKEO)):
+    // On Gaussian noise, z(0.25) - z(0.10) = 0.6071*sigma, so (q25 - q10)/0.6071 == exact sigma,
+    // while remaining 100% immune to upper-tail inflation even on dense 200+ click/s dolphin bouts!
+    let inner_tkeo = &tkeo[inner_start..inner_end];
+    let stride = (inner_tkeo.len() / 16_384).max(1);
+    let mut sample_amp: Vec<f64> = inner_tkeo.iter().step_by(stride).map(|&v| v.sqrt()).collect();
+    sample_amp.sort_by(|a, b| a.total_cmp(b));
+    let n_s = sample_amp.len();
+    let q10_amp = sample_amp[n_s / 10];
+    let q25_amp = sample_amp[n_s / 4];
+    let median_amp = sample_amp[n_s / 2];
+
+    let q_spread = (q25_amp - q10_amp).max(0.0);
+    let max_amp = inner_tkeo.iter().copied().fold(0.0f64, f64::max).sqrt();
+    let sigma_amp = if q_spread < 1e-12 {
+        let lower_spread = (median_amp - q25_amp).max(0.0);
+        if lower_spread < 1e-12 {
+            (max_amp * 1e-5).max(1e-12)
+        } else {
+            lower_spread * 1.4826
+        }
     } else {
-        mad_raw
+        q_spread / 0.6071
     };
-    let threshold = median + cfg.tkeo_mad_multiplier * mad;
+    // Enforce a minimum 2.8x median_amp crest guard so constant-envelope pure sines
+    // (where sqrt(TKEO) is nearly constant -> tiny q_spread) and quiet noise tails never false-trigger.
+    let thresh_amp = (q25_amp + (cfg.tkeo_mad_multiplier + 0.6745) * sigma_amp)
+        .max(median_amp * 2.8);
+    let threshold = thresh_amp * thresh_amp;
+    let median = q25_amp * q25_amp;
+    let mad = sigma_amp * sigma_amp;
 
     let min_gap_samples =
         (((cfg.min_ici_ms * 1e-3) * sample_rate).round().max(1.0) as usize).min(n);
@@ -1022,14 +1042,15 @@ pub fn run_spice_click_detector(
         .round()
         .max(8.0) as usize)
         .min(n);
+    let peak_search_win = half_win.min(min_gap_samples).max(1);
 
-    // Peak picking with refractory window
+    // Peak picking with local peak window + refractory lockout (excluding edge_guard)
     let mut peak_indices: Vec<(usize, f64)> = Vec::new();
-    let mut i = 1usize;
-    while i < n - 1 {
+    let mut i = inner_start;
+    while i < inner_end {
         if tkeo[i] >= threshold {
-            // Find local maximum within the click window
-            let search_end = i.saturating_add(min_gap_samples).min(n - 1);
+            // Find local maximum within the click envelope (not across the whole ICI!)
+            let search_end = i.saturating_add(peak_search_win).min(inner_end);
             let mut best_i = i;
             let mut best_val = tkeo[i];
             for (j, &val) in tkeo.iter().enumerate().take(search_end).skip(i + 1) {
@@ -1183,5 +1204,74 @@ mod spice_batch_tests {
             assert_eq!(ck.msn_waveform.len(), 200);
             assert_eq!(ck.msp_spectrum_db.len(), out.f_khz.len());
         }
+    }
+
+    #[test]
+    fn spice_snr_db_mode_uses_20log10_amplitude_scaling() {
+        let fs = 96_000.0;
+        let n = (fs * 0.5) as usize;
+        let mut sig = vec![0.0f64; n];
+        let mut seed = 1337u64;
+        for s in &mut sig {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            // ~0.01 peak noise floor
+            *s = (((seed >> 33) as f64 / u32::MAX as f64) - 0.5) * 0.02;
+        }
+        // Inject 4 clicks at ~15 dB amplitude SNR (~5.6x noise -> amplitude ~0.06, well above 12 dB = 4x,
+        // but would have been missed by the old buggy 10^(12/10) = 15.8x threshold!)
+        for k in 0..4usize {
+            let c = (0.08 + k as f64 * 0.10) * fs;
+            let c = c.round() as isize;
+            for d in -40..=40 {
+                let idx = c + d;
+                if idx >= 0 && (idx as usize) < n {
+                    let dt = d as f64 / fs;
+                    let env = (-0.5 * (dt / 0.00008).powi(2)).exp();
+                    sig[idx as usize] += 0.08 * env * (2.0 * PI * 25_000.0 * dt).cos();
+                }
+            }
+        }
+        let cfg = SpiceBatchConfig {
+            threshold_mode: SpiceThresholdMode::SnrDb,
+            snr_threshold_db: 12.0,
+            bp_low_hz: 10_000.0,
+            bp_high_hz: 45_000.0,
+            ..SpiceBatchConfig::default()
+        };
+        let out = run_spice_batch_detector(
+            &sig,
+            fs,
+            &CalibrationMode::Uncalibrated,
+            SampleRepresentation::NormalizedFullScale,
+            &cfg,
+        )
+        .expect("spice snr_db");
+        assert_eq!(out.clicks.len(), 4, "Expected 4 clicks at 12 dB amplitude SNR, got {}", out.clicks.len());
+    }
+
+    #[test]
+    fn spice_click_detector_ignores_edge_transient_ringing_on_pure_sine() {
+        let fs = 96_000.0;
+        let n = (fs * 1.0) as usize;
+        // Pure continuous 2 kHz sine wave (out-of-band for 10-45 kHz click detector)
+        let sig: Vec<f64> = (0..n)
+            .map(|i| 0.8 * (2.0 * PI * 2_000.0 * i as f64 / fs).sin())
+            .collect();
+        let clicks = run_spice_click_detector(
+            &sig,
+            fs,
+            &SpiceClickConfig {
+                low_freq_hz: 10_000.0,
+                high_freq_hz: 45_000.0,
+                tkeo_mad_multiplier: 6.0,
+                ..SpiceClickConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            clicks.is_empty(),
+            "Pure 2 kHz sine must produce 0 clicks (no edge ringing), got {}",
+            clicks.len()
+        );
     }
 }
