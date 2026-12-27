@@ -1,5 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   AudioWaveform,
   Check,
   ChevronLeft,
@@ -11,6 +12,7 @@ import {
   FolderOpen,
   Loader2,
   Maximize2,
+  PenTool,
   Play,
   SkipBack,
   SkipForward,
@@ -33,10 +35,12 @@ import type {
   DetectorHit,
   DetectorScope,
   DspParams,
+  PitchContourResult,
   ProgressEventPayload,
   SelectionRow,
   SpectrogramTile,
   SubModeId,
+  TracedContourResult,
   WaveformData,
 } from '../types/soniclet';
 
@@ -66,6 +70,9 @@ interface WorkspaceViewProps {
   selections: SelectionRow[];
   selectedRowId: string | null;
   hits: DetectorHit[];
+  densityHistogram?: number[];
+  globalWaveformPeak?: number;
+  defaultScope?: DetectorScope;
   detectorBusy: boolean;
   activeProgress: ProgressEventPayload | null;
   showOverlays: boolean;
@@ -73,6 +80,7 @@ interface WorkspaceViewProps {
   onChangeSubmode: (m: SubModeId) => void;
   onChangeParams: (patch: Partial<DspParams>) => void;
   onChangeViewRange: (s: number, e: number) => void;
+  onScrubbingChange?: (scrubbing: boolean) => void;
   onSeek: (sec: number) => void;
   onAddSelection: (sel: Omit<SelectionRow, 'id'>) => void;
   onSelectSelection: (id: string) => void;
@@ -116,6 +124,7 @@ const SUBMODES: { id: SubModeId; label: string }[] = [
   { id: 'welch', label: 'Welch PSD' },
   { id: 'triton', label: 'Triton 4-Panel' },
   { id: 'raven', label: 'Raven Pro' },
+  { id: 'compare', label: 'Compare A | B' },
 ];
 
 const DETECTOR_OPTIONS: {
@@ -150,6 +159,7 @@ const DETECTOR_OPTIONS: {
   { id: 'beamformer', label: '2D Localizer / Beamformer', defLowHz: 50, defHighHz: 4000, defSnr: 6 },
   { id: 'reef_snap', label: 'Reef Snap Ecology', defLowHz: 2000, defHighHz: 20000, defSnr: 6 },
   { id: 'vad', label: 'VAD Segmenter', defLowHz: 50, defHighHz: 12000, defSnr: 6 },
+  { id: 'nonlinear_nlp', label: 'Non-Linear Vocalizations (NLP)', defLowHz: 200, defHighHz: 12000, defSnr: 6 },
 ];
 
 export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
@@ -160,12 +170,16 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   waveform,
   params,
   calibration,
+  channel,
   viewStartSec,
   viewEndSec,
   playheadSec,
   selections,
   selectedRowId,
   hits,
+  densityHistogram,
+  globalWaveformPeak,
+  defaultScope,
   detectorBusy,
   activeProgress,
   showOverlays,
@@ -173,6 +187,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   onChangeSubmode,
   onChangeParams,
   onChangeViewRange,
+  onScrubbingChange,
   onSeek,
   onAddSelection,
   onSelectSelection,
@@ -193,7 +208,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   const [detectorSnrDb, setDetectorSnrDb] = useState(6.0);
   const [detLowHz, setDetLowHz] = useState(200);
   const [detHighHz, setDetHighHz] = useState(4000);
-  const [detScope, setDetScope] = useState<DetectorScope>('view');
+  const [detScope, setDetScope] = useState<DetectorScope>(defaultScope ?? 'view');
   const [rangeStartSec, setRangeStartSec] = useState(0);
   const [rangeEndSec, setRangeEndSec] = useState(30);
   const [configDrawerOpen, setConfigDrawerOpen] = useState(false);
@@ -201,9 +216,155 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     () => buildDefaultDetectorParams('bled'),
   );
   const [multiLineRows, setMultiLineRows] = useState(3);
-
   const nyqHz = Math.max(50, (summary?.sampleRateHz ?? 48000) * 0.5);
   const totalDur = summary?.durationSec ?? 0;
+
+  // Wave 3: Live f0 / HNR pitch contour overlay
+  const [pitchEnabled, setPitchEnabled] = useState(false);
+  const [pitchBusy, setPitchBusy] = useState(false);
+  const [pitchContour, setPitchContour] = useState<PitchContourResult | null>(null);
+
+  // Wave 3: Manual point-click whistle contour tracer
+  const [traceMode, setTraceMode] = useState(false);
+  const [tracedPoints, setTracedPoints] = useState<[number, number][]>([]);
+  const [traceBusy, setTraceBusy] = useState(false);
+  const [traceResult, setTraceResult] = useState<TracedContourResult | null>(null);
+
+  // Wave 3: Compare A | B secondary tile
+  const [compareChannelB, setCompareChannelB] = useState(1);
+  const [compareTileB, setCompareTileB] = useState<SpectrogramTile | null>(null);
+  const [compareBusy, setCompareBusy] = useState(false);
+
+  // Reset pitch/trace on recording change
+  useEffect(() => {
+    setPitchContour(null);
+    setTracedPoints([]);
+    setTraceResult(null);
+    setCompareTileB(null);
+    if (summary && summary.channels > 1) {
+      setCompareChannelB(channel === 0 ? 1 : 0);
+    }
+  }, [summary?.id, summary, channel]);
+
+  // Fetch live f0 / HNR pitch contour when enabled
+  useEffect(() => {
+    if (!pitchEnabled || !summary) {
+      setPitchContour(null);
+      return;
+    }
+    let cancelled = false;
+    setPitchBusy(true);
+    const minF0 = Math.max(20, Math.min(detLowHz, nyqHz * 0.4));
+    const maxF0 = Math.max(minF0 + 50, Math.min(nyqHz * 0.95, Math.max(detHighHz, 4000)));
+    void sonicBackend
+      .computePitchContour(viewStartSec, viewEndSec, minF0, maxF0, channel)
+      .then((res) => {
+        if (!cancelled) setPitchContour(res);
+      })
+      .catch(() => {
+        if (!cancelled) setPitchContour(null);
+      })
+      .finally(() => {
+        if (!cancelled) setPitchBusy(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [pitchEnabled, summary?.id, viewStartSec, viewEndSec, detLowHz, detHighHz, nyqHz, summary]);
+
+  // Fetch synchronized Tile B for Compare A | B submode
+  useEffect(() => {
+    if (submode !== 'compare' || !summary) return;
+    let cancelled = false;
+    setCompareBusy(true);
+    const isMultiCh = summary.channels >= 2;
+    const chB = isMultiCh ? Math.min(summary.channels - 1, Math.max(0, compareChannelB)) : channel;
+    const paramsB: DspParams = isMultiCh ? params : { ...params, bypassFilters: true };
+    void sonicBackend
+      .computeSpectrogramTile(chB, viewStartSec, viewEndSec, paramsB, 'stft', false)
+      .then((tB) => {
+        if (!cancelled) setCompareTileB(tB);
+      })
+      .catch(() => {
+        if (!cancelled) setCompareTileB(null);
+      })
+      .finally(() => {
+        if (!cancelled) setCompareBusy(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    submode,
+    summary,
+    channel,
+    compareChannelB,
+    viewStartSec,
+    viewEndSec,
+    params.nfft,
+    params.winLen,
+    params.overlapPct,
+    params.windowType,
+    params.bypassFilters,
+    params.filterEnabled,
+    params.filterLowHz,
+    params.filterHighHz,
+    params.shrimpVetoEnabled,
+    params.denoiseEnabled,
+    params.denoiseStrength,
+    params.hpssMode,
+    params,
+  ]);
+
+  const handleAnalyzeTrace = async () => {
+    if (tracedPoints.length < 2) return;
+    setTraceBusy(true);
+    try {
+      const sorted = [...tracedPoints].sort((a, b) => a[0] - b[0]);
+      const res = await sonicBackend.analyzeTracedContour(sorted, channel);
+      setTraceResult(res);
+    } catch {
+      // Reported via sonicBackend.onError
+    } finally {
+      setTraceBusy(false);
+    }
+  };
+
+  const handleSaveTraceAsSelection = () => {
+    if (tracedPoints.length < 2) return;
+    const times = tracedPoints.map((p) => p[0]);
+    const freqs = tracedPoints.map((p) => p[1]);
+    const t0 = Math.min(...times);
+    const t1 = Math.max(...times);
+    const fLo = Math.min(...freqs);
+    const fHi = Math.max(...freqs);
+    onAddSelection({
+      beginTimeSec: Number(t0.toFixed(3)),
+      endTimeSec: Number(Math.max(t0 + 0.01, t1).toFixed(3)),
+      lowFreqHz: Math.round(fLo),
+      highFreqHz: Math.round(Math.max(fLo + 10, fHi)),
+      peakFreqHz: Math.round(traceResult?.mean_freq_hz ?? (fLo + fHi) * 0.5),
+      deltaTimeMs: Math.max(1, Math.round((t1 - t0) * 1000)),
+      deltaFreqHz: Math.max(1, Math.round(fHi - fLo)),
+      snrDb: traceResult ? Number(traceResult.hnr_db.toFixed(1)) : 0,
+      label: 'Traced Contour',
+      species: traceResult?.predicted_species || 'Whistle',
+      status: 'unreviewed',
+      confidence: traceResult?.confidence ?? 0.9,
+      source: 'manual',
+      channel,
+      notes: traceResult?.nlp_flags?.length
+        ? `NLP: ${traceResult.nlp_flags.join(', ')}`
+        : `ROCCA trace (${tracedPoints.length} pts)`,
+    });
+  };
+
+  // A2: Sync detScope with Settings defaultScope when changed
+  React.useEffect(() => {
+    if (defaultScope) {
+      setDetScope(defaultScope);
+    }
+  }, [defaultScope]);
 
   // Keep Range inputs valid when loading a new file
   React.useEffect(() => {
@@ -487,6 +648,36 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           >
             {showOverlays ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
           </button>
+
+          {/* Wave 3: Live f0 / HNR Pitch Contour Toggle */}
+          <button
+            type="button"
+            onClick={() => setPitchEnabled((v) => !v)}
+            className={`px-1.5 py-0.5 rounded-sm border text-[10.5px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap ${
+              pitchEnabled
+                ? 'border-[#22d3ee]/60 bg-[#22d3ee]/15 text-[#22d3ee]'
+                : 'border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--accent)]'
+            }`}
+            title="Toggle live f₀ pitch contour & HNR overlay on spectrogram"
+          >
+            {pitchBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <Activity className="w-3 h-3" />}
+            f₀ / HNR
+          </button>
+
+          {/* Wave 3: Manual Point-Click Whistle Contour Tracer Toggle */}
+          <button
+            type="button"
+            onClick={() => setTraceMode((v) => !v)}
+            className={`px-1.5 py-0.5 rounded-sm border text-[10.5px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap ${
+              traceMode
+                ? 'border-[var(--warn)] bg-[var(--warn-soft)] text-[var(--warn)] font-semibold'
+                : 'border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--accent)]'
+            }`}
+            title="Manual Point-Click Whistle Contour Tracer (ROCCA + NLP analysis)"
+          >
+            <PenTool className="w-3 h-3" />
+            Trace
+          </button>
         </div>
       </div>
 
@@ -747,11 +938,120 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         </div>
       )}
 
+      {/* Wave 3: Compact Manual Whistle Contour Tracer & ROCCA/NLP Analysis Card */}
+      {(traceMode || tracedPoints.length > 0 || traceResult) && (
+        <div className="shrink-0 px-3 py-1.5 border-b border-[var(--border)] bg-[var(--bg-elevated)] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <span className="font-semibold text-[var(--warn)] flex items-center gap-1 shrink-0">
+              <PenTool className="w-3.5 h-3.5" />
+              Whistle Tracer
+            </span>
+            <span className="font-mono-num text-[var(--text-muted)] shrink-0">
+              {tracedPoints.length} pts
+            </span>
+            <button
+              type="button"
+              disabled={tracedPoints.length < 2 || traceBusy}
+              onClick={() => void handleAnalyzeTrace()}
+              className="px-2 py-0.5 rounded-sm bg-[var(--accent)] text-[var(--accent-text)] font-semibold disabled:opacity-40 flex items-center gap-1"
+            >
+              {traceBusy && <Loader2 className="w-3 h-3 animate-spin" />}
+              Analyze Trace
+            </button>
+            <button
+              type="button"
+              disabled={tracedPoints.length < 2}
+              onClick={handleSaveTraceAsSelection}
+              className="px-2 py-0.5 rounded-sm bg-[var(--bg-surface)] border border-[var(--border)] hover:border-[var(--ok)] text-[var(--text-primary)] disabled:opacity-40"
+            >
+              Save as Selection
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTracedPoints([]);
+                setTraceResult(null);
+              }}
+              className="px-2 py-0.5 rounded-sm bg-[var(--bg-surface)] border border-[var(--border)] hover:border-[var(--err)] text-[var(--text-muted)] hover:text-[var(--err)]"
+            >
+              Clear Trace
+            </button>
+          </div>
+
+          {traceResult && (
+            <div className="w-full pt-1.5 mt-1 border-t border-[var(--border)] flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] font-mono-num">
+              <span>
+                <span className="text-[var(--text-muted)]">Dur:</span>{' '}
+                <strong className="text-[var(--text-primary)]">{(traceResult.duration_sec * 1000).toFixed(0)} ms</strong>
+              </span>
+              <span>
+                <span className="text-[var(--text-muted)]">Freq:</span>{' '}
+                <strong className="text-[var(--text-primary)]">
+                  {Math.round(traceResult.min_freq_hz)}–{Math.round(traceResult.max_freq_hz)} Hz
+                </strong>{' '}
+                (μ {Math.round(traceResult.mean_freq_hz)} Hz)
+              </span>
+              <span>
+                <span className="text-[var(--text-muted)]">BW:</span>{' '}
+                <strong className="text-[var(--text-primary)]">{Math.round(traceResult.bandwidth_hz)} Hz</strong>
+              </span>
+              <span>
+                <span className="text-[var(--text-muted)]">Inflect:</span>{' '}
+                <strong className="text-[var(--text-primary)]">{traceResult.inflection_count}</strong>
+              </span>
+              <span>
+                <span className="text-[var(--text-muted)]">Species:</span>{' '}
+                <strong className="text-[var(--accent)]">
+                  {traceResult.predicted_species} ({Math.round(traceResult.confidence * 100)}%)
+                </strong>
+              </span>
+              <span>
+                <span className="text-[var(--text-muted)]">SHR:</span>{' '}
+                <strong className="text-[var(--text-primary)]">{traceResult.shr_db.toFixed(1)} dB</strong>
+              </span>
+              <span>
+                <span className="text-[var(--text-muted)]">HNR:</span>{' '}
+                <strong className="text-[var(--text-primary)]">{traceResult.hnr_db.toFixed(1)} dB</strong>
+              </span>
+              <span>
+                <span className="text-[var(--text-muted)]">Max Jump:</span>{' '}
+                <strong className="text-[var(--text-primary)]">{Math.round(traceResult.max_jump_hz)} Hz</strong>
+              </span>
+              <span>
+                <span className="text-[var(--text-muted)]">Entropy:</span>{' '}
+                <strong className="text-[var(--text-primary)]">{traceResult.chaos_entropy.toFixed(2)}</strong>
+              </span>
+              <span className="flex items-center gap-1">
+                <span className="text-[var(--text-muted)]">NLP:</span>
+                {traceResult.nlp_flags.length > 0 ? (
+                  traceResult.nlp_flags.map((flag) => (
+                    <span
+                      key={flag}
+                      className="px-1.5 py-0.5 rounded-xs bg-[var(--warn-soft)] text-[var(--warn)] text-[9.5px]"
+                    >
+                      {flag}
+                    </span>
+                  ))
+                ) : (
+                  <span className="text-[var(--ok)]">Tonal / Clean</span>
+                )}
+              </span>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Mode Content */}
       <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
         {(submode === 'studio' || submode === 'ltsa' || submode === 'mel') && (
           <>
-            <WaveformStrip waveform={waveform} playheadSec={playheadSec} onSeek={onSeek} height={54} />
+            <WaveformStrip
+              waveform={waveform}
+              playheadSec={playheadSec}
+              onSeek={onSeek}
+              height={54}
+              globalPeak={globalWaveformPeak}
+            />
             <div className="flex-1 min-h-0">
               <SpectrogramCanvas
                 tile={submode === 'ltsa' ? (ltsaTile ?? tile) : tile}
@@ -763,11 +1063,18 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 selections={selections}
                 selectedRowId={selectedRowId}
                 hits={hits}
+                densityHistogram={densityHistogram}
                 showOverlays={showOverlays}
                 activeProgress={activeProgress}
+                pitchContour={pitchEnabled ? pitchContour : null}
+                traceMode={traceMode}
+                tracedPoints={tracedPoints}
+                onAddTracePoint={(pt) => setTracedPoints((prev) => [...prev, pt])}
+                onFinishTrace={() => void handleAnalyzeTrace()}
                 title={`${title}${submode !== 'studio' ? ` (${submode.toUpperCase()})` : ''}`}
                 onChangeParams={onChangeParams}
                 onChangeViewRange={onChangeViewRange}
+                onScrubbingChange={onScrubbingChange}
                 onSeek={onSeek}
                 onAddSelection={onAddSelection}
                 onSelectSelection={onSelectSelection}
@@ -787,7 +1094,13 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               <span>SR {summary.sampleRateHz.toLocaleString()} Hz · {summary.bitDepth}-bit</span>
             </div>
             <div className="flex-1 min-h-0 rounded-md border border-[var(--border)] overflow-hidden flex">
-              <WaveformStrip waveform={waveform} playheadSec={playheadSec} onSeek={onSeek} fullHeight />
+              <WaveformStrip
+                waveform={waveform}
+                playheadSec={playheadSec}
+                onSeek={onSeek}
+                fullHeight
+                globalPeak={globalWaveformPeak}
+              />
             </div>
           </div>
         )}
@@ -914,7 +1227,13 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   compact
                   onChangeParams={onChangeParams}
                   onChangeViewRange={onChangeViewRange}
-                  onSeek={onSeek}
+                  onScrubbingChange={onScrubbingChange}
+                  onSeek={(sec) => {
+                    onSeek(sec);
+                    const span = Math.max(0.25, viewEndSec - viewStartSec);
+                    const nextStart = Math.max(0, Math.min(totalDur - span, sec - span * 0.5));
+                    onChangeViewRange(nextStart, Math.min(totalDur, nextStart + span));
+                  }}
                   onAddSelection={onAddSelection}
                 />
               </div>
@@ -973,7 +1292,13 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   compact
                   onChangeParams={onChangeParams}
                   onChangeViewRange={onChangeViewRange}
-                  onSeek={onSeek}
+                  onScrubbingChange={onScrubbingChange}
+                  onSeek={(sec) => {
+                    onSeek(sec);
+                    const span = Math.max(0.25, viewEndSec - viewStartSec);
+                    const nextStart = Math.max(0, Math.min(totalDur - span, sec - span * 0.5));
+                    onChangeViewRange(nextStart, Math.min(totalDur, nextStart + span));
+                  }}
                   onAddSelection={onAddSelection}
                 />
               </div>
@@ -985,7 +1310,13 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 4 · TIME-SERIES WAVEFORM
               </div>
               <div className="flex-1 flex flex-col justify-center p-2">
-                <WaveformStrip waveform={waveform} playheadSec={playheadSec} onSeek={onSeek} height={96} />
+                <WaveformStrip
+                  waveform={waveform}
+                  playheadSec={playheadSec}
+                  onSeek={onSeek}
+                  height={96}
+                  globalPeak={globalWaveformPeak}
+                />
                 <div className="mt-2 grid grid-cols-2 gap-1.5 text-[10px] font-mono-num text-[var(--text-muted)] px-1">
                   <div>SR: {summary.sampleRateHz.toLocaleString()} Hz</div>
                   <div>CH: {summary.channels}</div>
@@ -1030,7 +1361,13 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         {submode === 'raven' && (
           <div className="flex-1 min-h-0 flex flex-col">
             <div className="flex-[3] min-h-0 flex flex-col">
-              <WaveformStrip waveform={waveform} playheadSec={playheadSec} onSeek={onSeek} height={46} />
+              <WaveformStrip
+                waveform={waveform}
+                playheadSec={playheadSec}
+                onSeek={onSeek}
+                height={46}
+                globalPeak={globalWaveformPeak}
+              />
               <div className="flex-1 min-h-0">
                 <SpectrogramCanvas
                   tile={tile}
@@ -1042,11 +1379,13 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   selections={selections}
                   selectedRowId={selectedRowId}
                   hits={hits}
+                  densityHistogram={densityHistogram}
                   showOverlays={showOverlays}
                   activeProgress={activeProgress}
                   title={`${title} (Raven Pro)`}
                   onChangeParams={onChangeParams}
                   onChangeViewRange={onChangeViewRange}
+                  onScrubbingChange={onScrubbingChange}
                   onSeek={onSeek}
                   onAddSelection={onAddSelection}
                   onSelectSelection={onSelectSelection}
@@ -1209,6 +1548,120 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 onSeek={onSeek}
                 onAddSelection={onAddSelection}
               />
+            </div>
+          </div>
+        )}
+
+        {submode === 'compare' && (
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            <div className="h-7 shrink-0 px-3 border-b border-[var(--border)] bg-[var(--bg-surface)] flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-[var(--text-primary)]">
+                  Synchronized Compare A | B
+                </span>
+                <span className="font-mono-num text-[10px]">
+                  {summary.channels >= 2
+                    ? `Channel ${channel + 1} (A) vs Channel ${Math.min(summary.channels - 1, compareChannelB) + 1} (B)`
+                    : `Processed / HPSS (${params.hpssMode}) (A) vs Raw Bypassed (B)`}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {summary.channels > 2 && (
+                  <label className="flex items-center gap-1 text-[10.5px]">
+                    Pane B Ch
+                    <select
+                      value={compareChannelB}
+                      onChange={(e) => setCompareChannelB(Number(e.target.value))}
+                      className="bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1.5 py-0.5 font-mono-num text-[10.5px] text-[var(--text-primary)]"
+                    >
+                      {Array.from({ length: summary.channels }, (_, i) => (
+                        <option key={i} value={i}>
+                          Ch {i + 1}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                {compareBusy && <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)]" />}
+              </div>
+            </div>
+            <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-2 gap-px bg-[var(--border)]">
+              <div className="min-h-0 bg-[var(--bg-app)] flex flex-col relative">
+                <div className="h-6 shrink-0 px-2.5 border-b border-[var(--border)] bg-[var(--bg-surface)] flex items-center justify-between text-[10px] font-mono-num">
+                  <span className="flex items-center gap-1.5 text-[var(--text-primary)] font-semibold">
+                    <span className="px-1.5 py-0.2 rounded-xs bg-[var(--accent-soft)] text-[var(--accent)]">A</span>
+                    {summary.channels >= 2
+                      ? `Channel ${channel + 1}`
+                      : `Active DSP (HPSS: ${params.hpssMode})`}
+                  </span>
+                  <span className="text-[var(--text-muted)]">
+                    {viewStartSec.toFixed(2)}–{viewEndSec.toFixed(2)} s
+                  </span>
+                </div>
+                <div className="flex-1 min-h-0">
+                  <SpectrogramCanvas
+                    tile={tile}
+                    params={params}
+                    totalDurationSec={totalDur}
+                    viewStartSec={viewStartSec}
+                    viewEndSec={viewEndSec}
+                    playheadSec={playheadSec}
+                    selections={selections}
+                    selectedRowId={selectedRowId}
+                    hits={hits}
+                    showOverlays={showOverlays}
+                    pitchContour={pitchEnabled ? pitchContour : null}
+                    traceMode={traceMode}
+                    tracedPoints={tracedPoints}
+                    onAddTracePoint={(pt) => setTracedPoints((prev) => [...prev, pt])}
+                    onFinishTrace={() => void handleAnalyzeTrace()}
+                    title={`${title} (A)`}
+                    showMinimap={false}
+                    compact
+                    onChangeParams={onChangeParams}
+                    onChangeViewRange={onChangeViewRange}
+                    onScrubbingChange={onScrubbingChange}
+                    onSeek={onSeek}
+                    onAddSelection={onAddSelection}
+                  />
+                </div>
+              </div>
+
+              <div className="min-h-0 bg-[var(--bg-app)] flex flex-col relative">
+                <div className="h-6 shrink-0 px-2.5 border-b border-[var(--border)] bg-[var(--bg-surface)] flex items-center justify-between text-[10px] font-mono-num">
+                  <span className="flex items-center gap-1.5 text-[var(--text-primary)] font-semibold">
+                    <span className="px-1.5 py-0.2 rounded-xs bg-[var(--warn-soft)] text-[var(--warn)]">B</span>
+                    {summary.channels >= 2
+                      ? `Channel ${Math.min(summary.channels - 1, compareChannelB) + 1}`
+                      : 'Raw Unfiltered Reference'}
+                  </span>
+                  <span className="text-[var(--text-muted)]">
+                    {params.minDb.toFixed(0)}..{params.maxDb.toFixed(0)} dB synced
+                  </span>
+                </div>
+                <div className="flex-1 min-h-0">
+                  <SpectrogramCanvas
+                    tile={compareTileB ?? tile}
+                    params={params}
+                    totalDurationSec={totalDur}
+                    viewStartSec={viewStartSec}
+                    viewEndSec={viewEndSec}
+                    playheadSec={playheadSec}
+                    selections={selections}
+                    selectedRowId={selectedRowId}
+                    hits={hits}
+                    showOverlays={showOverlays}
+                    title={`${title} (B)`}
+                    showMinimap={false}
+                    compact
+                    onChangeParams={onChangeParams}
+                    onChangeViewRange={onChangeViewRange}
+                    onScrubbingChange={onScrubbingChange}
+                    onSeek={onSeek}
+                    onAddSelection={onAddSelection}
+                  />
+                </div>
+              </div>
             </div>
           </div>
         )}

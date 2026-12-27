@@ -58,6 +58,7 @@ type NodeKindKey =
   | 'FishChorus'
   | 'SpermIpi'
   | 'RightWhaleUpsweep'
+  | 'NonlinearNlp'
   | 'RoccaClassifier'
   | 'OnnxModel'
   | 'TdoaBearing'
@@ -90,6 +91,21 @@ const NODE_CATALOG: NodeCatalogEntry[] = [
   { kindKey: 'FishChorus', label: 'Fish Chorus Remora', category: 'Detector', defaultParams: { low_hz: 100, high_hz: 2000, snr_db: 5.0 } },
   { kindKey: 'SpermIpi', label: 'Sperm Whale Cepstral IPI', category: 'Detector', defaultParams: {} },
   { kindKey: 'RightWhaleUpsweep', label: 'Right Whale Upsweep', category: 'Detector', defaultParams: { min_score: 0.35 } },
+  {
+    kindKey: 'NonlinearNlp',
+    label: 'Non-Linear NLP Detector',
+    category: 'Detector',
+    defaultParams: {
+      low_hz: 200,
+      high_hz: 12000,
+      snr_db: 6.0,
+      min_dur_ms: 60,
+      shr_thresh_db: -6.0,
+      jump_hz: 350,
+      entropy_thresh: 0.72,
+      burst_min_rate_hz: 40,
+    },
+  },
   { kindKey: 'RoccaClassifier', label: 'ROCCA 50-Feature RF', category: 'Classifier', defaultParams: {} },
   { kindKey: 'OnnxModel', label: 'AI / BirdNET ONNX', category: 'Classifier', defaultParams: { min_confidence: 0.5 } },
   { kindKey: 'TdoaBearing', label: 'Stereo TDOA Bearing', category: 'Localization', defaultParams: { hydrophone_spacing_m: 1.5, sound_speed_mps: 1500 } },
@@ -305,6 +321,7 @@ const FlowchartCanvasInner: React.FC<FlowchartViewProps> = ({
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(initial.nodes[0]?.id ?? null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [addKind, setAddKind] = useState<NodeKindKey>('SpiceClick');
+  const [scope, setScope] = useState<'30s' | 'full'>('30s');
   const [running, setRunning] = useState(false);
 
   const [undoStack, setUndoStack] = useState<GraphSnapshot[]>([]);
@@ -575,8 +592,10 @@ const FlowchartCanvasInner: React.FC<FlowchartViewProps> = ({
     setRunning(true);
     try {
       const rustGraph = reactFlowToRustGraph(presets[presetIdx]?.name ?? 'Custom Pipeline', nodes, edges);
-      const span = Math.max(0.25, viewEndSec - viewStartSec);
-      const res = await sonicBackend.runFlowchart(rustGraph, channel, viewStartSec, span);
+      const startSec = scope === 'full' ? 0 : viewStartSec;
+      const span =
+        scope === 'full' ? summary.durationSec : Math.min(summary.durationSec, 30);
+      const res = await sonicBackend.runFlowchart(rustGraph, channel, startSec, span);
       const reportByNumId = new Map(res.nodeReports.map((r) => [r.node_id, r]));
       setNodes((nds) =>
         nds.map((n) => {
@@ -604,7 +623,7 @@ const FlowchartCanvasInner: React.FC<FlowchartViewProps> = ({
     } finally {
       setRunning(false);
     }
-  }, [summary, presets, presetIdx, nodes, edges, viewStartSec, viewEndSec, channel, setNodes, onAddDetections, onLog]);
+  }, [summary, presets, presetIdx, nodes, edges, scope, viewStartSec, viewEndSec, channel, setNodes, onAddDetections, onLog]);
 
   // Keyboard shortcuts inside Flowchart: Delete/Backspace, Ctrl+Z, Ctrl+Shift+Z/Ctrl+Y
   useEffect(() => {
@@ -826,6 +845,31 @@ const FlowchartCanvasInner: React.FC<FlowchartViewProps> = ({
           <span className="text-[10.5px] font-mono-num text-[var(--text-muted)] mr-1">
             {totalMs.toFixed(1)} ms
           </span>
+          <div
+            className="inline-flex items-center p-0.5 rounded-sm bg-[var(--bg-app)] border border-[var(--border)] text-[10.5px]"
+            role="group"
+            aria-label="Flowchart Pipeline Scope"
+          >
+            {(
+              [
+                ['30s', '30 s'],
+                ['full', 'Entire File'],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setScope(id)}
+                className={`px-1.5 py-0.5 rounded-xs font-medium whitespace-nowrap transition-colors ${
+                  scope === id
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           <button
             type="button"
             disabled={running}

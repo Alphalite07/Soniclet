@@ -1,10 +1,13 @@
-import React, { useEffect, useState } from 'react';
-import { Download, Loader2, Waves } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { CalendarClock, Download, Loader2, Radio, Waves } from 'lucide-react';
 import { sonicBackend } from '../backend/SonicBackend';
 import type {
   AudioSummary,
   CalibrationState,
+  PresenceBoutsResult,
   SelectionRow,
+  SonarRangeRequest,
+  SonarRangeResult,
   SoundscapeResult,
 } from '../types/soniclet';
 
@@ -15,6 +18,7 @@ interface SoundscapeViewProps {
   selections?: SelectionRow[];
   welchMode?: 'mean' | 'median';
   onChangeWelchMode?: (mode: 'mean' | 'median') => void;
+  onJumpToTime?: (sec: number, spanSec?: number) => void;
 }
 
 export const SoundscapeView: React.FC<SoundscapeViewProps> = ({
@@ -24,11 +28,77 @@ export const SoundscapeView: React.FC<SoundscapeViewProps> = ({
   selections = [],
   welchMode = 'mean',
   onChangeWelchMode,
+  onJumpToTime,
 }) => {
   const [sc, setSc] = useState<SoundscapeResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [retryTick, setRetryTick] = useState(0);
+
+  // Wave 3: Passive Sonar Range Calculator (Francois-Garrison 1982)
+  const [sonarReq, setSonarReq] = useState<SonarRangeRequest>({
+    freq_khz: 5.0,
+    source_level_db: 175,
+    noise_level_db: 72,
+    directivity_index_db: 0,
+    detection_threshold_db: 10,
+    spreading_k: 20,
+    temp_c: 15,
+    salinity_psu: 35,
+    ph: 8.1,
+    depth_m: 100,
+  });
+  const [sonarRes, setSonarRes] = useState<SonarRangeResult | null>(null);
+  const [sonarBusy, setSonarBusy] = useState(false);
+
+  // Wave 3: Acoustic Presence & Call-Bout Matrix
+  const [binMin, setBinMin] = useState(0.25);
+  const [maxBoutGapMin, setMaxBoutGapMin] = useState(0.5);
+  const [presenceRes, setPresenceRes] = useState<PresenceBoutsResult | null>(null);
+  const [presenceBusy, setPresenceBusy] = useState(false);
+
+  const runSonarRange = useCallback(async (req: SonarRangeRequest) => {
+    setSonarBusy(true);
+    try {
+      const res = await sonicBackend.computeSonarRange(req);
+      setSonarRes(res);
+    } catch {
+      // Reported via sonicBackend.onError
+    } finally {
+      setSonarBusy(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void runSonarRange(sonarReq);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (!summary) {
+      setPresenceRes(null);
+      return;
+    }
+    let cancelled = false;
+    setPresenceBusy(true);
+    const times = selections.map((s) => s.beginTimeSec);
+    const binSec = Math.max(1, binMin * 60);
+    const gapSec = Math.max(1, maxBoutGapMin * 60);
+    void sonicBackend
+      .computePresenceBouts(times, Math.max(1, summary.durationSec), binSec, gapSec)
+      .then((res) => {
+        if (!cancelled) setPresenceRes(res);
+      })
+      .catch(() => {
+        if (!cancelled) setPresenceRes(null);
+      })
+      .finally(() => {
+        if (!cancelled) setPresenceBusy(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [summary?.id, summary, selections, binMin, maxBoutGapMin]);
 
   useEffect(() => {
     if (!summary) {
@@ -427,6 +497,270 @@ export const SoundscapeView: React.FC<SoundscapeViewProps> = ({
             );
           })}
         </svg>
+      </div>
+
+      {/* Wave 3 Row: Passive Sonar Range Calculator + Acoustic Presence & Call-Bout Matrix */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {/* Passive Sonar Detection-Range Calculator (Francois-Garrison 1982) */}
+        <div className="p-4 rounded-md bg-[var(--bg-surface)] border border-[var(--border)] space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Radio className="w-4 h-4 text-[var(--accent)]" />
+              <div>
+                <h2 className="text-[12.5px] font-semibold text-[var(--text-primary)] m-0">
+                  Passive Sonar Detection-Range Calculator (Francois-Garrison 1982)
+                </h2>
+                <p className="text-[10.5px] text-[var(--text-muted)] m-0">
+                  Seawater acoustic absorption α(f, T, S, pH, z) &amp; Transmission Loss curve.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={sonarBusy}
+              onClick={() => void runSonarRange(sonarReq)}
+              className="px-2.5 py-1 rounded-sm bg-[var(--accent)] text-[var(--accent-text)] text-[11px] font-semibold flex items-center gap-1 disabled:opacity-50"
+            >
+              {sonarBusy && <Loader2 className="w-3 h-3 animate-spin" />}
+              Compute Range
+            </button>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2 text-[10.5px]">
+            {(
+              [
+                ['freq_khz', 'Freq (kHz)', 0.1],
+                ['source_level_db', 'SL (dB)', 1],
+                ['noise_level_db', 'NL (dB)', 1],
+                ['detection_threshold_db', 'DT (dB)', 0.5],
+                ['temp_c', 'Temp (°C)', 0.5],
+                ['salinity_psu', 'Salinity (PSU)', 0.5],
+                ['ph', 'pH', 0.1],
+                ['depth_m', 'Depth (m)', 10],
+              ] as const
+            ).map(([key, label, step]) => (
+              <label key={key} className="text-[var(--text-muted)]">
+                {label}
+                <input
+                  type="number"
+                  step={step}
+                  value={sonarReq[key]}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    setSonarReq((prev) => ({ ...prev, [key]: Number.isFinite(v) ? v : prev[key] }));
+                  }}
+                  className="mt-0.5 w-full bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1.5 py-0.5 font-mono-num text-[11px] text-[var(--text-primary)]"
+                />
+              </label>
+            ))}
+            <label className="text-[var(--text-muted)]">
+              Spreading
+              <select
+                value={sonarReq.spreading_k}
+                onChange={(e) =>
+                  setSonarReq((prev) => ({ ...prev, spreading_k: Number(e.target.value) }))
+                }
+                className="mt-0.5 w-full bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1.5 py-0.5 font-mono-num text-[11px] text-[var(--text-primary)]"
+              >
+                <option value={10}>10 log R (Cyl)</option>
+                <option value={15}>15 log R (Prac)</option>
+                <option value={20}>20 log R (Sph)</option>
+              </select>
+            </label>
+          </div>
+
+          {sonarRes && (
+            <>
+              <div className="grid grid-cols-3 gap-2">
+                <div className="p-2 rounded-sm bg-[var(--bg-app)] border border-[var(--border)]">
+                  <div className="text-[9.5px] uppercase text-[var(--text-muted)]">Absorption α</div>
+                  <div className="text-[14px] font-mono-num font-semibold text-[var(--text-primary)]">
+                    {(sonarRes.absorption_db_per_km ?? 0).toFixed(3)} dB/km
+                  </div>
+                </div>
+                <div className="p-2 rounded-sm bg-[var(--bg-app)] border border-[var(--border)]">
+                  <div className="text-[9.5px] uppercase text-[var(--text-muted)]">Figure of Merit</div>
+                  <div className="text-[14px] font-mono-num font-semibold text-[var(--accent)]">
+                    {(sonarRes.fom_db ?? 0).toFixed(1)} dB
+                  </div>
+                </div>
+                <div className="p-2 rounded-sm bg-[var(--bg-app)] border border-[var(--border)]">
+                  <div className="text-[9.5px] uppercase text-[var(--text-muted)]">Max Detect Range</div>
+                  <div className="text-[14px] font-mono-num font-semibold text-[var(--ok)]">
+                    {(sonarRes.max_range_km ?? 0) >= 1
+                      ? `${(sonarRes.max_range_km ?? 0).toFixed(2)} km`
+                      : `${(sonarRes.max_range_m ?? 0).toFixed(0)} m`}
+                  </div>
+                </div>
+              </div>
+
+              {sonarRes.range_curve_km.length > 1 && (
+                <svg
+                  viewBox="0 0 420 140"
+                  className="w-full h-36 bg-[var(--canvas-bg)] border border-[var(--border)] rounded-xs"
+                >
+                  {(() => {
+                    const fomVal = sonarRes.fom_db ?? 0;
+                    const maxR = Math.max(...sonarRes.range_curve_km, 0.1);
+                    const maxTl = Math.max(...sonarRes.tl_curve_db, fomVal + 10, 40);
+                    const minTl = Math.min(...sonarRes.tl_curve_db, 0);
+                    const sx = (r: number) => 38 + (r / maxR) * 368;
+                    const sy = (tl: number) =>
+                      120 - ((tl - minTl) / Math.max(1, maxTl - minTl)) * 104;
+                    const fomY = sy(fomVal);
+                    return (
+                      <>
+                        <line x1="38" y1={fomY} x2="406" y2={fomY} stroke="var(--ok)" strokeDasharray="4 2" />
+                        <text x="404" y={Math.max(12, fomY - 3)} textAnchor="end" fill="var(--ok)" fontSize="8.5">
+                          FOM {fomVal.toFixed(0)} dB
+                        </text>
+                        <polyline
+                          fill="none"
+                          stroke="var(--accent)"
+                          strokeWidth="2"
+                          points={sonarRes.range_curve_km
+                            .map((r, i) => `${sx(r).toFixed(1)},${sy(sonarRes.tl_curve_db[i] ?? 0).toFixed(1)}`)
+                            .join(' ')}
+                        />
+                        <text x="34" y="20" textAnchor="end" fill="var(--text-muted)" fontSize="8">
+                          {maxTl.toFixed(0)}
+                        </text>
+                        <text x="34" y="122" textAnchor="end" fill="var(--text-muted)" fontSize="8">
+                          {minTl.toFixed(0)}
+                        </text>
+                        <text x="222" y="135" textAnchor="middle" fill="var(--text-muted)" fontSize="8.5">
+                          Range (0 – {maxR.toFixed(1)} km) · Transmission Loss (dB)
+                        </text>
+                      </>
+                    );
+                  })()}
+                </svg>
+              )}
+            </>
+          )}
+        </div>
+
+        {/* Acoustic Presence & Call-Bout Matrix */}
+        <div className="p-4 rounded-md bg-[var(--bg-surface)] border border-[var(--border)] space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <CalendarClock className="w-4 h-4 text-[var(--accent)]" />
+              <div>
+                <h2 className="text-[12.5px] font-semibold text-[var(--text-primary)] m-0">
+                  Acoustic Presence &amp; Call-Bout Matrix
+                </h2>
+                <p className="text-[10.5px] text-[var(--text-muted)] m-0">
+                  Binned presence &amp; vocalization bout grouping from {selections.length} loaded selections.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={!presenceRes}
+              onClick={() => {
+                if (!presenceRes) return;
+                const lines = [
+                  'bin_idx,start_sec,end_sec,count,present',
+                  ...presenceRes.bins.map(
+                    (b) => `${b.bin_idx},${b.start_sec.toFixed(2)},${b.end_sec.toFixed(2)},${b.count},${b.present ? 1 : 0}`,
+                  ),
+                ];
+                sonicBackend.downloadTextFile('soniclet_acoustic_presence.csv', lines.join('\n'), 'text/csv');
+              }}
+              className="px-2.5 py-1 rounded-sm bg-[var(--bg-elevated)] border border-[var(--border)] hover:border-[var(--accent)] text-[11px] text-[var(--text-primary)] flex items-center gap-1 disabled:opacity-40"
+            >
+              <Download className="w-3 h-3 text-[var(--accent)]" />
+              Export Presence CSV
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2 text-[10.5px]">
+            <label className="text-[var(--text-muted)]">
+              Bin Size (min)
+              <input
+                type="number"
+                step={0.05}
+                min={0.02}
+                value={binMin}
+                onChange={(e) => setBinMin(Math.max(0.02, Number(e.target.value) || 0.25))}
+                className="mt-0.5 w-full bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1.5 py-0.5 font-mono-num text-[11px] text-[var(--text-primary)]"
+              />
+            </label>
+            <label className="text-[var(--text-muted)]">
+              Max Bout Gap (min)
+              <input
+                type="number"
+                step={0.1}
+                min={0.05}
+                value={maxBoutGapMin}
+                onChange={(e) => setMaxBoutGapMin(Math.max(0.05, Number(e.target.value) || 0.5))}
+                className="mt-0.5 w-full bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1.5 py-0.5 font-mono-num text-[11px] text-[var(--text-primary)]"
+              />
+            </label>
+          </div>
+
+          {presenceBusy ? (
+            <div className="h-32 flex items-center justify-center text-[11px] text-[var(--text-muted)] gap-1.5">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)]" />
+              Computing presence bins &amp; bouts…
+            </div>
+          ) : presenceRes ? (
+            <>
+              <div className="grid grid-cols-3 gap-2">
+                <div className="p-2 rounded-sm bg-[var(--bg-app)] border border-[var(--border)]">
+                  <div className="text-[9.5px] uppercase text-[var(--text-muted)]">Presence</div>
+                  <div className="text-[14px] font-mono-num font-semibold text-[var(--accent)]">
+                    {(presenceRes.presence_pct ?? 0).toFixed(1)}% ({presenceRes.bins_present ?? 0}/{presenceRes.total_bins ?? 0})
+                  </div>
+                </div>
+                <div className="p-2 rounded-sm bg-[var(--bg-app)] border border-[var(--border)]">
+                  <div className="text-[9.5px] uppercase text-[var(--text-muted)]">Call Bouts</div>
+                  <div className="text-[14px] font-mono-num font-semibold text-[var(--ok)]">
+                    {presenceRes.bout_count ?? presenceRes.bouts.length}
+                  </div>
+                </div>
+                <div className="p-2 rounded-sm bg-[var(--bg-app)] border border-[var(--border)]">
+                  <div className="text-[9.5px] uppercase text-[var(--text-muted)]">Mean Bout Dur</div>
+                  <div className="text-[14px] font-mono-num font-semibold text-[var(--text-primary)]">
+                    {(presenceRes.mean_bout_dur_sec ?? 0).toFixed(1)} s
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <div className="text-[10px] text-[var(--text-muted)] flex items-center justify-between">
+                  <span>Presence Matrix (click any bin to jump in Workspace)</span>
+                  <span className="font-mono-num">{presenceRes.bins.length} bins</span>
+                </div>
+                <div className="p-2 rounded-xs bg-[var(--canvas-bg)] border border-[var(--border)] flex flex-wrap gap-1 max-h-36 overflow-y-auto">
+                  {presenceRes.bins.map((b) => {
+                    const intensity = b.present ? Math.min(1, 0.35 + b.count * 0.15) : 0;
+                    return (
+                      <button
+                        key={b.bin_idx}
+                        type="button"
+                        onClick={() => onJumpToTime?.(b.start_sec, Math.max(2, b.end_sec - b.start_sec))}
+                        title={`Bin #${b.bin_idx + 1}: ${b.start_sec.toFixed(1)}–${b.end_sec.toFixed(1)} s · ${b.count} calls`}
+                        className="w-5 h-5 rounded-xs border border-[var(--border)] text-[8.5px] font-mono-num flex items-center justify-center transition-transform hover:scale-110"
+                        style={{
+                          background: b.present ? 'var(--accent)' : 'var(--bg-elevated)',
+                          opacity: b.present ? intensity : 0.55,
+                          color: b.present ? 'var(--accent-text)' : 'var(--text-muted)',
+                        }}
+                      >
+                        {b.count > 0 ? b.count : ''}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="h-28 flex items-center justify-center text-[11px] text-[var(--text-muted)] bg-[var(--canvas-bg)] border border-[var(--border)] rounded-xs">
+              Run a detector or add selections to populate the acoustic presence matrix.
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

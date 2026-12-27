@@ -12,6 +12,7 @@ import type {
   CalibrationState,
   ColormapId,
   DspParams,
+  HpssMode,
   RegionalPresetPack,
   SpeciesPreset,
 } from '../types/soniclet';
@@ -24,6 +25,7 @@ interface InspectorDrawerProps {
   activePack: RegionalPresetPack;
   activeSpecies: SpeciesPreset | null;
   onChangeParams: (patch: Partial<DspParams>) => void;
+  onChangeHpssMode?: (mode: HpssMode) => void;
   onChangeCalibration: (patch: Partial<CalibrationState>) => void;
   onLoadTfFile?: (name: string, text: string) => void;
   onClearTfFile?: () => void;
@@ -74,6 +76,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   activePack,
   activeSpecies,
   onChangeParams,
+  onChangeHpssMode,
   onChangeCalibration,
   onLoadTfFile,
   onClearTfFile,
@@ -439,6 +442,51 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
               onChange={(v) => onChangeParams({ denoiseStrength: v })}
             />
           )}
+
+          {/* HPSS (Harmonic-Percussive Source Separation) Segmented Toggle */}
+          <div className="space-y-1 pt-1">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="text-[var(--text-secondary)]">HPSS Separation</span>
+              {(params.hpssMode ?? 'off') !== 'off' && (
+                <span className="text-[9.5px] font-mono-num uppercase px-1.5 py-0.5 rounded-xs bg-[var(--accent-soft)] text-[var(--accent)]">
+                  {params.hpssMode}
+                </span>
+              )}
+            </div>
+            <div
+              className="grid grid-cols-3 gap-1 p-0.5 rounded-sm bg-[var(--bg-app)] border border-[var(--border)]"
+              role="group"
+              aria-label="HPSS Separation Mode"
+            >
+              {(
+                [
+                  ['off', 'Off', 'Disable harmonic-percussive separation'],
+                  ['harmonic', 'Harmonic', 'Isolate tonal whistles, moans & harmonics'],
+                  ['percussive', 'Percussive', 'Isolate clicks, snaps & impulsive transients'],
+                ] as const
+              ).map(([mode, label, tip]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  title={tip}
+                  onClick={() => {
+                    if (onChangeHpssMode) {
+                      onChangeHpssMode(mode);
+                    } else {
+                      onChangeParams({ hpssMode: mode });
+                    }
+                  }}
+                  className={`py-1 px-1 rounded-xs text-[10.5px] font-medium transition-colors ${
+                    (params.hpssMode ?? 'off') === mode
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
         </section>
 
         {/* Calibration (.tf / ISO 18405) + Inline Unit Converter */}

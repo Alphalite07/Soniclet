@@ -11,13 +11,13 @@ use soniclet_detect::{
     generate_blue_whale_bcall_template, generate_fish_chorus_template, identify_click_trains,
     localize_2d_tdoa, match_click_waveform_template, predict_whistle, reef_ecology_to_csv,
     run_airgun_detector, run_bled, run_fin_whale_index, run_fish_chorus_detector, run_gpl_detector,
-    run_right_whale_upsweep_detector, run_ship_detector, run_spice_batch_detector,
-    run_spice_click_detector, run_template_match, run_vad_segmenter, run_whistle_and_moan,
-    train_rocca_rf, AirgunConfig, BledConfig, ClassifiedClick, DetectionEvent, FinWhaleConfig,
-    FishChorusConfig, FishChorusResult, GplConfig, Localization2D, PamGuardClickPreset,
-    ReefSnapEcology, RoccaFeatures, RoccaRandomForest, RoccaRfConfig, ShipDetectorConfig,
-    SpermIpiResult, SpiceBatchConfig, SpiceClickConfig, SpiceThresholdMode, TemplateMatchConfig,
-    VadConfig, VetoConfig, WhistleMoanConfig,
+    run_nonlinear_detector, run_right_whale_upsweep_detector, run_ship_detector,
+    run_spice_batch_detector, run_spice_click_detector, run_template_match, run_vad_segmenter,
+    run_whistle_and_moan, train_rocca_rf, AirgunConfig, BledConfig, ClassifiedClick,
+    DetectionEvent, FinWhaleConfig, FishChorusConfig, FishChorusResult, GplConfig, Localization2D,
+    NlpConfig, PamGuardClickPreset, ReefSnapEcology, RoccaFeatures, RoccaRandomForest,
+    RoccaRfConfig, ShipDetectorConfig, SpermIpiResult, SpiceBatchConfig, SpiceClickConfig,
+    SpiceThresholdMode, TemplateMatchConfig, VadConfig, VetoConfig, WhistleMoanConfig,
 };
 use soniclet_dsp::{
     compute_decidecade_bands, compute_ecoacoustic_indices, compute_ltsa_columns,
@@ -437,6 +437,9 @@ fn main() -> ExitCode {
 }
 
 const CLI_CHUNK_FRAMES: u64 = 1_500_000;
+const CLI_MAX_DISPLAY_DETECTIONS: usize = 20_000;
+const CLI_DENSITY_HISTOGRAM_BINS: usize = 500;
+const CLI_MAX_SPICE_BATCH_CLICKS: usize = 1_000_000;
 
 /// Compute total frames to process honoring optional `--max-sec`.
 fn bounded_total_frames(src: &UniversalAudioSource, max_sec: Option<f64>) -> u64 {
@@ -1082,8 +1085,9 @@ fn cli_detector_defaults(mode_lc: &str) -> Result<(f64, f64, f64), String> {
         "bearing" | "tdoa_bearing" | "beamformer" | "localize_2d" => Ok((500.0, 10_000.0, 6.0)),
         "reef_snap" | "reef-snap" | "reef" | "shrimp" => Ok((2000.0, 20_000.0, 6.0)),
         "vad" => Ok((50.0, 8000.0, 8.0)),
+        "nonlinear_nlp" | "nlp" | "nonlinear" => Ok((150.0, 12_000.0, 8.0)),
         other => Err(format!(
-            "Unknown detector mode '{other}'. Supported modes: bled, spice, click_classifier, beaked, nbhf, click_template, cti, chinese_whispers, whistle, rocca, gpl, airgun, fin_whale, ship, fish_chorus, sperm_ipi, right_whale, xcorr, xcorr_blue_bcall, xcorr_fish, bearing, beamformer, reef_snap, vad"
+            "Unknown detector mode '{other}'. Supported modes: bled, spice, click_classifier, beaked, nbhf, click_template, cti, chinese_whispers, whistle, rocca, gpl, airgun, fin_whale, ship, fish_chorus, sperm_ipi, right_whale, xcorr, xcorr_blue_bcall, xcorr_fish, bearing, beamformer, reef_snap, vad, nonlinear_nlp"
         )),
     }
 }
@@ -1288,6 +1292,11 @@ fn cmd_detect(
     let mut cursor = start_frame_global;
     let mut chunks_run = 0usize;
     let mut events: Vec<DetectionEvent> = Vec::new();
+    let mut density_histogram: Vec<u32> = vec![0u32; CLI_DENSITY_HISTOGRAM_BINS];
+    let mut total_detections_found: usize = 0;
+    let mut keep_stride: usize = 1;
+    let mut seen_for_stride: usize = 0;
+    let mut downsampled_for_display = false;
     let mut last_reef: Option<ReefSnapEcology> = None;
     let mut all_reef_ts: Vec<f64> = Vec::new();
     let mut all_reef_rates: Vec<f64> = Vec::new();
@@ -2122,11 +2131,30 @@ fn cmd_detect(
                     },
                 );
             }
+            "nonlinear_nlp" | "nlp" | "nonlinear" => {
+                let nlp_cfg = NlpConfig {
+                    low_freq_hz: lo,
+                    high_freq_hz: hi,
+                    snr_db: snr_db.clamp(2.0, 40.0),
+                    shr_thresh_db: p_f64("shr_thresh_db", -6.0),
+                    jump_hz: p_f64("jump_hz", 250.0),
+                    entropy_thresh: p_f64("entropy_thresh", 0.72),
+                    min_dur_ms: p_f64("min_dur_ms", 40.0),
+                };
+                let norm: Vec<f64> = if (fs_scale - 1.0).abs() > 1e-9 {
+                    samples.iter().map(|&s| s / fs_scale).collect()
+                } else {
+                    samples.clone()
+                };
+                chunk_events = run_nonlinear_detector(&norm, fs, &nlp_cfg).detections;
+            }
             _ => unreachable!("validated by cli_detector_defaults"),
             }
         }
 
-        // Shift timestamps and apply overlap boundary deduplication (cap 50,000)
+        // Shift timestamps, apply overlap boundary deduplication, update 500-bin density histogram,
+        // and apply progressive uniform temporal-stratified downsampling (cap 20,000 display events)
+        let hist_denom = duration_sec.max(1e-6);
         for mut ev in chunk_events {
             ev.start_sec += t_off;
             ev.end_sec += t_off;
@@ -2140,8 +2168,29 @@ fn cmd_detect(
                         && (p.end_sec - ev.end_sec).abs() < 0.25
                 }
             });
-            if !is_dup && events.len() < 50_000 {
-                events.push(ev);
+            if !is_dup {
+                total_detections_found += 1;
+                let bin = ((ev.start_sec / hist_denom) * CLI_DENSITY_HISTOGRAM_BINS as f64)
+                    .floor()
+                    .clamp(0.0, (CLI_DENSITY_HISTOGRAM_BINS - 1) as f64)
+                    as usize;
+                density_histogram[bin] = density_histogram[bin].saturating_add(1);
+
+                let accept = seen_for_stride.is_multiple_of(keep_stride);
+                seen_for_stride += 1;
+                if accept {
+                    events.push(ev);
+                    if events.len() >= CLI_MAX_DISPLAY_DETECTIONS {
+                        let mut write = 0usize;
+                        for read in (0..events.len()).step_by(2) {
+                            events.swap(write, read);
+                            write += 1;
+                        }
+                        events.truncate(write);
+                        keep_stride = keep_stride.saturating_mul(2);
+                        downsampled_for_display = true;
+                    }
+                }
             }
         }
 
@@ -2187,16 +2236,30 @@ fn cmd_detect(
     } else {
         None
     };
-    let summary = format!(
-        "{} scan ({} chunk{}: {:.2}-{:.2}s): {} detections in {:.1} ms",
-        mode_lc,
-        chunks_run,
-        if chunks_run == 1 { "" } else { "s" },
-        scan_start,
-        scanned_end_sec,
-        events.len(),
-        compute_ms
-    );
+    let summary = if downsampled_for_display {
+        format!(
+            "{} scan ({} chunk{}: {:.2}-{:.2}s): {} detections found (displaying {} uniformly stratified across 100% of file) in {:.1} ms",
+            mode_lc,
+            chunks_run,
+            if chunks_run == 1 { "" } else { "s" },
+            scan_start,
+            scanned_end_sec,
+            total_detections_found,
+            events.len(),
+            compute_ms
+        )
+    } else {
+        format!(
+            "{} scan ({} chunk{}: {:.2}-{:.2}s): {} detections in {:.1} ms",
+            mode_lc,
+            chunks_run,
+            if chunks_run == 1 { "" } else { "s" },
+            scan_start,
+            scanned_end_sec,
+            total_detections_found,
+            compute_ms
+        )
+    };
 
     let channel_1based =
         u16::try_from(ch + 1).map_err(|_| format!("channel {} is too large", ch))?;
@@ -2270,6 +2333,9 @@ fn cmd_detect(
             "scanned_end_sec": scanned_end_sec,
             "chunks_run": chunks_run,
             "detections_count": events.len(),
+            "total_detections_found": total_detections_found,
+            "downsampled_for_display": downsampled_for_display,
+            "density_histogram": density_histogram,
             "detections": events,
             "diagnostic_note": diagnostic_note,
             "summary": summary,
@@ -2672,6 +2738,8 @@ fn cmd_spice_batch(
     let mut all_events = Vec::new();
     let mut total_clipped = 0usize;
     let mut total_postproc = 0usize;
+    let mut total_clicks_seen = 0usize;
+    let mut cap_reached = false;
 
     while cursor < total_frames {
         let take = (total_frames - cursor).min(CLI_CHUNK_FRAMES) as usize;
@@ -2719,6 +2787,11 @@ fn cmd_spice_batch(
             if dup {
                 continue;
             }
+            total_clicks_seen += 1;
+            if all_mtt.len() >= CLI_MAX_SPICE_BATCH_CLICKS {
+                cap_reached = true;
+                continue;
+            }
             all_mtt.push([s_abs, e_abs]);
             all_mpp.push(ck.pp_signal_db);
             all_msn.push(ck.msn_waveform);
@@ -2732,6 +2805,15 @@ fn cmd_spice_batch(
             break;
         }
         cursor += step_frames;
+    }
+
+    if cap_reached {
+        eprintln!(
+            "[WARN] SPICE batch retention cap ({} clicks) reached; {} total clicks detected across recording, retaining {} clicks for TPWS/Raven export.",
+            CLI_MAX_SPICE_BATCH_CLICKS,
+            total_clicks_seen,
+            all_mtt.len()
+        );
     }
 
     println!(

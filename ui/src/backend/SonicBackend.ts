@@ -10,21 +10,31 @@ import type {
   DetectorRunOutput,
   DspParams,
   FlowchartRunOutput,
+  HpssMode,
   HubTabId,
   LiveFrameData,
+  Localize3dTdoaResult,
   Localization2DInfo,
+  MultipathRangeResult,
+  PitchContourResult,
+  PresenceBoutsResult,
   ProgressEventPayload,
   ReefSnapEcology,
   ReferenceItem,
   RustFlowGraph,
   SelectionRow,
   SelfTestReport,
+  SonarRangeRequest,
+  SonarRangeResult,
   SoundscapeResult,
   SpectrogramTile,
   SpermIpiInfo,
   StorageStats,
   SubModeId,
   ThemeId,
+  TmaObservation,
+  TmaResult,
+  TracedContourResult,
   ViewId,
   WaveformData,
 } from '../types/soniclet';
@@ -229,6 +239,9 @@ interface RustDetectorRunResponse {
   scanned_end_sec?: number;
   chunks_run?: number;
   diagnostic_note?: string | null;
+  density_histogram?: number[];
+  total_detections_found?: number;
+  downsampled_for_display?: boolean;
 }
 
 interface RustSoundscapeDielResponse {
@@ -368,6 +381,7 @@ interface WasmEngineHandle {
     denoise_enabled: boolean,
     denoise_strength: number,
     ab_bypass: boolean,
+    interactive?: boolean,
   ) => Uint8Array;
   compute_transform_tile: (
     kind: string,
@@ -489,6 +503,36 @@ interface WasmEngineHandle {
   cancel_active_operation: () => void;
   decimate_audio_wav_bytes: (channel: number, factor: number) => Uint8Array;
   run_live_detector_smoke_test: () => string;
+  set_hpss_mode?: (mode: string) => string;
+  compute_pitch_contour?: (
+    channel: number,
+    start_sec: number,
+    span_sec: number,
+    min_f0_hz: number,
+    max_f0_hz: number,
+  ) => string;
+  analyze_traced_contour?: (channel: number, points_json: string) => string;
+  localize_3d_tdoa?: (
+    hydrophones_json: string,
+    tdoas_json: string,
+    sound_speed: number,
+  ) => string;
+  solve_tma_bearings?: (observations_json: string) => string;
+  estimate_multipath_range?: (
+    channel: number,
+    start_sec: number,
+    span_sec: number,
+    hydrophone_depth_m: number,
+    water_depth_m: number,
+    sound_speed: number,
+  ) => string;
+  compute_sonar_range?: (req_json: string) => string;
+  compute_presence_bouts?: (
+    times_json: string,
+    total_duration_sec: number,
+    bin_sec: number,
+    max_bout_gap_sec: number,
+  ) => string;
 }
 
 function mapReefEcology(r: RustReefSnapEcology): ReefSnapEcology {
@@ -507,6 +551,7 @@ function mapReefEcology(r: RustReefSnapEcology): ReefSnapEcology {
 
 export function mapDetectorMethodName(detectorLabel: string): string {
   const s = detectorLabel.toLowerCase();
+  if (s === 'nonlinear_nlp' || s.includes('nonlinear') || s.includes('non-linear') || s.includes('nlp')) return 'nonlinear_nlp';
   if (s === 'xcorr_blue_bcall' || s.includes('blue_bcall') || s.includes('b-call')) return 'xcorr_blue_bcall';
   if (s === 'xcorr_fish') return 'xcorr_fish';
   if (s === 'click_template' || s.includes('matched-template') || s.includes('template_click')) return 'click_template';
@@ -921,7 +966,17 @@ export class SonicBackend {
     tEnd: number,
     params: DspParams,
     mode: 'stft' | 'wavelet' | 'cepstrogram' | 'ltsa' | 'mel' = 'stft',
+    interactive = false,
   ): Promise<SpectrogramTile> {
+    if (typeof window !== 'undefined') {
+      const w = window as unknown as {
+        __sonicletPerf?: { tileIpcCount: number; texUploadCount: number; renderCount: number };
+      };
+      if (!w.__sonicletPerf) {
+        w.__sonicletPerf = { tileIpcCount: 0, texUploadCount: 0, renderCount: 0 };
+      }
+      w.__sonicletPerf.tileIpcCount++;
+    }
     const spanSec = Math.max(0.05, tEnd - tStart);
     const filterMode = params.filterEnabled ? 'bandpass_fir' : 'off';
 
@@ -943,6 +998,7 @@ export class SonicBackend {
               denoiseEnabled: params.denoiseEnabled,
               denoiseStrength: params.denoiseStrength,
               abBypass: params.bypassFilters,
+              interactive: Boolean(interactive),
             })
           : await this.invokeTauri<ArrayBuffer | Uint8Array | number[]>('compute_transform_tile', {
               kind: mode,
@@ -967,6 +1023,7 @@ export class SonicBackend {
               params.denoiseEnabled,
               params.denoiseStrength,
               params.bypassFilters,
+              Boolean(interactive),
             )
           : this.requireWasm().compute_transform_tile(mode, channel, tStart, spanSec, params.nfft);
 
@@ -1545,6 +1602,9 @@ export class SonicBackend {
         scannedEndSec: resp.scanned_end_sec,
         chunksRun: resp.chunks_run,
         diagnosticNote: resp.diagnostic_note ?? null,
+        densityHistogram: resp.density_histogram,
+        totalDetectionsFound: resp.total_detections_found,
+        downsampledForDisplay: resp.downsampled_for_display,
       };
     } catch (err) {
       throw this.reportError('Detector', err);
@@ -2489,6 +2549,296 @@ export class SonicBackend {
       return JSON.parse(raw);
     } catch (err) {
       throw this.reportError('BatchFiles', err);
+    }
+  }
+
+  public async setHpssMode(mode: HpssMode): Promise<{ mode: string }> {
+    try {
+      await this.init();
+      let raw: string | { mode: string };
+      if (this.isTauri) {
+        raw = await this.invokeTauri<string | { mode: string }>('set_hpss_mode', { mode });
+      } else {
+        const w = this.requireWasm();
+        raw = w.set_hpss_mode ? w.set_hpss_mode(mode) : JSON.stringify({ mode });
+      }
+      if (typeof raw === 'string') {
+        try {
+          return JSON.parse(raw) as { mode: string };
+        } catch {
+          return { mode: raw || mode };
+        }
+      }
+      return raw;
+    } catch (err) {
+      throw this.reportError('HpssMode', err);
+    }
+  }
+
+  public async computePitchContour(
+    startSec: number,
+    endSec: number,
+    minF0Hz: number,
+    maxF0Hz: number,
+    channel = 0,
+  ): Promise<PitchContourResult> {
+    try {
+      await this.init();
+      const spanSec = Math.max(0.05, endSec - startSec);
+      let raw: string | PitchContourResult;
+      if (this.isTauri) {
+        raw = await this.invokeTauri<string | PitchContourResult>('compute_pitch_contour', {
+          channel,
+          startSec,
+          spanSec,
+          minF0Hz,
+          maxF0Hz,
+        });
+      } else {
+        const w = this.requireWasm();
+        if (!w.compute_pitch_contour) {
+          throw new Error('compute_pitch_contour not available in WASM build');
+        }
+        raw = w.compute_pitch_contour(channel, startSec, spanSec, minF0Hz, maxF0Hz);
+      }
+      return typeof raw === 'string' ? (JSON.parse(raw) as PitchContourResult) : raw;
+    } catch (err) {
+      throw this.reportError('PitchContour', err);
+    }
+  }
+
+  public async analyzeTracedContour(
+    points: [number, number][],
+    channel = 0,
+  ): Promise<TracedContourResult> {
+    try {
+      await this.init();
+      const pointsJson = JSON.stringify(points);
+      let raw: string | TracedContourResult;
+      if (this.isTauri) {
+        raw = await this.invokeTauri<string | TracedContourResult>('analyze_traced_contour', {
+          channel,
+          pointsJson,
+        });
+      } else {
+        const w = this.requireWasm();
+        if (!w.analyze_traced_contour) {
+          throw new Error('analyze_traced_contour not available in WASM build');
+        }
+        raw = w.analyze_traced_contour(channel, pointsJson);
+      }
+      return typeof raw === 'string' ? (JSON.parse(raw) as TracedContourResult) : raw;
+    } catch (err) {
+      throw this.reportError('AnalyzeTracedContour', err);
+    }
+  }
+
+  public async localize3dTdoa(
+    hydrophones: [number, number, number][],
+    tdoasSec: number[],
+    soundSpeed: number,
+  ): Promise<Localize3dTdoaResult> {
+    try {
+      await this.init();
+      // Rust localize_3d_tdoa expects N - 1 relative TDOAs (referenced to hydrophone 0)
+      const relTdoas =
+        hydrophones.length > 1 && tdoasSec.length === hydrophones.length
+          ? tdoasSec.slice(1)
+          : tdoasSec;
+      const hydrophonesJson = JSON.stringify(hydrophones);
+      const tdoasJson = JSON.stringify(relTdoas);
+      let raw: string | Localize3dTdoaResult;
+      if (this.isTauri) {
+        raw = await this.invokeTauri<string | Localize3dTdoaResult>('localize_3d_tdoa', {
+          hydrophonesJson,
+          tdoasJson,
+          soundSpeed,
+        });
+      } else {
+        const w = this.requireWasm();
+        if (!w.localize_3d_tdoa) {
+          throw new Error('localize_3d_tdoa not available in WASM build');
+        }
+        raw = w.localize_3d_tdoa(hydrophonesJson, tdoasJson, soundSpeed);
+      }
+      return typeof raw === 'string' ? (JSON.parse(raw) as Localize3dTdoaResult) : raw;
+    } catch (err) {
+      throw this.reportError('Localize3dTdoa', err);
+    }
+  }
+
+  public async solveTmaBearings(observations: TmaObservation[]): Promise<TmaResult> {
+    try {
+      await this.init();
+      const mapped = observations.map((o) => {
+        const rec = o as unknown as Record<string, unknown>;
+        return {
+          time_sec: o.time_sec,
+          boat_x_m: typeof rec.boat_x_m === 'number' ? rec.boat_x_m : o.x_m,
+          boat_y_m: typeof rec.boat_y_m === 'number' ? rec.boat_y_m : o.y_m,
+          heading_deg: o.heading_deg,
+          bearing_deg: o.bearing_deg,
+          weight: typeof rec.weight === 'number' ? rec.weight : undefined,
+        };
+      });
+      const observationsJson = JSON.stringify(mapped);
+      let raw: string | TmaResult;
+      if (this.isTauri) {
+        raw = await this.invokeTauri<string | TmaResult>('solve_tma_bearings', {
+          observationsJson,
+        });
+      } else {
+        const w = this.requireWasm();
+        if (!w.solve_tma_bearings) {
+          throw new Error('solve_tma_bearings not available in WASM build');
+        }
+        raw = w.solve_tma_bearings(observationsJson);
+      }
+      return typeof raw === 'string' ? (JSON.parse(raw) as TmaResult) : raw;
+    } catch (err) {
+      throw this.reportError('SolveTmaBearings', err);
+    }
+  }
+
+  public async estimateMultipathRange(
+    startSec: number,
+    endSec: number,
+    hydrophoneDepthM: number,
+    waterDepthM: number,
+    soundSpeed: number,
+    channel = 0,
+  ): Promise<MultipathRangeResult> {
+    try {
+      await this.init();
+      const spanSec = Math.max(0.05, endSec - startSec);
+      let raw: string | MultipathRangeResult;
+      if (this.isTauri) {
+        raw = await this.invokeTauri<string | MultipathRangeResult>('estimate_multipath_range', {
+          channel,
+          startSec,
+          spanSec,
+          hydrophoneDepthM,
+          waterDepthM,
+          soundSpeed,
+        });
+      } else {
+        const w = this.requireWasm();
+        if (!w.estimate_multipath_range) {
+          throw new Error('estimate_multipath_range not available in WASM build');
+        }
+        raw = w.estimate_multipath_range(
+          channel,
+          startSec,
+          spanSec,
+          hydrophoneDepthM,
+          waterDepthM,
+          soundSpeed,
+        );
+      }
+      return typeof raw === 'string' ? (JSON.parse(raw) as MultipathRangeResult) : raw;
+    } catch (err) {
+      throw this.reportError('MultipathRange', err);
+    }
+  }
+
+  public async computeSonarRange(req: SonarRangeRequest): Promise<SonarRangeResult> {
+    try {
+      await this.init();
+      const reqJson = JSON.stringify({
+        source_level_db: req.source_level_db,
+        noise_level_db: req.noise_level_db,
+        directivity_index_db: req.directivity_index_db ?? 0,
+        detection_threshold_db: req.detection_threshold_db,
+        freq_khz: req.freq_khz,
+        spreading_k: req.spreading_k,
+        temp_c: req.temp_c,
+        salinity_psu: req.salinity_psu,
+        ph: req.ph,
+        depth_m: req.depth_m,
+      });
+      let raw: string | Record<string, unknown>;
+      if (this.isTauri) {
+        raw = await this.invokeTauri<string | Record<string, unknown>>('compute_sonar_range', {
+          reqJson,
+        });
+      } else {
+        const w = this.requireWasm();
+        if (!w.compute_sonar_range) {
+          throw new Error('compute_sonar_range not available in WASM build');
+        }
+        raw = w.compute_sonar_range(reqJson);
+      }
+      const obj = (typeof raw === 'string' ? JSON.parse(raw) : raw) as Record<string, unknown>;
+      const num = (v: unknown, fb = 0) => (typeof v === 'number' && Number.isFinite(v) ? v : fb);
+      return {
+        fom_db: num(obj.fom_db ?? obj.figure_of_merit_db, 0),
+        absorption_db_per_km: num(obj.absorption_db_per_km ?? obj.alpha_db_per_km, 0),
+        sound_speed_mps: num(obj.sound_speed_mps, 1500),
+        max_range_m: num(obj.max_range_m, 0),
+        max_range_km: num(obj.max_range_km, 0),
+        range_curve_km: Array.isArray(obj.range_curve_km) ? (obj.range_curve_km as number[]) : [],
+        tl_curve_db: Array.isArray(obj.tl_curve_db) ? (obj.tl_curve_db as number[]) : [],
+      };
+    } catch (err) {
+      throw this.reportError('SonarRange', err);
+    }
+  }
+
+  public async computePresenceBouts(
+    timesSec: number[],
+    totalDurationSec: number,
+    binSec: number,
+    maxBoutGapSec: number,
+  ): Promise<PresenceBoutsResult> {
+    try {
+      await this.init();
+      const timesJson = JSON.stringify(timesSec);
+      let raw: string | Record<string, unknown>;
+      if (this.isTauri) {
+        raw = await this.invokeTauri<string | Record<string, unknown>>('compute_presence_bouts', {
+          timesJson,
+          totalDurationSec,
+          binSec,
+          maxBoutGapSec,
+        });
+      } else {
+        const w = this.requireWasm();
+        if (!w.compute_presence_bouts) {
+          throw new Error('compute_presence_bouts not available in WASM build');
+        }
+        raw = w.compute_presence_bouts(timesJson, totalDurationSec, binSec, maxBoutGapSec);
+      }
+      const obj = (typeof raw === 'string' ? JSON.parse(raw) : raw) as Record<string, unknown>;
+      const num = (v: unknown, fb = 0) => (typeof v === 'number' && Number.isFinite(v) ? v : fb);
+      const bins = Array.isArray(obj.bins)
+        ? (obj.bins as PresenceBoutsResult['bins'])
+        : [];
+      const bouts = Array.isArray(obj.bouts)
+        ? (obj.bouts as PresenceBoutsResult['bouts'])
+        : [];
+      const boutCount = num(obj.bout_count, bouts.length);
+      const meanBoutDur =
+        typeof obj.mean_bout_dur_sec === 'number' && Number.isFinite(obj.mean_bout_dur_sec)
+          ? obj.mean_bout_dur_sec
+          : bouts.length > 0
+            ? bouts.reduce((acc, b) => acc + (Number.isFinite(b.duration_sec) ? b.duration_sec : 0), 0) /
+              bouts.length
+            : 0;
+      return {
+        total_duration_sec: num(obj.total_duration_sec, totalDurationSec),
+        bin_sec: num(obj.bin_sec, binSec),
+        max_bout_gap_sec: num(obj.max_bout_gap_sec, maxBoutGapSec),
+        total_calls: num(obj.total_calls, timesSec.length),
+        total_bins: num(obj.total_bins, bins.length),
+        bins_present: num(obj.bins_present ?? obj.present_bins, 0),
+        presence_pct: num(obj.presence_pct, 0),
+        bout_count: boutCount,
+        mean_bout_dur_sec: meanBoutDur,
+        bins,
+        bouts,
+      };
+    } catch (err) {
+      throw this.reportError('PresenceBouts', err);
     }
   }
 

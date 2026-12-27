@@ -13,6 +13,7 @@ import {
 import type {
   DetectorHit,
   DspParams,
+  PitchContourResult,
   ProgressEventPayload,
   SelectionRow,
   SpectrogramTile,
@@ -20,6 +21,7 @@ import type {
 import {
   exportPublicationFigure,
   sampleColormapRgb,
+  type SpectrogramRenderUniforms,
   SpectrogramWebGL,
 } from '../webgl/SpectrogramWebGL';
 
@@ -33,6 +35,7 @@ interface SpectrogramCanvasProps {
   selections: SelectionRow[];
   selectedRowId?: string | null;
   hits: DetectorHit[];
+  densityHistogram?: number[];
   title: string;
   showMinimap?: boolean;
   showColorbar?: boolean;
@@ -40,8 +43,14 @@ interface SpectrogramCanvasProps {
   activeProgress?: ProgressEventPayload | null;
   compact?: boolean;
   yAxisUnit?: 'Hz' | 'ms';
+  pitchContour?: PitchContourResult | null;
+  traceMode?: boolean;
+  tracedPoints?: [number, number][];
+  onAddTracePoint?: (pt: [number, number]) => void;
+  onFinishTrace?: () => void;
   onChangeParams: (patch: Partial<DspParams>) => void;
   onChangeViewRange: (start: number, end: number) => void;
+  onScrubbingChange?: (scrubbing: boolean) => void;
   onSeek: (sec: number) => void;
   onAddSelection: (sel: Omit<SelectionRow, 'id'>) => void;
   onSelectSelection?: (id: string) => void;
@@ -61,6 +70,7 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
   selections,
   selectedRowId,
   hits,
+  densityHistogram,
   title,
   showMinimap = true,
   showColorbar = true,
@@ -68,8 +78,14 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
   activeProgress = null,
   compact = false,
   yAxisUnit = 'Hz',
+  pitchContour = null,
+  traceMode = false,
+  tracedPoints = [],
+  onAddTracePoint,
+  onFinishTrace,
   onChangeParams,
   onChangeViewRange,
+  onScrubbingChange,
   onSeek,
   onAddSelection,
   onSelectSelection,
@@ -92,10 +108,45 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
   const [draggingHandle, setDraggingHandle] = useState<'min' | 'max' | null>(null);
   const [minimapDrag, setMinimapDrag] = useState<'move' | 'left' | 'right' | null>(null);
 
+  const minimapGrabOffsetRef = useRef<number>(0);
+  const dragBarBoundsRef = useRef<{ min: number; max: number } | null>(null);
+  const dragBoxRef = useRef<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+  dragBoxRef.current = dragBox;
+
   // Dynamic colorbar scale accommodating both uncalibrated dBFS (-140..40) and calibrated ISO 18405 SPL (up to +160)
   const barMinDb = useMemo(() => Math.min(-120, Math.floor((params.minDb - 20) / 10) * 10), [params.minDb]);
   const barMaxDb = useMemo(() => Math.max(40, Math.ceil((params.maxDb + 20) / 10) * 10), [params.maxDb]);
-  const barSpanDb = Math.max(40, barMaxDb - barMinDb);
+  const activeBarMinDb = dragBarBoundsRef.current?.min ?? barMinDb;
+  const activeBarMaxDb = dragBarBoundsRef.current?.max ?? barMaxDb;
+  const barSpanDb = Math.max(40, activeBarMaxDb - activeBarMinDb);
+
+  const uvScaleX = tile
+    ? (viewEndSec - viewStartSec) / Math.max(1e-6, tile.tEnd - tile.tStart)
+    : 1;
+  const uvOffsetX = tile
+    ? (viewStartSec - tile.tStart) / Math.max(1e-6, tile.tEnd - tile.tStart)
+    : 0;
+
+  const uniformsRef = useRef<SpectrogramRenderUniforms>({
+    minDb: params.minDb,
+    maxDb: params.maxDb,
+    brightness: params.brightness,
+    contrast: params.contrast,
+    colormap: params.colormap,
+    logFreq: params.logFreq,
+    uvOffset: [uvOffsetX, 0],
+    uvScale: [uvScaleX, 1],
+  });
+  uniformsRef.current = {
+    minDb: params.minDb,
+    maxDb: params.maxDb,
+    brightness: params.brightness,
+    contrast: params.contrast,
+    colormap: params.colormap,
+    logFreq: params.logFreq,
+    uvOffset: [uvOffsetX, 0],
+    uvScale: [uvScaleX, 1],
+  };
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -108,55 +159,54 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
     };
   }, []);
 
+  // Upload R32F texture ONLY when the tile reference actually changes (0 texImage2D on sliders/UV preview!)
   useEffect(() => {
     if (tile && rendererRef.current) {
       rendererRef.current.uploadTile(tile);
-      rendererRef.current.render({
-        minDb: params.minDb,
-        maxDb: params.maxDb,
-        brightness: params.brightness,
-        contrast: params.contrast,
-        colormap: params.colormap,
-        logFreq: params.logFreq,
-      });
     }
-  }, [tile, params.minDb, params.maxDb, params.brightness, params.contrast, params.colormap, params.logFreq]);
+  }, [tile]);
 
+  // Pure-GPU uniform render (instant 120 FPS UV pan/zoom preview + zero-upload Brightness/Contrast/dB/Colormap)
+  useEffect(() => {
+    if (tile && rendererRef.current) {
+      rendererRef.current.render(uniformsRef.current);
+    }
+  }, [
+    tile,
+    viewStartSec,
+    viewEndSec,
+    params.minDb,
+    params.maxDb,
+    params.brightness,
+    params.contrast,
+    params.colormap,
+    params.logFreq,
+  ]);
+
+  // Mount ResizeObserver ONCE and read latest uniforms from ref (never tears down on params change!)
   useEffect(() => {
     const el = canvasRef.current;
     if (!el) return;
     const ro = new ResizeObserver(() => {
-      if (tile && rendererRef.current) {
-        rendererRef.current.render({
-          minDb: params.minDb,
-          maxDb: params.maxDb,
-          brightness: params.brightness,
-          contrast: params.contrast,
-          colormap: params.colormap,
-          logFreq: params.logFreq,
-        });
+      if (rendererRef.current) {
+        rendererRef.current.render(uniformsRef.current);
       }
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, [tile, params]);
+  }, []);
 
-  // Cancel drag box cleanly with Esc or window mouseup
+  // C10: Close Context Menu on Escape
   useEffect(() => {
-    if (!dragBox) return;
+    if (!ctxMenu) return;
     const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') setDragBox(null);
+      if (ev.key === 'Escape') setCtxMenu(null);
     };
-    const onWinUp = () => setDragBox(null);
     window.addEventListener('keydown', onKey);
-    window.addEventListener('mouseup', onWinUp);
-    return () => {
-      window.removeEventListener('keydown', onKey);
-      window.removeEventListener('mouseup', onWinUp);
-    };
-  }, [dragBox]);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [ctxMenu]);
 
-  // Overview Minimap interactive drag (pan / resize handles)
+  // Overview Minimap interactive drag (C1: smooth grab without jump + scrubbing signal)
   useEffect(() => {
     if (!minimapDrag || totalDurationSec <= 0) return;
     const onMove = (ev: MouseEvent) => {
@@ -168,7 +218,7 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
       const minSpan = Math.min(totalDurationSec, 0.25);
       if (minimapDrag === 'move') {
         const span = viewEndSec - viewStartSec;
-        const s = Math.max(0, Math.min(totalDurationSec - span, t - span * 0.5));
+        const s = Math.max(0, Math.min(totalDurationSec - span, t - minimapGrabOffsetRef.current));
         onChangeViewRange(s, Math.min(totalDurationSec, s + span));
       } else if (minimapDrag === 'left') {
         onChangeViewRange(Math.max(0, Math.min(viewEndSec - minSpan, t)), viewEndSec);
@@ -176,14 +226,17 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
         onChangeViewRange(viewStartSec, Math.min(totalDurationSec, Math.max(viewStartSec + minSpan, t)));
       }
     };
-    const onUp = () => setMinimapDrag(null);
+    const onUp = () => {
+      setMinimapDrag(null);
+      onScrubbingChange?.(false);
+    };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
     return () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
-  }, [minimapDrag, totalDurationSec, viewStartSec, viewEndSec, onChangeViewRange]);
+  }, [minimapDrag, totalDurationSec, viewStartSec, viewEndSec, onChangeViewRange, onScrubbingChange]);
 
   const colorbarGradient = useMemo(() => {
     const stops: string[] = [];
@@ -267,7 +320,13 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
     const f = yNormToFreq(yNormBottom);
     let db = params.minDb;
     if (tile) {
-      const col = Math.min(tile.cols - 1, Math.max(0, Math.floor(xNorm * tile.cols)));
+      const col = Math.min(
+        tile.cols - 1,
+        Math.max(
+          0,
+          Math.floor(((t - tile.tStart) / Math.max(1e-6, tile.tEnd - tile.tStart)) * tile.cols),
+        ),
+      );
       const row = Math.min(
         tile.rows - 1,
         Math.max(0, Math.floor(((f - fMin) / Math.max(1, fMax - fMin)) * tile.rows)),
@@ -384,9 +443,83 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
         ctx.fillText(lbl, x + 3 * dpr, ly - 3 * dpr);
       }
     }
-  }, [showOverlays, selections, hits, selectedRowId, viewStartSec, viewEndSec, freqToYNormFromTop, tile?.cols, tile?.rows]);
 
-  // Crisp detection tick marks on Overview Minimap (fast 2D canvas, handles 50k+ hits with zero DOM nodes)
+    // Paint live f0 pitch contour polyline (crisp cyan)
+    if (pitchContour && pitchContour.times_sec.length > 0 && yAxisUnit === 'Hz') {
+      ctx.save();
+      ctx.strokeStyle = '#22d3ee';
+      ctx.lineWidth = 2 * dpr;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      let inStroke = false;
+      ctx.beginPath();
+      for (let i = 0; i < pitchContour.times_sec.length; i++) {
+        const t = pitchContour.times_sec[i];
+        const f0 = pitchContour.f0_hz[i];
+        const voiced = pitchContour.voiced[i];
+        if (!voiced || !Number.isFinite(f0) || f0 <= 0 || t < viewStartSec || t > viewEndSec) {
+          inStroke = false;
+          continue;
+        }
+        const x = ((t - viewStartSec) / spanT) * w;
+        const y = freqToYNormFromTop(f0) * h;
+        if (!inStroke) {
+          ctx.moveTo(x, y);
+          inStroke = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Paint manual point-click whistle contour trace
+    if (tracedPoints.length > 0 && yAxisUnit === 'Hz') {
+      ctx.save();
+      ctx.strokeStyle = colWarn;
+      ctx.lineWidth = 2.25 * dpr;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      tracedPoints.forEach(([ptT, ptF], idx) => {
+        const x = ((ptT - viewStartSec) / spanT) * w;
+        const y = freqToYNormFromTop(ptF) * h;
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+
+      for (let i = 0; i < tracedPoints.length; i++) {
+        const [ptT, ptF] = tracedPoints[i];
+        const x = ((ptT - viewStartSec) / spanT) * w;
+        const y = freqToYNormFromTop(ptF) * h;
+        ctx.beginPath();
+        ctx.arc(x, y, 3.5 * dpr, 0, Math.PI * 2);
+        ctx.fillStyle = colWarn;
+        ctx.fill();
+        ctx.strokeStyle = colSurface;
+        ctx.lineWidth = 1.2 * dpr;
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }, [
+    showOverlays,
+    selections,
+    hits,
+    selectedRowId,
+    viewStartSec,
+    viewEndSec,
+    freqToYNormFromTop,
+    tile?.cols,
+    tile?.rows,
+    pitchContour,
+    tracedPoints,
+    yAxisUnit,
+  ]);
+
+  // Crisp detection tick marks & 500-bin full-timeline density histogram on Overview Minimap (A1)
   useEffect(() => {
     const c = minimapCanvasRef.current;
     if (!c || !showMinimap || totalDurationSec <= 0) return;
@@ -407,8 +540,28 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
     const colOk = cs.getPropertyValue('--ok').trim() || '#22c55e';
     const colErr = cs.getPropertyValue('--err').trim() || '#ef4444';
 
+    if (densityHistogram && densityHistogram.length > 0) {
+      let maxBin = 0;
+      for (let i = 0; i < densityHistogram.length; i++) {
+        if (densityHistogram[i] > maxBin) maxBin = densityHistogram[i];
+      }
+      if (maxBin > 0) {
+        const bins = densityHistogram.length;
+        const barW = Math.max(1, w / bins);
+        ctx.fillStyle = colWarn;
+        ctx.globalAlpha = 0.72;
+        for (let i = 0; i < bins; i++) {
+          const val = densityHistogram[i];
+          if (val <= 0) continue;
+          const barH = Math.max(1.5 * dpr, (val / maxBin) * h);
+          const x = (i / bins) * w;
+          ctx.fillRect(x, h - barH, Math.ceil(barW), barH);
+        }
+      }
+    }
+
     const tickW = Math.max(1.25 * dpr, 1.5);
-    if (hits.length > 0) {
+    if (hits.length > 0 && (!densityHistogram || densityHistogram.length === 0)) {
       ctx.fillStyle = colWarn;
       ctx.globalAlpha = 0.85;
       for (let i = 0; i < hits.length; i++) {
@@ -434,7 +587,92 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
       }
     }
     ctx.globalAlpha = 1;
-  }, [showMinimap, totalDurationSec, hits, selections, selectedRowId]);
+  }, [showMinimap, totalDurationSec, hits, selections, selectedRowId, densityHistogram]);
+
+  const commitDragBox = useCallback(
+    (box: { x0: number; y0: number; x1: number; y1: number }, rectW: number, rectH: number) => {
+      const safeW = Math.max(1, rectW);
+      const safeH = Math.max(1, rectH);
+      const x0 = Math.max(0, Math.min(safeW, box.x0));
+      const y0 = Math.max(0, Math.min(safeH, box.y0));
+      const x1 = Math.max(0, Math.min(safeW, box.x1));
+      const y1 = Math.max(0, Math.min(safeH, box.y1));
+      const dx = Math.abs(x1 - x0);
+      const dy = Math.abs(y1 - y0);
+      if (dx < 6 && dy < 6) {
+        const xNorm = x1 / safeW;
+        onSeek(viewStartSec + xNorm * (viewEndSec - viewStartSec));
+      } else {
+        const xA = Math.min(x0, x1) / safeW;
+        const xB = Math.max(x0, x1) / safeW;
+        const yTop = Math.min(y0, y1) / safeH;
+        const yBot = Math.max(y0, y1) / safeH;
+        const t0 = viewStartSec + xA * (viewEndSec - viewStartSec);
+        const t1 = viewStartSec + xB * (viewEndSec - viewStartSec);
+        const fHi = yNormToFreq(1 - yTop);
+        const fLo = yNormToFreq(1 - yBot);
+        const measured = measureBoxFromTile(t0, t1, fLo, fHi);
+        onAddSelection({
+          beginTimeSec: Number(t0.toFixed(3)),
+          endTimeSec: Number(t1.toFixed(3)),
+          lowFreqHz: Math.round(fLo),
+          highFreqHz: Math.round(fHi),
+          peakFreqHz: measured.peakFreqHz,
+          deltaTimeMs: Math.max(1, Math.round((t1 - t0) * 1000)),
+          deltaFreqHz: Math.max(1, Math.round(fHi - fLo)),
+          snrDb: measured.snrDb,
+          label: 'Manual Selection',
+          species: 'Unassigned',
+          status: 'unreviewed',
+          confidence: 1.0,
+          source: 'manual',
+        });
+      }
+    },
+    [viewStartSec, viewEndSec, yNormToFreq, onSeek, onAddSelection, tile],
+  );
+
+  // C4: Commit clamped selection box on window mouseup (only Escape cancels)
+  const isDraggingBox = dragBox !== null;
+  useEffect(() => {
+    if (!isDraggingBox) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        dragBoxRef.current = null;
+        setDragBox(null);
+      }
+    };
+    const onWinMove = (ev: MouseEvent) => {
+      const el = overlayRef.current;
+      const cur = dragBoxRef.current;
+      if (!el || !cur) return;
+      const rect = el.getBoundingClientRect();
+      const x1 = Math.max(0, Math.min(rect.width, ev.clientX - rect.left));
+      const y1 = Math.max(0, Math.min(rect.height, ev.clientY - rect.top));
+      const next = { ...cur, x1, y1 };
+      dragBoxRef.current = next;
+      setDragBox(next);
+    };
+    const onWinUp = (ev: MouseEvent) => {
+      const el = overlayRef.current;
+      const cur = dragBoxRef.current;
+      dragBoxRef.current = null;
+      setDragBox(null);
+      if (!el || !cur) return;
+      const rect = el.getBoundingClientRect();
+      const x1 = Math.max(0, Math.min(rect.width, ev.clientX - rect.left));
+      const y1 = Math.max(0, Math.min(rect.height, ev.clientY - rect.top));
+      commitDragBox({ ...cur, x1, y1 }, rect.width, rect.height);
+    };
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('mousemove', onWinMove);
+    window.addEventListener('mouseup', onWinUp);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('mousemove', onWinMove);
+      window.removeEventListener('mouseup', onWinUp);
+    };
+  }, [isDraggingBox, commitDragBox]);
 
   const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
@@ -442,56 +680,47 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
-    const hitSel = findSelectionAtPoint(x, y, rect.width, rect.height);
-    if (hitSel && onSelectSelection) {
-      onSelectSelection(hitSel.id);
+    if (traceMode && onAddTracePoint && yAxisUnit === 'Hz') {
+      const xNorm = Math.max(0, Math.min(1, x / Math.max(1, rect.width)));
+      const yNormBottom = 1 - Math.max(0, Math.min(1, y / Math.max(1, rect.height)));
+      const t = viewStartSec + xNorm * (viewEndSec - viewStartSec);
+      const f = yNormToFreq(yNormBottom);
+      onAddTracePoint([Number(t.toFixed(4)), Math.round(f)]);
       return;
     }
-    setDragBox({ x0: x, y0: y, x1: x, y1: y });
+    // C5: Shift+Drag always draws a new box even over existing selections
+    if (!e.shiftKey) {
+      const hitSel = findSelectionAtPoint(x, y, rect.width, rect.height);
+      if (hitSel && onSelectSelection) {
+        onSelectSelection(hitSel.id);
+        return;
+      }
+    }
+    const nextBox = { x0: x, y0: y, x1: x, y1: y };
+    dragBoxRef.current = nextBox;
+    setDragBox(nextBox);
   };
 
   const handleMouseUp = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!dragBox) return;
+    const cur = dragBoxRef.current;
+    if (!cur) return;
     e.stopPropagation();
-    const rect = e.currentTarget.getBoundingClientRect();
-    const dx = Math.abs(dragBox.x1 - dragBox.x0);
-    const dy = Math.abs(dragBox.y1 - dragBox.y0);
-    if (dx < 6 && dy < 6) {
-      const xNorm = dragBox.x1 / Math.max(1, rect.width);
-      onSeek(viewStartSec + xNorm * (viewEndSec - viewStartSec));
-    } else {
-      const xA = Math.min(dragBox.x0, dragBox.x1) / Math.max(1, rect.width);
-      const xB = Math.max(dragBox.x0, dragBox.x1) / Math.max(1, rect.width);
-      const yTop = Math.min(dragBox.y0, dragBox.y1) / Math.max(1, rect.height);
-      const yBot = Math.max(dragBox.y0, dragBox.y1) / Math.max(1, rect.height);
-      const t0 = viewStartSec + xA * (viewEndSec - viewStartSec);
-      const t1 = viewStartSec + xB * (viewEndSec - viewStartSec);
-      const fHi = yNormToFreq(1 - yTop);
-      const fLo = yNormToFreq(1 - yBot);
-      const measured = measureBoxFromTile(t0, t1, fLo, fHi);
-      onAddSelection({
-        beginTimeSec: Number(t0.toFixed(3)),
-        endTimeSec: Number(t1.toFixed(3)),
-        lowFreqHz: Math.round(fLo),
-        highFreqHz: Math.round(fHi),
-        peakFreqHz: measured.peakFreqHz,
-        deltaTimeMs: Math.max(1, Math.round((t1 - t0) * 1000)),
-        deltaFreqHz: Math.max(1, Math.round(fHi - fLo)),
-        snrDb: measured.snrDb,
-        label: 'Manual Selection',
-        species: 'Unassigned',
-        status: 'unreviewed',
-        confidence: 1.0,
-        source: 'manual',
-      });
-    }
+    dragBoxRef.current = null;
     setDragBox(null);
+    const rect = e.currentTarget.getBoundingClientRect();
+    commitDragBox(cur, rect.width, rect.height);
   };
 
-  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+  // C3: Exact wheel-zoom anchor directly from pointer e.clientX & rect (non-passive native listener)
+  const wheelHandlerRef = useRef<(e: WheelEvent) => void>(() => {});
+  wheelHandlerRef.current = (e: WheelEvent) => {
+    const el = overlayRef.current;
+    if (!el) return;
     e.preventDefault();
     const span = viewEndSec - viewStartSec;
-    const center = hover ? hover.t : (viewStartSec + viewEndSec) / 2;
+    const rect = el.getBoundingClientRect();
+    const xNorm = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const center = viewStartSec + xNorm * span;
     const factor = e.deltaY > 0 ? 1.2 : 0.82;
     const newSpan = Math.max(0.25, Math.min(totalDurationSec, span * factor));
     const ratio = (center - viewStartSec) / Math.max(1e-6, span);
@@ -508,7 +737,15 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
     onChangeViewRange(nextStart, nextEnd);
   };
 
-  // Draggable colorbar Min/Max dB handles (supports both uncalibrated & calibrated ranges)
+  useEffect(() => {
+    const el = overlayRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => wheelHandlerRef.current(e);
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);
+
+  // C6: Jitter-free draggable colorbar Min/Max dB handles (frozen bounds during drag)
   useEffect(() => {
     if (!draggingHandle) return;
     const onMove = (ev: MouseEvent) => {
@@ -516,21 +753,27 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
       if (!bar) return;
       const rect = bar.getBoundingClientRect();
       const fracFromBottom = 1 - Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
-      const dbVal = Math.round(barMinDb + fracFromBottom * barSpanDb);
+      const frozenMin = dragBarBoundsRef.current?.min ?? barMinDb;
+      const frozenMax = dragBarBoundsRef.current?.max ?? barMaxDb;
+      const frozenSpan = Math.max(40, frozenMax - frozenMin);
+      const dbVal = Math.round(frozenMin + fracFromBottom * frozenSpan);
       if (draggingHandle === 'min') {
         onChangeParams({ minDb: Math.min(params.maxDb - 10, Math.max(-140, dbVal)) });
       } else {
         onChangeParams({ maxDb: Math.max(params.minDb + 10, Math.min(160, dbVal)) });
       }
     };
-    const onUp = () => setDraggingHandle(null);
+    const onUp = () => {
+      dragBarBoundsRef.current = null;
+      setDraggingHandle(null);
+    };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
     return () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
-  }, [draggingHandle, barMinDb, barSpanDb, params.minDb, params.maxDb, onChangeParams]);
+  }, [draggingHandle, barMinDb, barMaxDb, params.minDb, params.maxDb, onChangeParams]);
 
   const yTicks = useMemo(() => {
     const count = compact ? 4 : 6;
@@ -561,8 +804,8 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
   const playheadPct =
     ((playheadSec - viewStartSec) / Math.max(1e-6, viewEndSec - viewStartSec)) * 100;
 
-  const minHandleTopPct = (1 - (params.minDb - barMinDb) / barSpanDb) * 100;
-  const maxHandleTopPct = (1 - (params.maxDb - barMinDb) / barSpanDb) * 100;
+  const minHandleTopPct = (1 - (params.minDb - activeBarMinDb) / barSpanDb) * 100;
+  const maxHandleTopPct = (1 - (params.maxDb - activeBarMinDb) / barSpanDb) * 100;
 
   const formatFreq = (hz: number) =>
     yAxisUnit === 'ms'
@@ -591,6 +834,8 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
               const span = viewEndSec - viewStartSec;
               const center = frac * totalDurationSec;
               const s = Math.max(0, Math.min(totalDurationSec - span, center - span / 2));
+              minimapGrabOffsetRef.current = span * 0.5;
+              onScrubbingChange?.(true);
               onChangeViewRange(s, Math.min(totalDurationSec, s + span));
               setMinimapDrag('move');
             }}
@@ -625,6 +870,19 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
               }}
               onMouseDown={(e) => {
                 e.stopPropagation();
+                const track = minimapTrackRef.current;
+                if (track) {
+                  const rect = track.getBoundingClientRect();
+                  const frac = Math.max(
+                    0,
+                    Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)),
+                  );
+                  const tPtr = frac * totalDurationSec;
+                  minimapGrabOffsetRef.current = tPtr - viewStartSec;
+                } else {
+                  minimapGrabOffsetRef.current = (viewEndSec - viewStartSec) * 0.5;
+                }
+                onScrubbingChange?.(true);
                 setMinimapDrag('move');
               }}
             >
@@ -632,6 +890,7 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
                 className="absolute -left-1 top-0 bottom-0 w-2 cursor-ew-resize"
                 onMouseDown={(e) => {
                   e.stopPropagation();
+                  onScrubbingChange?.(true);
                   setMinimapDrag('left');
                 }}
               />
@@ -639,6 +898,7 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
                 className="absolute -right-1 top-0 bottom-0 w-2 cursor-ew-resize"
                 onMouseDown={(e) => {
                   e.stopPropagation();
+                  onScrubbingChange?.(true);
                   setMinimapDrag('right');
                 }}
               />
@@ -677,7 +937,12 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
           onMouseLeave={() => setHover(null)}
           onMouseDown={handleMouseDown}
           onMouseUp={handleMouseUp}
-          onWheel={handleWheel}
+          onDoubleClick={(e) => {
+            if (traceMode && onFinishTrace) {
+              e.stopPropagation();
+              onFinishTrace();
+            }
+          }}
           onContextMenu={(e) => {
             e.preventDefault();
             const rect = e.currentTarget.getBoundingClientRect();
@@ -769,6 +1034,23 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
               {hover.t.toFixed(3)} s · {formatFreq(hover.f)} · {hover.db.toFixed(1)} dB
             </div>
           )}
+
+          {/* Live f0 / HNR Summary Badge */}
+          {pitchContour && yAxisUnit === 'Hz' && (
+            <div className="absolute top-2 right-2 px-2 py-0.5 rounded-sm bg-[var(--bg-surface)]/95 border border-[#22d3ee]/50 text-[10.5px] font-mono-num text-[var(--text-primary)] pointer-events-none flex items-center gap-2">
+              <span className="inline-block w-2 h-2 rounded-full bg-[#22d3ee]" />
+              <span>f₀ med {pitchContour.median_f0_hz.toFixed(0)} Hz</span>
+              <span className="text-[var(--text-muted)]">·</span>
+              <span>HNR {pitchContour.mean_hnr_db.toFixed(1)} dB</span>
+            </div>
+          )}
+
+          {/* Trace Mode Hint Pill */}
+          {traceMode && yAxisUnit === 'Hz' && (
+            <div className="absolute bottom-2 left-2 px-2 py-0.5 rounded-sm bg-[var(--bg-surface)]/95 border border-[var(--warn)]/60 text-[10.5px] font-mono-num text-[var(--warn)] pointer-events-none">
+              Trace Mode: click whistle contour points ({tracedPoints.length} pts) · double-click to analyze
+            </div>
+          )}
         </div>
 
         {/* Interactive Colorbar with Draggable Min/Max Handles */}
@@ -787,6 +1069,7 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
                 type="button"
                 onMouseDown={(e) => {
                   e.stopPropagation();
+                  dragBarBoundsRef.current = { min: barMinDb, max: barMaxDb };
                   setDraggingHandle('max');
                 }}
                 className="absolute -left-1.5 w-6 h-2 rounded-xs bg-[var(--text-primary)] border border-[var(--bg-app)] cursor-ns-resize"
@@ -797,6 +1080,7 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
                 type="button"
                 onMouseDown={(e) => {
                   e.stopPropagation();
+                  dragBarBoundsRef.current = { min: barMinDb, max: barMaxDb };
                   setDraggingHandle('min');
                 }}
                 className="absolute -left-1.5 w-6 h-2 rounded-xs bg-[var(--accent)] border border-[var(--bg-app)] cursor-ns-resize"

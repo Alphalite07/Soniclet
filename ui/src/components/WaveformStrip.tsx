@@ -7,6 +7,7 @@ interface WaveformStripProps {
   onSeek: (sec: number) => void;
   height?: number;
   fullHeight?: boolean;
+  globalPeak?: number;
 }
 
 export const WaveformStrip: React.FC<WaveformStripProps> = ({
@@ -15,6 +16,7 @@ export const WaveformStrip: React.FC<WaveformStripProps> = ({
   onSeek,
   height = 54,
   fullHeight = false,
+  globalPeak,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -50,10 +52,12 @@ export const WaveformStrip: React.FC<WaveformStripProps> = ({
 
     if (waveform && waveform.min.length > 0) {
       const n = waveform.min.length;
-      let peak = 0.05;
-      for (let i = 0; i < n; i++) {
-        const a = Math.max(Math.abs(waveform.min[i]), Math.abs(waveform.max[i]));
-        if (a > peak) peak = a;
+      let peak = globalPeak && Number.isFinite(globalPeak) && globalPeak > 0.05 ? globalPeak : 0.05;
+      if (!globalPeak || !Number.isFinite(globalPeak)) {
+        for (let i = 0; i < n; i++) {
+          const a = Math.max(Math.abs(waveform.min[i]), Math.abs(waveform.max[i]));
+          if (a > peak) peak = a;
+        }
       }
 
       ctx.save();
@@ -61,8 +65,10 @@ export const WaveformStrip: React.FC<WaveformStripProps> = ({
       ctx.fillStyle = muted;
       for (let i = 0; i < n; i++) {
         const x = (i / n) * w;
-        const yTop = mid - (waveform.max[i] / peak) * (mid - 4);
-        const yBot = mid - (waveform.min[i] / peak) * (mid - 4);
+        const clampedMax = Math.max(-1, Math.min(1, waveform.max[i] / peak));
+        const clampedMin = Math.max(-1, Math.min(1, waveform.min[i] / peak));
+        const yTop = mid - clampedMax * (mid - 4);
+        const yBot = mid - clampedMin * (mid - 4);
         ctx.fillRect(x, yTop, Math.max(1, w / n), Math.max(1, yBot - yTop));
       }
       ctx.restore();
@@ -70,7 +76,7 @@ export const WaveformStrip: React.FC<WaveformStripProps> = ({
       ctx.fillStyle = accent;
       for (let i = 0; i < n; i++) {
         const x = (i / n) * w;
-        const rH = (waveform.rms[i] / peak) * (mid - 4);
+        const rH = Math.min(1, waveform.rms[i] / peak) * (mid - 4);
         ctx.fillRect(x, mid - rH, Math.max(1, w / n), Math.max(1, rH * 2));
       }
 
@@ -85,7 +91,7 @@ export const WaveformStrip: React.FC<WaveformStripProps> = ({
         ctx.stroke();
       }
     }
-  }, [waveform, playheadSec]);
+  }, [waveform, playheadSec, globalPeak]);
 
   useEffect(() => {
     draw();

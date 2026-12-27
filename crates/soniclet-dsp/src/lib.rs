@@ -1,6 +1,9 @@
 pub mod denoise;
 pub mod filter;
+pub mod hpss;
 pub mod metrics;
+pub mod pitch;
+pub mod sonar;
 pub mod soundscape;
 pub mod spectral;
 pub mod transforms;
@@ -11,9 +14,17 @@ pub use filter::{
     design_butterworth_sos, design_fir_windowed_sinc, filtfilt_fir, filtfilt_fir_paged_with_halo,
     sos_magnitude_at, sosfiltfilt, FilterBand, SecondOrderSection,
 };
+pub use hpss::{separate_hpss, HpssMode};
 pub use metrics::{
     compute_decidecade_bands, compute_ecoacoustic_indices, compute_selection_metrics,
     DecidecadeBand, EcoacousticIndices, PfcMetrics, SelectionMetrics,
+};
+pub use pitch::{
+    analyze_traced_contour, compute_pitch_contour, PitchContourResult, TracedContourAnalysis,
+};
+pub use sonar::{
+    compute_presence_bouts, compute_sonar_range, francois_garrison_absorption, CallBout,
+    EffortBin, PresenceBoutResult, SonarRangeRequest, SonarRangeResult,
 };
 pub use soundscape::{
     compute_hybrid_millidecades, compute_soundscape_percentiles, compute_trihyb_hms_batch,

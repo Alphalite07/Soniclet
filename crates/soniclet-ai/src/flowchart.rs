@@ -7,11 +7,11 @@ use soniclet_detect::{
     classify_clicks_pamguard, delay_and_sum_beamform, detect_and_mask_impulses,
     estimate_sperm_whale_ipi, estimate_tdoa_bearing, extract_rocca_50_features,
     identify_click_trains, run_airgun_detector, run_bled, run_fin_whale_index,
-    run_fish_chorus_detector, run_gpl_detector, run_right_whale_upsweep_detector,
-    run_ship_detector, run_spice_click_detector, run_whistle_and_moan, AirgunConfig, BledConfig,
-    ClassifiedClick, DetectionEvent, FinWhaleConfig, FishChorusConfig, GplConfig,
-    PamGuardClickPreset, ShipDetectorConfig, SpiceClickConfig, VetoConfig, WhistleContour,
-    WhistleMoanConfig,
+    run_fish_chorus_detector, run_gpl_detector, run_nonlinear_detector,
+    run_right_whale_upsweep_detector, run_ship_detector, run_spice_click_detector,
+    run_whistle_and_moan, AirgunConfig, BledConfig, ClassifiedClick, DetectionEvent,
+    FinWhaleConfig, FishChorusConfig, GplConfig, NlpConfig, PamGuardClickPreset,
+    ShipDetectorConfig, SpiceClickConfig, VetoConfig, WhistleContour, WhistleMoanConfig,
 };
 use soniclet_dsp::{
     compute_ltsa_columns, compute_spectrogram, decimate_signal, design_butterworth_sos,
@@ -47,6 +47,7 @@ pub enum FlowNodeKind {
     FishChorus { low_hz: f64, high_hz: f64, snr_db: f64 },
     SpermIpi,
     RightWhaleUpsweep { min_score: f64 },
+    NonlinearNlp { low_hz: f64, high_hz: f64, snr_db: f64 },
     Beamformer2D { hydrophone_spacing_m: f64, sound_speed_mps: f64, steering_deg: f64 },
     SelectionSink,
 }
@@ -75,6 +76,7 @@ impl FlowNodeKind {
             FlowNodeKind::FishChorus { .. } => "Fish Chorus Remora",
             FlowNodeKind::SpermIpi => "Sperm Whale Cepstral IPI",
             FlowNodeKind::RightWhaleUpsweep { .. } => "Right Whale Upsweep",
+            FlowNodeKind::NonlinearNlp { .. } => "Nonlinear NLP Detector",
             FlowNodeKind::Beamformer2D { .. } => "2D Delay-Sum Beamformer",
             FlowNodeKind::SelectionSink => "Selection Table Sink",
         }
@@ -892,6 +894,26 @@ impl FlowGraph {
                     let n = evs.len();
                     events_out.insert(nid, evs);
                     (n, format!("{} upcalls", n))
+                }
+                FlowNodeKind::NonlinearNlp {
+                    low_hz,
+                    high_hz,
+                    snr_db,
+                } => {
+                    let (sig, sr) = get_audio();
+                    let res = run_nonlinear_detector(
+                        &sig,
+                        sr,
+                        &NlpConfig {
+                            low_freq_hz: *low_hz,
+                            high_freq_hz: *high_hz,
+                            snr_db: *snr_db,
+                            ..NlpConfig::default()
+                        },
+                    );
+                    let n = res.detections.len();
+                    events_out.insert(nid, res.detections);
+                    (n, res.summary)
                 }
                 FlowNodeKind::Beamformer2D {
                     hydrophone_spacing_m,

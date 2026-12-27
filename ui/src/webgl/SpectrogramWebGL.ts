@@ -33,6 +33,8 @@ uniform int u_colormap;
 uniform int u_logFreq;
 uniform float u_fMin;
 uniform float u_fMax;
+uniform vec2 u_uvOffset;
+uniform vec2 u_uvScale;
 
 vec3 viridis(float t) {
   const vec3 c0 = vec3(0.267, 0.005, 0.329);
@@ -104,6 +106,11 @@ vec3 applyColormap(float t, int id) {
 }
 
 void main() {
+  float ux = v_uv.x * u_uvScale.x + u_uvOffset.x;
+  if (ux < 0.0 || ux > 1.0) {
+    outColor = vec4(0.03, 0.045, 0.07, 1.0);
+    return;
+  }
   float y = v_uv.y;
   if (u_logFreq == 1) {
     float fLo = max(10.0, u_fMin);
@@ -111,7 +118,7 @@ void main() {
     float f = fLo * pow(fHi / fLo, y);
     y = clamp((f - u_fMin) / max(1.0, u_fMax - u_fMin), 0.0, 1.0);
   }
-  float db = texture(u_tex, vec2(v_uv.x, y)).r;
+  float db = texture(u_tex, vec2(ux, y)).r;
   float span = max(1.0, u_maxDb - u_minDb);
   float norm = (db - u_minDb) / span;
   norm = (norm - 0.5) * u_contrast + 0.5 + u_brightness;
@@ -184,6 +191,23 @@ export interface SpectrogramRenderUniforms {
   contrast: number;
   colormap: ColormapId;
   logFreq: boolean;
+  uvOffset?: [number, number];
+  uvScale?: [number, number];
+}
+
+interface SonicletPerfCounters {
+  tileIpcCount: number;
+  texUploadCount: number;
+  renderCount: number;
+}
+
+function getSonicletPerf(): SonicletPerfCounters | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as { __sonicletPerf?: SonicletPerfCounters };
+  if (!w.__sonicletPerf) {
+    w.__sonicletPerf = { tileIpcCount: 0, texUploadCount: 0, renderCount: 0 };
+  }
+  return w.__sonicletPerf;
 }
 
 export class SpectrogramWebGL {
@@ -193,6 +217,7 @@ export class SpectrogramWebGL {
   private texture: WebGLTexture | null = null;
   private vao: WebGLVertexArrayObject | null = null;
   private tile: SpectrogramTile | null = null;
+  private lastUploadedTile: SpectrogramTile | null = null;
   private hasFloatLinear = false;
 
   constructor(canvas: HTMLCanvasElement) {
@@ -262,16 +287,22 @@ export class SpectrogramWebGL {
   }
 
   public uploadTile(tile: SpectrogramTile): void {
+    if (this.lastUploadedTile === tile) return;
     this.tile = tile;
+    this.lastUploadedTile = tile;
     if (!this.gl || !this.texture) return;
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, tile.cols, tile.rows, 0, gl.RED, gl.FLOAT, tile.data);
+    const perf = getSonicletPerf();
+    if (perf) perf.texUploadCount++;
   }
 
   public render(uniforms: SpectrogramRenderUniforms): void {
     if (!this.tile) return;
+    const perf = getSonicletPerf();
+    if (perf) perf.renderCount++;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const w = Math.max(1, Math.floor(this.canvas.clientWidth * dpr));
     const h = Math.max(1, Math.floor(this.canvas.clientHeight * dpr));
@@ -279,6 +310,9 @@ export class SpectrogramWebGL {
       this.canvas.width = w;
       this.canvas.height = h;
     }
+
+    const uvOffset = uniforms.uvOffset ?? [0, 0];
+    const uvScale = uniforms.uvScale ?? [1, 1];
 
     if (this.gl && this.program && this.texture && this.vao) {
       const gl = this.gl;
@@ -295,6 +329,8 @@ export class SpectrogramWebGL {
       gl.uniform1i(gl.getUniformLocation(this.program, 'u_logFreq'), uniforms.logFreq ? 1 : 0);
       gl.uniform1f(gl.getUniformLocation(this.program, 'u_fMin'), this.tile.fMin);
       gl.uniform1f(gl.getUniformLocation(this.program, 'u_fMax'), this.tile.fMax);
+      gl.uniform2f(gl.getUniformLocation(this.program, 'u_uvOffset'), uvOffset[0], uvOffset[1]);
+      gl.uniform2f(gl.getUniformLocation(this.program, 'u_uvScale'), uvScale[0], uvScale[1]);
       gl.bindVertexArray(this.vao);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       gl.bindVertexArray(null);

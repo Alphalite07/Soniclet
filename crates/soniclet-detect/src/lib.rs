@@ -3,6 +3,7 @@ pub mod bled;
 pub mod fin_whale;
 pub mod fish;
 pub mod localize;
+pub mod nonlinear;
 pub mod pamguard;
 pub mod rocca;
 pub mod ship;
@@ -18,8 +19,11 @@ pub use bled::{run_bled, BledConfig};
 pub use fin_whale::{run_fin_whale_index, FinWhaleConfig, FinWhaleIndexResult};
 pub use fish::{run_fish_chorus_detector, FishChorusBout, FishChorusConfig, FishChorusResult};
 pub use localize::{
-    beamform_scan_response, delay_and_sum_beamform, localize_2d_tdoa, Localization2D,
+    beamform_scan_response, delay_and_sum_beamform, estimate_multipath_range,
+    kalman_smooth_track_2d, localize_2d_tdoa, localize_3d_tdoa, solve_tma_bearings,
+    Localization2D, Localize3dResult, MultipathRangeResult, TmaObservation, TmaResult,
 };
+pub use nonlinear::{run_nonlinear_detector, NlpAnalysisResult, NlpConfig, NlpEvent, NlpKind};
 pub use pamguard::{
     chinese_whispers_cluster_clicks, classify_clicks_pamguard, estimate_tdoa_bearing,
     generate_blue_whale_bcall_template, generate_fish_chorus_template, identify_click_trains,

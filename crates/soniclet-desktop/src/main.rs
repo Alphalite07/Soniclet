@@ -12,15 +12,19 @@ use soniclet_io::UniversalAudioSource;
 use soniclet_store::{export_detection_clips, SelectionRecord};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use tauri::{ipc::Response, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
+
+type FastMipmapSnapshot = Option<(Arc<soniclet_cache::WaveformMipmap>, u32, f64, u64)>;
 
 struct AppState {
     engine: Arc<Mutex<SonicletEngine>>,
     cancel_flag: Arc<AtomicBool>,
     audio: AudioWorker,
     last_recording: Mutex<Option<(Vec<f64>, u32)>>,
+    fast_mipmap: Arc<RwLock<FastMipmapSnapshot>>,
+    fast_telemetry: Arc<RwLock<engine::TelemetrySnapshot>>,
 }
 
 impl AppState {
@@ -31,13 +35,49 @@ impl AppState {
             std::env::consts::ARCH
         ));
         let cancel_flag = Arc::clone(&eng.cancel_flag);
+        let init_telemetry = eng.build_telemetry_snapshot();
         Self {
             engine: Arc::new(Mutex::new(eng)),
             cancel_flag,
             audio: AudioWorker::spawn(),
             last_recording: Mutex::new(None),
+            fast_mipmap: Arc::new(RwLock::new(None)),
+            fast_telemetry: Arc::new(RwLock::new(init_telemetry)),
         }
     }
+}
+
+fn sync_fast_snapshots(
+    eng: &SonicletEngine,
+    fast_mipmap: &RwLock<FastMipmapSnapshot>,
+    fast_telemetry: &RwLock<engine::TelemetrySnapshot>,
+) {
+    if let Ok(mut w) = fast_mipmap.write() {
+        *w = eng.fast_mipmap_tuple();
+    }
+    if let Ok(mut w) = fast_telemetry.write() {
+        *w = eng.build_telemetry_snapshot();
+    }
+}
+
+async fn run_engine_blocking_and_sync<T, F>(state: &State<'_, AppState>, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut SonicletEngine) -> Result<T, String> + Send + 'static,
+{
+    let arc = Arc::clone(&state.engine);
+    let fm = Arc::clone(&state.fast_mipmap);
+    let ft = Arc::clone(&state.fast_telemetry);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = arc
+            .lock()
+            .map_err(|_| "Engine state lock poisoned".to_string())?;
+        let res = f(&mut guard);
+        sync_fast_snapshots(&guard, &fm, &ft);
+        res
+    })
+    .await
+    .map_err(|e| format!("Background DSP task failed: {e}"))?
 }
 
 fn lock_engine<'a>(state: &'a State<'a, AppState>) -> Result<std::sync::MutexGuard<'a, SonicletEngine>, String> {
@@ -73,12 +113,12 @@ async fn open_audio_bytes(
     name: String,
     bytes: Vec<u8>,
 ) -> Result<String, String> {
-    run_engine_blocking(&state, move |eng| eng.open_audio_bytes(name, bytes)).await
+    run_engine_blocking_and_sync(&state, move |eng| eng.open_audio_bytes(name, bytes)).await
 }
 
 #[tauri::command]
 async fn open_audio_path(state: State<'_, AppState>, path: String) -> Result<String, String> {
-    run_engine_blocking(&state, move |eng| {
+    run_engine_blocking_and_sync(&state, move |eng| {
         let p = PathBuf::from(&path);
         let src = UniversalAudioSource::open(&p, &eng.log)
             .map_err(|e| format!("Failed to open '{}': {e}", p.display()))?;
@@ -142,7 +182,7 @@ async fn load_demo_clip(
         .ok_or_else(|| format!("Bundled demo clip '{filename}' not found in resource or workspace directories"))?;
 
     let fname_owned = filename.to_string();
-    run_engine_blocking(&state, move |eng| {
+    run_engine_blocking_and_sync(&state, move |eng| {
         let src = UniversalAudioSource::open(&found, &eng.log)
             .map_err(|e| format!("Failed to open demo clip '{}': {e}", found.display()))?;
         eng.load_source(fname_owned, src)
@@ -158,13 +198,49 @@ fn get_waveform_window(
     end_sec: f64,
     bins: usize,
 ) -> Result<String, String> {
+    // Lock-free fast path for channel 0 waveform rendering (never blocks behind active detector/LTSA)
+    if channel == 0 {
+        if let Ok(guard) = state.fast_mipmap.read() {
+            if let Some((ref mipmap, sample_rate, duration_sec, total_frames)) = *guard {
+                let sr = sample_rate as f64;
+                let t0 = start_sec.clamp(0.0, duration_sec.max(0.0));
+                let t1 = end_sec.clamp(t0, duration_sec.max(t0));
+                let start_frame = (t0 * sr).floor() as u64;
+                let end_frame = ((t1 * sr).ceil() as u64)
+                    .max(start_frame.saturating_add(1))
+                    .min(total_frames);
+                let n_bins = bins.clamp(16, 4096);
+                let buckets = mipmap.query_envelope(start_frame, end_frame, n_bins);
+                let resp = engine::WaveformWindowResponse {
+                    t_start: if t0.is_finite() { t0 } else { 0.0 },
+                    t_end: if t1.is_finite() { t1 } else { 0.0 },
+                    min: buckets
+                        .iter()
+                        .map(|b| if b.min.is_finite() { b.min } else { 0.0 })
+                        .collect(),
+                    max: buckets
+                        .iter()
+                        .map(|b| if b.max.is_finite() { b.max } else { 0.0 })
+                        .collect(),
+                    rms: buckets
+                        .iter()
+                        .map(|b| if b.rms.is_finite() { b.rms } else { 0.0 })
+                        .collect(),
+                };
+                return engine::to_safe_json(&resp);
+            }
+        }
+    }
     lock_engine(&state)?.get_waveform_window(channel, start_sec, end_sec, bins)
 }
 
 #[tauri::command]
 fn close_audio(state: State<'_, AppState>) -> Result<String, String> {
     let _ = state.audio.stop_playback();
-    lock_engine(&state)?.close_audio()
+    let mut eng = lock_engine(&state)?;
+    let res = eng.close_audio();
+    sync_fast_snapshots(&eng, &state.fast_mipmap, &state.fast_telemetry);
+    res
 }
 
 #[tauri::command]
@@ -218,8 +294,9 @@ async fn compute_spectrogram_tile(
     denoise_enabled: bool,
     denoise_strength: f64,
     ab_bypass: bool,
+    interactive: Option<bool>,
 ) -> Result<Response, String> {
-    let bytes = run_engine_blocking(&state, move |eng| {
+    let bytes = run_engine_blocking_and_sync(&state, move |eng| {
         eng.compute_spectrogram_tile(
             channel,
             start_sec,
@@ -235,6 +312,7 @@ async fn compute_spectrogram_tile(
             denoise_enabled,
             denoise_strength,
             ab_bypass,
+            interactive,
         )
     })
     .await?;
@@ -536,17 +614,136 @@ fn export_selections_text(
 
 #[tauri::command]
 fn get_telemetry(state: State<'_, AppState>) -> Result<String, String> {
-    lock_engine(&state)?.get_telemetry()
+    // Non-blocking telemetry read: refresh if engine lock is immediately available,
+    // otherwise serve the lock-free RwLock snapshot without ever stalling behind a detector/LTSA scan.
+    if let Ok(eng) = state.engine.try_lock() {
+        let snap = eng.build_telemetry_snapshot();
+        if let Ok(mut w) = state.fast_telemetry.write() {
+            *w = snap.clone();
+        }
+        return engine::to_safe_json(&snap);
+    }
+    let snap = state
+        .fast_telemetry
+        .read()
+        .map_err(|_| "Telemetry snapshot lock poisoned".to_string())?;
+    engine::to_safe_json(&*snap)
 }
 
 #[tauri::command]
 fn set_memory_budget(state: State<'_, AppState>, budget_mb: usize) -> Result<String, String> {
-    lock_engine(&state)?.set_memory_budget(budget_mb)
+    let mut eng = lock_engine(&state)?;
+    let res = eng.set_memory_budget(budget_mb);
+    sync_fast_snapshots(&eng, &state.fast_mipmap, &state.fast_telemetry);
+    res
 }
 
 #[tauri::command]
 fn clear_caches(state: State<'_, AppState>) -> Result<String, String> {
-    lock_engine(&state)?.clear_caches()
+    let mut eng = lock_engine(&state)?;
+    let res = eng.clear_caches();
+    sync_fast_snapshots(&eng, &state.fast_mipmap, &state.fast_telemetry);
+    res
+}
+
+#[tauri::command]
+fn set_hpss_mode(state: State<'_, AppState>, mode: String) -> Result<String, String> {
+    let mut eng = lock_engine(&state)?;
+    let res = eng.set_hpss_mode(mode);
+    sync_fast_snapshots(&eng, &state.fast_mipmap, &state.fast_telemetry);
+    res
+}
+
+#[tauri::command]
+async fn compute_pitch_contour(
+    state: State<'_, AppState>,
+    channel: Option<usize>,
+    start_sec: f64,
+    span_sec: f64,
+    min_f0_hz: f64,
+    max_f0_hz: f64,
+) -> Result<String, String> {
+    let ch = channel.unwrap_or(0);
+    run_engine_blocking(&state, move |eng| {
+        eng.compute_pitch_contour(ch, start_sec, span_sec, min_f0_hz, max_f0_hz)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn analyze_traced_contour(
+    state: State<'_, AppState>,
+    channel: Option<usize>,
+    points_json: String,
+) -> Result<String, String> {
+    let ch = channel.unwrap_or(0);
+    run_engine_blocking(&state, move |eng| {
+        eng.analyze_traced_contour(ch, points_json)
+    })
+    .await
+}
+
+#[tauri::command]
+fn localize_3d_tdoa(
+    state: State<'_, AppState>,
+    hydrophones_json: String,
+    tdoas_json: String,
+    sound_speed: f64,
+) -> Result<String, String> {
+    lock_engine(&state)?.localize_3d_tdoa(hydrophones_json, tdoas_json, sound_speed)
+}
+
+#[tauri::command]
+fn solve_tma_bearings(
+    state: State<'_, AppState>,
+    observations_json: String,
+) -> Result<String, String> {
+    lock_engine(&state)?.solve_tma_bearings(observations_json)
+}
+
+#[tauri::command]
+async fn estimate_multipath_range(
+    state: State<'_, AppState>,
+    channel: Option<usize>,
+    start_sec: f64,
+    span_sec: f64,
+    hydrophone_depth_m: f64,
+    water_depth_m: f64,
+    sound_speed: f64,
+) -> Result<String, String> {
+    let ch = channel.unwrap_or(0);
+    run_engine_blocking(&state, move |eng| {
+        eng.estimate_multipath_range(
+            ch,
+            start_sec,
+            span_sec,
+            hydrophone_depth_m,
+            water_depth_m,
+            sound_speed,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+fn compute_sonar_range(state: State<'_, AppState>, req_json: String) -> Result<String, String> {
+    lock_engine(&state)?.compute_sonar_range(req_json)
+}
+
+#[tauri::command]
+fn compute_presence_bouts(
+    state: State<'_, AppState>,
+    times_json: String,
+    total_duration_sec: f64,
+    bin_sec: f64,
+    max_bout_gap_sec: f64,
+) -> Result<String, String> {
+    lock_engine(&state)?.compute_presence_bouts(
+        times_json,
+        total_duration_sec,
+        bin_sec,
+        max_bout_gap_sec,
+    )
 }
 
 fn resolve_crash_log_dir() -> PathBuf {
@@ -1117,7 +1314,10 @@ fn load_live_recording_to_workspace(
         wav.extend_from_slice(&q.to_le_bytes());
     }
     let clip_name = name.unwrap_or_else(|| "live_capture.wav".into());
-    lock_engine(&state)?.open_audio_bytes(clip_name, wav)
+    let mut eng = lock_engine(&state)?;
+    let res = eng.open_audio_bytes(clip_name, wav);
+    sync_fast_snapshots(&eng, &state.fast_mipmap, &state.fast_telemetry);
+    res
 }
 
 fn install_crash_panic_hook() {
@@ -1178,6 +1378,14 @@ fn main() {
             get_telemetry,
             set_memory_budget,
             clear_caches,
+            set_hpss_mode,
+            compute_pitch_contour,
+            analyze_traced_contour,
+            localize_3d_tdoa,
+            solve_tma_bearings,
+            estimate_multipath_range,
+            compute_sonar_range,
+            compute_presence_bouts,
             get_storage_stats,
             clear_crash_logs,
             save_user_settings_file,

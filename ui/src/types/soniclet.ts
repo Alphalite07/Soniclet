@@ -23,7 +23,10 @@ export type SubModeId =
   | 'waveform'
   | 'welch'
   | 'triton'
-  | 'raven';
+  | 'raven'
+  | 'compare';
+
+export type HpssMode = 'off' | 'harmonic' | 'percussive';
 
 export type HubTabId = 1 | 2 | 3 | 4 | 5;
 
@@ -103,6 +106,7 @@ export interface DspParams {
   shrimpVetoEnabled: boolean;
   denoiseEnabled: boolean;
   denoiseStrength: number;
+  hpssMode?: HpssMode;
   welchMode: 'mean' | 'median';
   heterodyneEnabled: boolean;
   heterodyneHz: number;
@@ -201,6 +205,7 @@ export interface ProgressEventPayload {
   processed_sec: number;
   total_sec: number;
   detections_so_far: number;
+  total_detections_found?: number;
   eta_sec: number | null;
   stage: string;
   done?: boolean;
@@ -223,6 +228,9 @@ export interface DetectorRunOutput {
   scannedEndSec?: number;
   chunksRun?: number;
   diagnosticNote?: string | null;
+  densityHistogram?: number[];
+  totalDetectionsFound?: number;
+  downsampledForDisplay?: boolean;
 }
 
 export interface SpeciesPreset {
@@ -448,4 +456,125 @@ export interface PopoutSyncPayload {
   calibration: CalibrationState;
   selections: SelectionRow[];
   theme: ThemeId;
+}
+
+export interface PitchContourResult {
+  times_sec: number[];
+  f0_hz: number[];
+  hnr_db: number[];
+  voiced: boolean[];
+  median_f0_hz: number;
+  mean_hnr_db: number;
+}
+
+export interface TracedContourResult {
+  duration_sec: number;
+  min_freq_hz: number;
+  max_freq_hz: number;
+  mean_freq_hz: number;
+  bandwidth_hz: number;
+  slope_hz_per_sec: number;
+  inflection_count: number;
+  rocca_features: number[];
+  predicted_species: string;
+  confidence: number;
+  shr_db: number;
+  hnr_db: number;
+  max_jump_hz: number;
+  chaos_entropy: number;
+  nlp_flags: string[];
+}
+
+export interface Localize3dTdoaResult {
+  x_m: number;
+  y_m: number;
+  z_m: number;
+  range_m: number;
+  azimuth_deg: number;
+  elevation_deg: number;
+  gdop: number;
+  residual_ms: number;
+  converged: boolean;
+  iterations: number;
+}
+
+export interface TmaObservation {
+  time_sec: number;
+  x_m: number;
+  y_m: number;
+  heading_deg: number;
+  bearing_deg: number;
+}
+
+export interface TmaResult {
+  target_x_m: number;
+  target_y_m: number;
+  range_m: number;
+  perp_distance_m: number;
+  residual_deg: number;
+  ambig_x_m: number;
+  ambig_y_m: number;
+  ambig_residual_deg: number;
+  smoothed_track: [number, number, number][];
+}
+
+export interface MultipathRangeResult {
+  direct_surface_lag_ms: number;
+  slant_range_m: number;
+  estimated_depth_m: number;
+  peak_prominence: number;
+  confidence: number;
+  note: string;
+}
+
+export interface SonarRangeRequest {
+  freq_khz: number;
+  source_level_db: number;
+  noise_level_db: number;
+  directivity_index_db?: number;
+  detection_threshold_db: number;
+  spreading_k: number;
+  temp_c: number;
+  salinity_psu: number;
+  ph: number;
+  depth_m: number;
+}
+
+export interface SonarRangeResult {
+  fom_db: number;
+  absorption_db_per_km: number;
+  sound_speed_mps: number;
+  max_range_m: number;
+  max_range_km: number;
+  range_curve_km: number[];
+  tl_curve_db: number[];
+}
+
+export interface PresenceBin {
+  bin_idx: number;
+  start_sec: number;
+  end_sec: number;
+  count: number;
+  present: boolean;
+}
+
+export interface CallBout {
+  start_sec: number;
+  end_sec: number;
+  duration_sec: number;
+  call_count: number;
+}
+
+export interface PresenceBoutsResult {
+  total_duration_sec?: number;
+  bin_sec?: number;
+  max_bout_gap_sec?: number;
+  total_calls?: number;
+  total_bins: number;
+  bins_present: number;
+  presence_pct: number;
+  bout_count: number;
+  mean_bout_dur_sec: number;
+  bins: PresenceBin[];
+  bouts: CallBout[];
 }

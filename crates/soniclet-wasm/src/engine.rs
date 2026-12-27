@@ -19,25 +19,29 @@ use soniclet_core::{
 use soniclet_detect::{
     beamform_scan_response, chinese_whispers_cluster_clicks, classify_clicks_pamguard,
     classify_encounter, compute_reef_snap_ecology, detect_and_mask_impulses,
-    estimate_sperm_whale_ipi, estimate_tdoa_bearing, extract_rocca_50_features,
-    generate_blue_whale_bcall_template, generate_fish_chorus_template, identify_click_trains,
-    localize_2d_tdoa, match_click_waveform_template, predict_whistle, run_airgun_detector,
-    run_bled, run_fin_whale_index, run_fish_chorus_detector, run_gpl_detector,
+    estimate_multipath_range, estimate_sperm_whale_ipi, estimate_tdoa_bearing,
+    extract_rocca_50_features, generate_blue_whale_bcall_template, generate_fish_chorus_template,
+    identify_click_trains, localize_2d_tdoa, localize_3d_tdoa, match_click_waveform_template,
+    predict_whistle, run_airgun_detector, run_bled, run_fin_whale_index,
+    run_fish_chorus_detector, run_gpl_detector, run_nonlinear_detector,
     run_right_whale_upsweep_detector, run_ship_detector, run_spice_batch_detector,
     run_spice_click_detector, run_template_match, run_vad_segmenter, run_whistle_and_moan,
-    train_rocca_rf, AirgunConfig, BledConfig, ClassifiedClick, DetectionEvent, FinWhaleConfig,
-    FinWhaleIndexResult, FishChorusConfig, FishChorusResult, GplConfig, Localization2D,
-    PamGuardClickPreset, ReefSnapEcology, RoccaFeatures, RoccaRandomForest, RoccaRfConfig,
-    ShipDetectorConfig, SpermIpiResult, SpiceBatchConfig, SpiceClickConfig, SpiceThresholdMode,
-    TemplateMatchConfig, VadConfig, VetoConfig, WhistleMoanConfig,
+    solve_tma_bearings, train_rocca_rf, AirgunConfig, BledConfig, ClassifiedClick, DetectionEvent,
+    FinWhaleConfig, FinWhaleIndexResult, FishChorusConfig, FishChorusResult, GplConfig,
+    Localization2D, NlpConfig, PamGuardClickPreset, ReefSnapEcology, RoccaFeatures,
+    RoccaRandomForest, RoccaRfConfig, ShipDetectorConfig, SpermIpiResult, SpiceBatchConfig,
+    SpiceClickConfig, SpiceThresholdMode, TemplateMatchConfig, TmaObservation, VadConfig,
+    VetoConfig, WhistleMoanConfig,
 };
 use soniclet_dsp::{
-    compute_cepstrogram, compute_decidecade_bands, compute_ecoacoustic_indices,
-    compute_hybrid_millidecades, compute_ltsa_columns, compute_mel_spectrogram,
-    compute_morlet_scalogram, compute_selection_metrics, compute_soundscape_percentiles,
-    compute_spectrogram, compute_welch_psd, compute_welch_psd_with_mode, decimate_signal,
-    spectral_gate_wiener, CepstrogramConfig, DecidecadeBand, DenoiseConfig, EcoacousticIndices,
-    FilterBand, HybridMillidecadeBin, LtsaConfig, SelectionMetrics, SoundscapePercentiles,
+    analyze_traced_contour, compute_cepstrogram, compute_decidecade_bands,
+    compute_ecoacoustic_indices, compute_hybrid_millidecades, compute_ltsa_columns,
+    compute_mel_spectrogram, compute_morlet_scalogram, compute_pitch_contour,
+    compute_presence_bouts, compute_selection_metrics, compute_sonar_range,
+    compute_soundscape_percentiles, compute_spectrogram, compute_welch_psd,
+    compute_welch_psd_with_mode, decimate_signal, separate_hpss, spectral_gate_wiener,
+    CepstrogramConfig, DecidecadeBand, DenoiseConfig, EcoacousticIndices, FilterBand, HpssMode,
+    HybridMillidecadeBin, LtsaConfig, SelectionMetrics, SonarRangeRequest, SoundscapePercentiles,
     SpectrogramConfig, WaveletConfig, WelchAveraging, WindowKind,
 };
 use soniclet_io::UniversalAudioSource;
@@ -47,15 +51,21 @@ use soniclet_store::{
     render_verification_certificate_pdf_bytes, DielSummary, ReproPackInput, SelectionRecord,
     TpwsPayload,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use web_time::Instant;
 
 /// Hard per-chunk frame cap (~12 MB f64) so no operation ever allocates hundreds of MB or full-file RAM.
 const MAX_SINGLE_CHUNK_FRAMES: usize = 1_500_000;
-/// High merged detection cap so multi-hour / 350 MB–10 GB+ files never truncate after a few minutes.
-const MAX_MERGED_DETECTIONS: usize = 50_000;
+/// Maximum uniformly stratified display detections kept in RAM for UI rendering.
+const MAX_DISPLAY_DETECTIONS: usize = 20_000;
+/// High scientific TPWS1.mat click cap for full-file odontocete surveys.
+const MAX_SCIENTIFIC_TPWS: usize = 500_000;
+/// Fixed temporal density histogram resolution across [0.0..file_duration_sec].
+const DENSITY_HISTOGRAM_BINS: usize = 500;
+/// Maximum cached spectrogram tiles in the in-memory LRU cache.
+const MAX_TILE_LRU_ENTRIES: usize = 32;
 /// High merged classified click cap for full-file odontocete surveys.
 const MAX_MERGED_CLASSIFIED_CLICKS: usize = 5_000;
 /// High merged bearing fix cap for multi-channel surveys.
@@ -159,6 +169,8 @@ pub struct ProgressEventPayload {
     pub processed_sec: f64,
     pub total_sec: f64,
     pub detections_so_far: usize,
+    #[serde(default)]
+    pub total_detections_found: usize,
     pub eta_sec: Option<f64>,
     pub stage: String,
     pub done: bool,
@@ -194,6 +206,12 @@ pub struct DetectorRunResponse {
     pub chunks_run: usize,
     #[serde(default)]
     pub diagnostic_note: Option<String>,
+    #[serde(default)]
+    pub density_histogram: Vec<u32>,
+    #[serde(default)]
+    pub total_detections_found: usize,
+    #[serde(default)]
+    pub downsampled_for_display: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -303,6 +321,38 @@ pub struct DetectorJobState {
     pub max_signal_rms_db: f64,
     pub sample_rate: f64,
     pub num_channels: u16,
+    pub density_histogram: Vec<u32>,
+    pub total_detections_found: usize,
+    pub keep_stride: usize,
+    pub seen_for_stride: usize,
+    pub downsampled_for_display: bool,
+    pub file_duration_sec: f64,
+}
+
+impl DetectorJobState {
+    fn push_deduped_detection(&mut self, d: DetectionEvent) {
+        self.total_detections_found += 1;
+        let bin = ((d.start_sec / self.file_duration_sec.max(1e-6)) * DENSITY_HISTOGRAM_BINS as f64)
+            .floor()
+            .clamp(0.0, (DENSITY_HISTOGRAM_BINS - 1) as f64) as usize;
+        self.density_histogram[bin] = self.density_histogram[bin].saturating_add(1);
+
+        let accept = self.seen_for_stride.is_multiple_of(self.keep_stride);
+        self.seen_for_stride += 1;
+        if accept {
+            self.merged_dets.push(d);
+            if self.merged_dets.len() >= MAX_DISPLAY_DETECTIONS {
+                let mut write = 0usize;
+                for read in (0..self.merged_dets.len()).step_by(2) {
+                    self.merged_dets.swap(write, read);
+                    write += 1;
+                }
+                self.merged_dets.truncate(write);
+                self.keep_stride = self.keep_stride.saturating_mul(2);
+                self.downsampled_for_display = true;
+            }
+        }
+    }
 }
 
 /// Core Soniclet session engine shared identically across WASM and Native Desktop.
@@ -310,8 +360,10 @@ pub struct SonicletEngine {
     pub log: DiagnosticLog,
     pub memory_cfg: MemoryBudgetConfig,
     pub pager: Option<PagedAudioEngine>,
-    pub mipmap: Option<WaveformMipmap>,
+    pub mipmap: Option<Arc<WaveformMipmap>>,
     pub calibration: CalibrationMode,
+    pub cal_version: u64,
+    pub tile_lru: VecDeque<(String, Vec<u8>)>,
     pub similarity_index: SimilarityIndex,
     pub last_certificate: Option<SelfTestCertificate>,
     pub last_tpws: Option<TpwsPayload>,
@@ -320,6 +372,7 @@ pub struct SonicletEngine {
     pub session_name: String,
     pub cancel_flag: Arc<AtomicBool>,
     pub active_detector_job: Option<DetectorJobState>,
+    pub hpss_mode: HpssMode,
 }
 
 impl Default for SonicletEngine {
@@ -336,6 +389,8 @@ impl SonicletEngine {
             pager: None,
             mipmap: None,
             calibration: CalibrationMode::Uncalibrated,
+            cal_version: 0,
+            tile_lru: VecDeque::with_capacity(MAX_TILE_LRU_ENTRIES),
             similarity_index: SimilarityIndex::new(),
             last_certificate: None,
             last_tpws: None,
@@ -344,6 +399,7 @@ impl SonicletEngine {
             session_name: String::new(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             active_detector_job: None,
+            hpss_mode: HpssMode::Off,
         }
     }
 
@@ -403,10 +459,24 @@ impl SonicletEngine {
             Arc::new(src),
             &self.memory_cfg,
         ));
-        self.mipmap = Some(mipmap);
+        self.mipmap = Some(Arc::new(mipmap));
+        self.tile_lru.clear();
         self.similarity_index = SimilarityIndex::new();
 
         to_safe_json(&info)
+    }
+
+    #[allow(dead_code)]
+    pub fn fast_mipmap_tuple(&self) -> Option<(Arc<WaveformMipmap>, u32, f64, u64)> {
+        let mipmap = self.mipmap.as_ref()?;
+        let pager = self.pager.as_ref()?;
+        let meta = &pager.source.meta;
+        Some((
+            Arc::clone(mipmap),
+            meta.sample_rate,
+            meta.duration_sec,
+            meta.total_frames,
+        ))
     }
 
     pub fn get_waveform_window(
@@ -495,6 +565,7 @@ impl SonicletEngine {
     pub fn close_audio(&mut self) -> Result<String, String> {
         self.pager = None;
         self.mipmap = None;
+        self.tile_lru.clear();
         self.similarity_index = SimilarityIndex::new();
         self.active_detector_job = None;
         self.session_name.clear();
@@ -510,6 +581,7 @@ impl SonicletEngine {
         adc_v_peak: f64,
         medium: Option<String>,
     ) -> Result<String, String> {
+        self.cal_version = self.cal_version.wrapping_add(1);
         if !enabled {
             self.calibration = CalibrationMode::Uncalibrated;
             self.log.info(Subsystem::System, "Calibration disabled (Uncalibrated dBFS)");
@@ -557,6 +629,7 @@ impl SonicletEngine {
             _ => AcousticMedium::Water,
         };
         self.calibration = CalibrationMode::TritonTf { tf, medium: med };
+        self.cal_version = self.cal_version.wrapping_add(1);
         self.log.info(
             Subsystem::System,
             format!("Loaded Triton .tf curve '{name}' ({count} pts, {min_hz:.1}-{max_hz:.1} Hz)"),
@@ -572,6 +645,7 @@ impl SonicletEngine {
 
     pub fn clear_calibration(&mut self) -> Result<String, String> {
         self.calibration = CalibrationMode::Uncalibrated;
+        self.cal_version = self.cal_version.wrapping_add(1);
         self.log.info(Subsystem::System, "Cleared calibration to Uncalibrated (dBFS)");
         to_safe_json(&serde_json::json!({ "mode": "uncalibrated" }))
     }
@@ -690,6 +764,10 @@ impl SonicletEngine {
                 };
                 samples = spectral_gate_wiener(&samples, sr, &dcfg);
             }
+            if self.hpss_mode != HpssMode::Off && samples.len() >= 128 {
+                let hpss_nfft = 1024.min(samples.len().next_power_of_two() / 2).max(64);
+                samples = separate_hpss(&samples, hpss_nfft, hpss_nfft / 4, self.hpss_mode);
+            }
         }
 
         let actual_end = t0 + (samples.len() as f64 / sr);
@@ -726,6 +804,13 @@ impl SonicletEngine {
         out
     }
 
+    fn store_tile_lru(&mut self, key: String, bytes: &[u8]) {
+        if self.tile_lru.len() >= MAX_TILE_LRU_ENTRIES {
+            self.tile_lru.pop_front();
+        }
+        self.tile_lru.push_back((key, bytes.to_vec()));
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn compute_spectrogram_tile(
         &mut self,
@@ -743,6 +828,7 @@ impl SonicletEngine {
         denoise_enabled: bool,
         denoise_strength: f64,
         ab_bypass: bool,
+        interactive: Option<bool>,
     ) -> Result<Vec<u8>, String> {
         let t0 = Instant::now();
         let (sr, duration_sec, total_frames, num_channels, repr) = {
@@ -761,32 +847,71 @@ impl SonicletEngine {
         let span_clamped = span_sec.max(0.01).min((duration_sec - t_start_clamped).max(0.01));
         let start_frame = (t_start_clamped * sr).floor() as u64;
         let frame_count = ((span_clamped * sr).ceil() as u64).min(total_frames.saturating_sub(start_frame));
+        let is_interactive = interactive.unwrap_or(false);
 
-        // For wide zoomed-out viewports (> 3M frames, e.g. >31 s at 96 kHz or 30-min 345 MB WAVs),
-        // compute up to 512 strided STFT frames across [start_sec, start_sec + span_sec] in O(1) RAM (< 40 MB) & < 80 ms!
-        if frame_count > 3_000_000 {
+        let cache_key = format!(
+            "{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            ch,
+            (t_start_clamped * 1000.0).round() as i64,
+            (span_clamped * 1000.0).round() as i64,
+            nfft,
+            window_len,
+            (overlap_pct * 10.0).round() as i64,
+            window_kind,
+            filter_mode,
+            filter_low_hz.round() as i64,
+            filter_high_hz.round() as i64,
+            shrimp_veto,
+            denoise_enabled,
+            (denoise_strength * 10.0).round() as i64,
+            ab_bypass,
+            is_interactive,
+            self.cal_version,
+            self.hpss_mode.as_str()
+        );
+        if let Some(pos) = self.tile_lru.iter().position(|(k, _)| k == &cache_key) {
+            if let Some(entry) = self.tile_lru.remove(pos) {
+                let bytes = entry.1.clone();
+                self.tile_lru.push_back(entry);
+                self.last_dsp_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                return Ok(bytes);
+            }
+        }
+
+        let target_cols: usize = if is_interactive { 640 } else { 1200 };
+        let nfft_adaptive = nfft.clamp(16, 8192);
+        let nfft_adaptive = if nfft_adaptive.is_multiple_of(2) {
+            nfft_adaptive
+        } else {
+            nfft_adaptive.saturating_sub(1).max(16)
+        };
+        let hop_frames = ((nfft_adaptive as f64) * (1.0 - overlap_pct.clamp(0.0, 99.0) / 100.0))
+            .round()
+            .max(1.0) as u64;
+        let est_cols = frame_count / hop_frames;
+
+        // Viewport-adaptive exact full-span strided STFT:
+        // Prevents 15.625 s truncation on 96 kHz 16-31 s views AND avoids redundant FFTs on wide views.
+        // Packs all `target_cols` windows into one contiguous buffer so `compute_spectrogram` plans the FFT
+        // ONCE and executes all columns in parallel (Rayon on desktop, tight loop on WASM) in < 15 ms!
+        if frame_count > MAX_SINGLE_CHUNK_FRAMES as u64 || est_cols > (target_cols as u64 * 2) {
             let pager = self.require_pager()?;
-            let nfft_eff = nfft.clamp(16, 8192);
-            let nfft_eff = if nfft_eff.is_multiple_of(2) {
-                nfft_eff
-            } else {
-                nfft_eff.saturating_sub(1).max(16)
-            };
-            let win_eff = window_len.filter(|&w| w >= 4 && w <= nfft_eff);
-            let read_len = win_eff.unwrap_or(nfft_eff).max(nfft_eff);
+            let win_eff = window_len.filter(|&w| w >= 4 && w <= nfft_adaptive);
+            let seg_len = win_eff.unwrap_or(nfft_adaptive);
             let cfg = SpectrogramConfig {
-                nfft: nfft_eff,
+                nfft: nfft_adaptive,
                 overlap_pct: 0.0,
                 window: Self::parse_window_kind(&window_kind),
                 detrend_mean: true,
                 window_len: win_eff,
             };
-            let nfreq = nfft_eff / 2 + 1;
-            let num_cols = 512usize;
-            let max_offset = frame_count.saturating_sub(read_len as u64);
-            let mut col_major_db = Vec::with_capacity(num_cols * nfreq);
-            let filter = Self::parse_filter_spec(&filter_mode, filter_low_hz, filter_high_hz, sr, ab_bypass);
+            let nfreq = nfft_adaptive / 2 + 1;
+            let num_cols = target_cols;
+            let max_offset = frame_count.saturating_sub(seg_len as u64);
+            let filter =
+                Self::parse_filter_spec(&filter_mode, filter_low_hz, filter_high_hz, sr, ab_bypass);
 
+            let mut packed = Vec::with_capacity(num_cols * seg_len);
             for c in 0..num_cols {
                 let off = if num_cols > 1 {
                     (c as u64).saturating_mul(max_offset) / ((num_cols - 1) as u64)
@@ -795,33 +920,39 @@ impl SonicletEngine {
                 };
                 let frame_pos = start_frame.saturating_add(off);
                 let mut seg = pager
-                    .read_filtered_window(ch, frame_pos, read_len, filter)
+                    .read_filtered_window(ch, frame_pos, seg_len, filter)
                     .map_err(|e| format!("Strided spectrogram read failed: {e}"))?;
-                if seg.len() < nfft_eff {
-                    seg.resize(nfft_eff, 0.0);
+                if seg.len() < seg_len {
+                    seg.resize(seg_len, 0.0);
                 }
                 if !ab_bypass && shrimp_veto && seg.len() >= 64 {
                     let veto = detect_and_mask_impulses(&seg, sr, &VetoConfig::default());
                     seg = veto.cleaned_samples;
+                    if seg.len() < seg_len {
+                        seg.resize(seg_len, 0.0);
+                    }
                 }
-                let spec = compute_spectrogram(&seg[..read_len], sr, &cfg, &self.calibration, repr)
-                    .map_err(|e| format!("Strided spectrogram frame failed: {e}"))?;
-                col_major_db.extend_from_slice(&spec.psd_db_f32[..nfreq]);
+                packed.extend_from_slice(&seg[..seg_len]);
             }
+
+            let spec = compute_spectrogram(&packed, sr, &cfg, &self.calibration, repr)
+                .map_err(|e| format!("Strided spectrogram batch failed: {e}"))?;
 
             let compute_ms = t0.elapsed().as_secs_f64() * 1000.0;
             self.last_dsp_ms = compute_ms;
             let t_end_actual = t_start_clamped + (frame_count as f64 / sr);
-            return Ok(Self::encode_tile_binary(
-                num_cols,
+            let bytes = Self::encode_tile_binary(
+                spec.ntime,
                 nfreq,
                 t_start_clamped,
                 t_end_actual,
                 0.0,
                 sr * 0.5,
                 compute_ms,
-                &col_major_db,
-            ));
+                &spec.psd_db_f32,
+            );
+            self.store_tile_lru(cache_key, &bytes);
+            return Ok(bytes);
         }
 
         let (samples, sr, t_start, t_end) = self.read_processed_window(
@@ -882,7 +1013,7 @@ impl SonicletEngine {
         let compute_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_dsp_ms = compute_ms;
 
-        Ok(Self::encode_tile_binary(
+        let bytes = Self::encode_tile_binary(
             emit_cols,
             spec.nfreq,
             t_start,
@@ -891,7 +1022,9 @@ impl SonicletEngine {
             sr * 0.5,
             compute_ms,
             &emit_data,
-        ))
+        );
+        self.store_tile_lru(cache_key, &bytes);
+        Ok(bytes)
     }
 
     pub fn compute_transform_tile(
@@ -1179,6 +1312,7 @@ impl SonicletEngine {
             processed_sec: 0.0,
             total_sec: sanitize_f64(duration_sec),
             detections_so_far: 0,
+            total_detections_found: 0,
             eta_sec: None,
             stage: "Starting full-file streaming LTSA".into(),
             done: false,
@@ -1249,6 +1383,7 @@ impl SonicletEngine {
                 processed_sec: sanitize_f64(processed_sec),
                 total_sec: sanitize_f64(duration_sec),
                 detections_so_far: total_cols,
+                total_detections_found: total_cols,
                 eta_sec,
                 stage: format!(
                     "LTSA chunk {} ({:.1}/{:.1} s, {} cols)",
@@ -1272,6 +1407,7 @@ impl SonicletEngine {
                 processed_sec: sanitize_f64(processed_sec),
                 total_sec: sanitize_f64(duration_sec),
                 detections_so_far: total_cols,
+                total_detections_found: total_cols,
                 eta_sec: Some(0.0),
                 stage: format!("LTSA cancelled at {:.1}/{:.1} s", processed_sec, duration_sec),
                 done: true,
@@ -1288,6 +1424,7 @@ impl SonicletEngine {
                 processed_sec: sanitize_f64(duration_sec),
                 total_sec: sanitize_f64(duration_sec),
                 detections_so_far: 0,
+                total_detections_found: 0,
                 eta_sec: Some(0.0),
                 stage: "LTSA complete (0 columns)".into(),
                 done: true,
@@ -1716,6 +1853,12 @@ impl SonicletEngine {
             max_signal_rms_db: f64::NEG_INFINITY,
             sample_rate: sr,
             num_channels,
+            density_histogram: vec![0u32; DENSITY_HISTOGRAM_BINS],
+            total_detections_found: 0,
+            keep_stride: 1,
+            seen_for_stride: 0,
+            downsampled_for_display: false,
+            file_duration_sec: duration_sec,
         };
         let init_ev = ProgressEventPayload {
             op: "detector".into(),
@@ -1724,6 +1867,7 @@ impl SonicletEngine {
             processed_sec: 0.0,
             total_sec: sanitize_f64(total_span),
             detections_so_far: 0,
+            total_detections_found: 0,
             eta_sec: None,
             stage: format!(
                 "Starting scan ({} chunk{})",
@@ -1751,6 +1895,7 @@ impl SonicletEngine {
                 processed_sec: sanitize_f64(processed_sec),
                 total_sec: sanitize_f64(job.total_span),
                 detections_so_far: job.merged_dets.len(),
+                total_detections_found: job.total_detections_found,
                 eta_sec: Some(0.0),
                 stage: if job.cancelled {
                     "Cancelled".into()
@@ -1774,12 +1919,13 @@ impl SonicletEngine {
                 processed_sec: sanitize_f64(processed_sec),
                 total_sec: sanitize_f64(job.total_span),
                 detections_so_far: job.merged_dets.len(),
+                total_detections_found: job.total_detections_found,
                 eta_sec: Some(0.0),
                 stage: format!(
                     "Cancelled after {} chunk{} ({} detections)",
                     job.chunks_run,
                     if job.chunks_run == 1 { "" } else { "s" },
-                    job.merged_dets.len()
+                    job.total_detections_found
                 ),
                 done: true,
                 cancelled: true,
@@ -1818,11 +1964,17 @@ impl SonicletEngine {
         job.total_vetoed += r.vetoed_shrimp_count;
         job.last_single_summary = Some(r.summary);
 
-        // Merge SPICE TPWS1.mat payload across ALL chunks with 2 ms overlap deduplication
+        // Merge SPICE TPWS1.mat payload across ALL chunks with 2 ms overlap deduplication (up to MAX_SCIENTIFIC_TPWS)
         if is_spice {
-            if let Some(chunk_tpws) = self.last_tpws.take() {
+            if let Some(mut chunk_tpws) = self.last_tpws.take() {
                 match job.merged_tpws.as_mut() {
                     None => {
+                        if chunk_tpws.mtt.len() > MAX_SCIENTIFIC_TPWS {
+                            chunk_tpws.mtt.truncate(MAX_SCIENTIFIC_TPWS);
+                            chunk_tpws.mpp.truncate(MAX_SCIENTIFIC_TPWS);
+                            chunk_tpws.msn.truncate(MAX_SCIENTIFIC_TPWS);
+                            chunk_tpws.msp.truncate(MAX_SCIENTIFIC_TPWS);
+                        }
                         job.merged_tpws = Some(chunk_tpws);
                     }
                     Some(acc) => {
@@ -1847,7 +1999,7 @@ impl SonicletEngine {
                                 .rev()
                                 .take(256)
                                 .any(|prev| (prev[0] - mtt[0]).abs() < 0.002);
-                            if !dup && acc.mtt.len() < MAX_MERGED_DETECTIONS {
+                            if !dup && acc.mtt.len() < MAX_SCIENTIFIC_TPWS {
                                 acc.mtt.push(mtt);
                                 acc.mpp.push(mpp);
                                 acc.msn.push(msn);
@@ -1859,7 +2011,7 @@ impl SonicletEngine {
             }
         }
 
-        // Boundary deduplication across overlapping chunks
+        // Boundary deduplication across overlapping chunks + 500-bin density histogram + progressive uniform stride-thinning
         for d in r.detections {
             let is_click = (d.end_sec - d.start_sec) < 0.02;
             let is_dup = job.merged_dets.iter().rev().take(256).any(|prev| {
@@ -1871,8 +2023,8 @@ impl SonicletEngine {
                         && (prev.end_sec - d.end_sec).abs() < 0.25
                 }
             });
-            if !is_dup && job.merged_dets.len() < MAX_MERGED_DETECTIONS {
-                job.merged_dets.push(d);
+            if !is_dup {
+                job.push_deduped_detection(d);
             }
         }
         for cc in r.classified_clicks {
@@ -1945,13 +2097,14 @@ impl SonicletEngine {
             processed_sec: sanitize_f64(processed_sec),
             total_sec: sanitize_f64(job.total_span),
             detections_so_far: job.merged_dets.len(),
+            total_detections_found: job.total_detections_found,
             eta_sec,
             stage: if job.done {
                 format!(
                     "Complete ({} chunk{}, {} detections)",
                     job.chunks_run,
                     if job.chunks_run == 1 { "" } else { "s" },
-                    job.merged_dets.len()
+                    job.total_detections_found
                 )
             } else {
                 format!(
@@ -1960,7 +2113,7 @@ impl SonicletEngine {
                     job.total_chunks_est.max(job.chunks_run),
                     processed_sec,
                     job.total_span,
-                    job.merged_dets.len()
+                    job.total_detections_found
                 )
             },
             done: job.done,
@@ -2005,14 +2158,27 @@ impl SonicletEngine {
         } else {
             None
         };
-        let summary = if job.chunks_run == 1 && !job.cancelled {
+        let summary = if job.downsampled_for_display {
+            format!(
+                "{} chunked scan ({} chunk{}{}: {:.1}-{:.1}s): {} detections found (displaying {} uniformly stratified across 100% of file) in {:.1} ms",
+                job.method,
+                job.chunks_run,
+                if job.chunks_run == 1 { "" } else { "s" },
+                if job.cancelled { ", cancelled" } else { "" },
+                job.scan_start,
+                scanned_end_sec,
+                job.total_detections_found,
+                job.merged_dets.len(),
+                compute_ms
+            )
+        } else if job.chunks_run == 1 && !job.cancelled {
             job.last_single_summary.unwrap_or_else(|| {
                 format!(
                     "{} scan ({:.1}-{:.1}s): {} detections in {:.1} ms",
                     job.method,
                     job.scan_start,
                     scanned_end_sec,
-                    job.merged_dets.len(),
+                    job.total_detections_found,
                     compute_ms
                 )
             })
@@ -2024,7 +2190,7 @@ impl SonicletEngine {
                 if job.cancelled { ", cancelled" } else { "" },
                 job.scan_start,
                 scanned_end_sec,
-                job.merged_dets.len(),
+                job.total_detections_found,
                 compute_ms
             )
         };
@@ -2047,6 +2213,9 @@ impl SonicletEngine {
             scanned_end_sec: sanitize_f64(scanned_end_sec),
             chunks_run: job.chunks_run,
             diagnostic_note,
+            density_histogram: job.density_histogram,
+            total_detections_found: job.total_detections_found,
+            downsampled_for_display: job.downsampled_for_display,
         }
     }
 
@@ -2184,6 +2353,7 @@ impl SonicletEngine {
                 processed_sec: 0.0,
                 total_sec: 0.0,
                 detections_so_far: 0,
+                total_detections_found: 0,
                 eta_sec: None,
                 stage: "Cancelled".into(),
                 done: true,
@@ -2202,12 +2372,13 @@ impl SonicletEngine {
             processed_sec: sanitize_f64(processed_sec),
             total_sec: sanitize_f64(job.total_span),
             detections_so_far: job.merged_dets.len(),
+            total_detections_found: job.total_detections_found,
             eta_sec: Some(0.0),
             stage: format!(
                 "Cancelled after {} chunk{} ({} detections)",
                 job.chunks_run,
                 if job.chunks_run == 1 { "" } else { "s" },
-                job.merged_dets.len()
+                job.total_detections_found
             ),
             done: true,
             cancelled: true,
@@ -2292,6 +2463,7 @@ impl SonicletEngine {
         let pager = self.require_pager()?;
         let repr = pager.source.meta.sample_repr;
         let num_ch = pager.source.meta.num_channels;
+        let file_duration_sec = pager.source.meta.duration_sec;
         let nyq = sr * 0.5;
         let lo = low_hz.clamp(1.0, (nyq * 0.95).max(2.0));
         let hi = high_hz.clamp(lo + 1.0, (nyq * 0.99).max(lo + 1.0));
@@ -3428,6 +3600,25 @@ impl SonicletEngine {
                     )
                 }
             }
+            "nonlinear_nlp" | "nlp" | "nonlinear" => {
+                let nlp_cfg = NlpConfig {
+                    low_freq_hz: lo,
+                    high_freq_hz: hi,
+                    snr_db: snr_db.clamp(2.0, 40.0),
+                    shr_thresh_db: p_f64("shr_thresh_db", -6.0),
+                    jump_hz: p_f64("jump_hz", 250.0),
+                    entropy_thresh: p_f64("entropy_thresh", 0.72),
+                    min_dur_ms: p_f64("min_dur_ms", 40.0),
+                };
+                let norm: Vec<f64> = if (fs_scale - 1.0).abs() > 1e-9 {
+                    samples.iter().map(|&s| s / fs_scale).collect()
+                } else {
+                    samples.clone()
+                };
+                let res = run_nonlinear_detector(&norm, sr, &nlp_cfg);
+                detections = res.detections;
+                res.summary
+            }
             other => {
                 return Err(format!("Unknown detector method '{other}'"));
             }
@@ -3490,6 +3681,16 @@ impl SonicletEngine {
         let compute_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_dsp_ms = compute_ms;
 
+        let mut density_histogram = vec![0u32; DENSITY_HISTOGRAM_BINS];
+        let denom = file_duration_sec.max(1e-6);
+        for d in &detections {
+            let bin = ((d.start_sec / denom) * DENSITY_HISTOGRAM_BINS as f64)
+                .floor()
+                .clamp(0.0, (DENSITY_HISTOGRAM_BINS - 1) as f64) as usize;
+            density_histogram[bin] = density_histogram[bin].saturating_add(1);
+        }
+        let total_detections_found = detections.len();
+
         Ok((
             DetectorRunResponse {
                 detections,
@@ -3510,6 +3711,9 @@ impl SonicletEngine {
                 scanned_end_sec: sanitize_f64(t_offset + dur_sec),
                 chunks_run: 1,
                 diagnostic_note: None,
+                density_histogram,
+                total_detections_found,
+                downsampled_for_display: false,
             },
             sig_peak_db,
             sig_rms_db,
@@ -3711,41 +3915,169 @@ impl SonicletEngine {
         let t0 = Instant::now();
         let graph: FlowGraph =
             serde_json::from_str(&graph_json).map_err(|e| format!("Invalid flowchart JSON: {e}"))?;
-        let (ch0, sr, t_offset, _) = self.read_processed_window(
-            channel, start_sec, span_sec, "none", 0.0, 0.0, false, false, 1.5, true,
-        )?;
-        let pager = self.require_pager()?;
-        let ch1 = if pager.source.meta.num_channels >= 2 {
-            let (s1, _, _, _) = self.read_processed_window(
-                1, start_sec, span_sec, "none", 0.0, 0.0, false, false, 1.5, true,
-            )?;
-            Some(s1)
-        } else {
-            None
+        let (sr, duration_sec, num_channels, repr) = {
+            let pager = self.require_pager()?;
+            (
+                pager.source.meta.sample_rate as f64,
+                pager.source.meta.duration_sec,
+                pager.source.meta.num_channels,
+                pager.source.meta.sample_repr,
+            )
         };
+        let fs_scale = match repr {
+            SampleRepresentation::RawAdcCounts { bits_per_sample } => {
+                (1u64 << bits_per_sample.saturating_sub(1).min(31)) as f64
+            }
+            SampleRepresentation::NormalizedFullScale => 1.0,
+        };
+        let scan_start = start_sec.clamp(0.0, duration_sec.max(0.0));
+        let scan_end = (scan_start + span_sec.max(0.01)).min(duration_sec.max(scan_start));
+        let total_span = (scan_end - scan_start).max(0.01);
+        let total_frames_est = (total_span * sr).ceil() as u64;
 
-        let mut res = graph
-            .execute(&ch0, ch1.as_deref(), sr, None)
-            .map_err(|e| format!("Flowchart execution failed: {e}"))?;
-        for d in &mut res.detections {
-            d.start_sec += t_offset;
-            d.end_sec += t_offset;
+        if total_frames_est <= MAX_SINGLE_CHUNK_FRAMES as u64 {
+            let (mut ch0, sr_eff, t_offset, _) = self.read_processed_window(
+                channel, scan_start, total_span, "none", 0.0, 0.0, false, false, 1.5, true,
+            )?;
+            let mut ch1 = if num_channels >= 2 {
+                let (s1, _, _, _) = self.read_processed_window(
+                    1, scan_start, total_span, "none", 0.0, 0.0, false, false, 1.5, true,
+                )?;
+                Some(s1)
+            } else {
+                None
+            };
+            if (fs_scale - 1.0).abs() > 1e-9 {
+                let inv = 1.0 / fs_scale;
+                for s in &mut ch0 {
+                    *s *= inv;
+                }
+                if let Some(ref mut s1) = ch1 {
+                    for s in s1.iter_mut() {
+                        *s *= inv;
+                    }
+                }
+            }
+
+            let mut res = graph
+                .execute(&ch0, ch1.as_deref(), sr_eff, None)
+                .map_err(|e| format!("Flowchart execution failed: {e}"))?;
+            for d in &mut res.detections {
+                d.start_sec += t_offset;
+                d.end_sec += t_offset;
+            }
+            for cc in &mut res.classified_clicks {
+                cc.click.peak_time_sec += t_offset;
+            }
+            for b in &mut res.bearings_time_deg {
+                b.0 += t_offset;
+            }
+
+            let compute_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            self.last_dsp_ms = compute_ms;
+
+            return to_safe_json(&FlowchartRunResponse {
+                node_reports: res.node_reports,
+                detections: res.detections,
+                classified_clicks: res.classified_clicks,
+                bearings_time_deg: res.bearings_time_deg,
+                compute_ms,
+            });
         }
-        for cc in &mut res.classified_clicks {
-            cc.click.peak_time_sec += t_offset;
+
+        // Full-file / multi-chunk streaming flowchart execution across [scan_start, scan_end]
+        let max_chunk_sec = (MAX_SINGLE_CHUNK_FRAMES as f64 / sr).max(1.0);
+        let mut cursor = scan_start;
+        let mut merged_reports: Vec<NodeRunReport> = Vec::new();
+        let mut merged_dets: Vec<DetectionEvent> = Vec::new();
+        let mut merged_clicks: Vec<ClassifiedClick> = Vec::new();
+        let mut merged_bearings: Vec<(f64, f64, String)> = Vec::new();
+        let mut chunks_run = 0usize;
+
+        while cursor < scan_end - 1e-4 {
+            let chunk_span = (scan_end - cursor).min(max_chunk_sec).max(0.05);
+            let (mut ch0, sr_eff, t_offset, t_actual_end) = self.read_processed_window(
+                channel, cursor, chunk_span, "none", 0.0, 0.0, false, false, 1.5, true,
+            )?;
+            if ch0.len() < 64 {
+                break;
+            }
+            let mut ch1 = if num_channels >= 2 {
+                let (s1, _, _, _) = self.read_processed_window(
+                    1, cursor, chunk_span, "none", 0.0, 0.0, false, false, 1.5, true,
+                )?;
+                Some(s1)
+            } else {
+                None
+            };
+            if (fs_scale - 1.0).abs() > 1e-9 {
+                let inv = 1.0 / fs_scale;
+                for s in &mut ch0 {
+                    *s *= inv;
+                }
+                if let Some(ref mut s1) = ch1 {
+                    for s in s1.iter_mut() {
+                        *s *= inv;
+                    }
+                }
+            }
+
+            let res = graph
+                .execute(&ch0, ch1.as_deref(), sr_eff, None)
+                .map_err(|e| format!("Flowchart chunk execution failed: {e}"))?;
+            chunks_run += 1;
+
+            for rep in res.node_reports {
+                if let Some(existing) = merged_reports.iter_mut().find(|r| r.node_id == rep.node_id)
+                {
+                    existing.elapsed_ms += rep.elapsed_ms;
+                    existing.items_produced =
+                        existing.items_produced.saturating_add(rep.items_produced);
+                    existing.status = rep.status;
+                } else {
+                    merged_reports.push(rep);
+                }
+            }
+            for mut d in res.detections {
+                d.start_sec += t_offset;
+                d.end_sec += t_offset;
+                if merged_dets.len() < MAX_DISPLAY_DETECTIONS {
+                    merged_dets.push(d);
+                }
+            }
+            for mut cc in res.classified_clicks {
+                cc.click.peak_time_sec += t_offset;
+                if merged_clicks.len() < MAX_MERGED_CLASSIFIED_CLICKS {
+                    merged_clicks.push(cc);
+                }
+            }
+            for mut b in res.bearings_time_deg {
+                b.0 += t_offset;
+                if merged_bearings.len() < MAX_MERGED_BEARINGS {
+                    merged_bearings.push(b);
+                }
+            }
+
+            if t_actual_end <= cursor + 1e-6 || t_actual_end >= scan_end - 1e-4 {
+                break;
+            }
+            cursor = t_actual_end;
         }
-        for b in &mut res.bearings_time_deg {
-            b.0 += t_offset;
+
+        if chunks_run > 1 {
+            for rep in &mut merged_reports {
+                rep.status = format!("{} ({} chunks)", rep.status, chunks_run);
+            }
         }
 
         let compute_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_dsp_ms = compute_ms;
 
         to_safe_json(&FlowchartRunResponse {
-            node_reports: res.node_reports,
-            detections: res.detections,
-            classified_clicks: res.classified_clicks,
-            bearings_time_deg: res.bearings_time_deg,
+            node_reports: merged_reports,
+            detections: merged_dets,
+            classified_clicks: merged_clicks,
+            bearings_time_deg: merged_bearings,
             compute_ms,
         })
     }
@@ -4162,8 +4494,8 @@ impl SonicletEngine {
         }
     }
 
-    pub fn get_telemetry(&self) -> Result<String, String> {
-        let (audio_bytes, spec_bytes) = self
+    pub fn build_telemetry_snapshot(&self) -> TelemetrySnapshot {
+        let (audio_bytes, pager_spec_bytes) = self
             .pager
             .as_ref()
             .map(|p| {
@@ -4171,9 +4503,14 @@ impl SonicletEngine {
                 (a.bytes_used, s.bytes_used)
             })
             .unwrap_or((0, 0));
+        let lru_bytes: usize = self
+            .tile_lru
+            .iter()
+            .map(|(k, v)| k.len() + v.len())
+            .sum();
         let audio_cache_mb = audio_bytes as f64 / (1024.0 * 1024.0);
-        let spec_cache_mb = spec_bytes as f64 / (1024.0 * 1024.0);
-        let snap = TelemetrySnapshot {
+        let spec_cache_mb = (pager_spec_bytes + lru_bytes) as f64 / (1024.0 * 1024.0);
+        TelemetrySnapshot {
             cache_used_mb: audio_cache_mb + spec_cache_mb,
             audio_cache_mb,
             spec_cache_mb,
@@ -4182,18 +4519,28 @@ impl SonicletEngine {
             last_dsp_ms: self.last_dsp_ms,
             renderer: self.renderer.clone(),
             diagnostics: self.log.snapshot(),
-        };
+        }
+    }
+
+    pub fn get_telemetry(&self) -> Result<String, String> {
+        let snap = self.build_telemetry_snapshot();
         to_safe_json(&snap)
     }
 
     pub fn clear_caches(&mut self) -> Result<String, String> {
-        let (fa, fs) = if let Some(pager) = &self.pager {
+        let (fa, fs_pager) = if let Some(pager) = &self.pager {
             pager.clear_all_caches()
         } else {
             (0, 0)
         };
+        let fs_lru: usize = self
+            .tile_lru
+            .iter()
+            .map(|(k, v)| k.len() + v.len())
+            .sum();
+        self.tile_lru.clear();
         let fa_mb = fa as f64 / (1024.0 * 1024.0);
-        let fs_mb = fs as f64 / (1024.0 * 1024.0);
+        let fs_mb = (fs_pager + fs_lru) as f64 / (1024.0 * 1024.0);
         let total_mb = fa_mb + fs_mb;
         self.log.info(
             Subsystem::System,
@@ -4219,6 +4566,144 @@ impl SonicletEngine {
             format!("Memory budget updated to {} MB", self.memory_cfg.total_budget_mb),
         );
         self.get_telemetry()
+    }
+
+    // ========================================================================
+    // WAVE 3 BIOACOUSTICS PRO COMMANDS (HPSS, Pitch/Contour, 3D/TMA/Multipath, Sonar, Bouts)
+    // ========================================================================
+
+    pub fn set_hpss_mode(&mut self, mode: String) -> Result<String, String> {
+        let parsed = HpssMode::from_str_lossy(&mode);
+        self.hpss_mode = parsed;
+        self.tile_lru.clear();
+        self.log.info(
+            Subsystem::Dsp,
+            format!("HPSS separation mode set to '{}'", parsed.as_str()),
+        );
+        to_safe_json(&serde_json::json!({
+            "hpss_mode": parsed.as_str()
+        }))
+    }
+
+    pub fn compute_pitch_contour(
+        &mut self,
+        channel: usize,
+        start_sec: f64,
+        span_sec: f64,
+        min_f0_hz: f64,
+        max_f0_hz: f64,
+    ) -> Result<String, String> {
+        let t0 = Instant::now();
+        let (samples, sr, t_offset, _) = self.read_processed_window(
+            channel, start_sec, span_sec, "none", 0.0, 0.0, false, false, 1.5, false,
+        )?;
+        let mut res = compute_pitch_contour(&samples, sr, min_f0_hz, max_f0_hz);
+        for t in &mut res.times_sec {
+            *t += t_offset;
+        }
+        self.last_dsp_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        to_safe_json(&res)
+    }
+
+    pub fn analyze_traced_contour(
+        &mut self,
+        channel: usize,
+        points_json: String,
+    ) -> Result<String, String> {
+        let t0 = Instant::now();
+        let pts: Vec<[f64; 2]> = serde_json::from_str(&points_json)
+            .map_err(|e| format!("Invalid traced contour points JSON: {e}"))?;
+        if pts.is_empty() {
+            return Err("Traced contour requires at least 1 [time_sec, freq_hz] point".into());
+        }
+        let mut t_min = f64::INFINITY;
+        let mut t_max = f64::NEG_INFINITY;
+        for p in &pts {
+            if p[0].is_finite() {
+                t_min = t_min.min(p[0]);
+                t_max = t_max.max(p[0]);
+            }
+        }
+        let pad = 0.05;
+        let start_sec = (t_min - pad).max(0.0);
+        let span_sec = ((t_max - t_min) + 2.0 * pad).max(0.05);
+        let (samples, sr, t_offset, _) = self.read_processed_window(
+            channel, start_sec, span_sec, "none", 0.0, 0.0, false, false, 1.5, false,
+        )?;
+        let rel_pts: Vec<[f64; 2]> = pts
+            .iter()
+            .map(|p| [(p[0] - t_offset).max(0.0), p[1]])
+            .collect();
+        let mut analysis = analyze_traced_contour(&samples, sr, &rel_pts);
+        analysis.start_sec += t_offset;
+        analysis.end_sec += t_offset;
+        self.last_dsp_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        to_safe_json(&analysis)
+    }
+
+    pub fn localize_3d_tdoa(
+        &self,
+        hydrophones_json: String,
+        tdoas_json: String,
+        sound_speed: f64,
+    ) -> Result<String, String> {
+        let hydrophones: Vec<[f64; 3]> = serde_json::from_str(&hydrophones_json)
+            .map_err(|e| format!("Invalid hydrophones JSON: {e}"))?;
+        let tdoas: Vec<f64> =
+            serde_json::from_str(&tdoas_json).map_err(|e| format!("Invalid tdoas JSON: {e}"))?;
+        let res = localize_3d_tdoa(&hydrophones, &tdoas, sound_speed)?;
+        to_safe_json(&res)
+    }
+
+    pub fn solve_tma_bearings(&self, observations_json: String) -> Result<String, String> {
+        let obs: Vec<TmaObservation> = serde_json::from_str(&observations_json)
+            .map_err(|e| format!("Invalid TMA observations JSON: {e}"))?;
+        let res = solve_tma_bearings(&obs)?;
+        to_safe_json(&res)
+    }
+
+    pub fn estimate_multipath_range(
+        &mut self,
+        channel: usize,
+        start_sec: f64,
+        span_sec: f64,
+        hydrophone_depth_m: f64,
+        water_depth_m: f64,
+        sound_speed: f64,
+    ) -> Result<String, String> {
+        let t0 = Instant::now();
+        let (samples, sr, _, _) = self.read_processed_window(
+            channel, start_sec, span_sec, "none", 0.0, 0.0, false, false, 1.5, true,
+        )?;
+        let res = estimate_multipath_range(
+            &samples,
+            sr,
+            hydrophone_depth_m,
+            water_depth_m,
+            sound_speed,
+        );
+        self.last_dsp_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        to_safe_json(&res)
+    }
+
+    pub fn compute_sonar_range(&self, req_json: String) -> Result<String, String> {
+        let req: SonarRangeRequest = serde_json::from_str(&req_json)
+            .map_err(|e| format!("Invalid sonar range request JSON: {e}"))?;
+        let res = compute_sonar_range(&req);
+        to_safe_json(&res)
+    }
+
+    pub fn compute_presence_bouts(
+        &self,
+        times_json: String,
+        total_duration_sec: f64,
+        bin_sec: f64,
+        max_bout_gap_sec: f64,
+    ) -> Result<String, String> {
+        let times: Vec<f64> =
+            serde_json::from_str(&times_json).map_err(|e| format!("Invalid times JSON: {e}"))?;
+        let res = compute_presence_bouts(&times, total_duration_sec, bin_sec, max_bout_gap_sec);
+        to_safe_json(&res)
     }
 
     /// Anti-aliased integer decimation of the active recording (chunked O(1) RAM) returning a PCM16 WAV.
@@ -4508,6 +4993,7 @@ mod tests {
                 false,
                 1.5,
                 false,
+                None,
             )
             .unwrap();
         assert!(tile.len() > 48);
@@ -4887,6 +5373,7 @@ mod tests {
                 false,
                 1.5,
                 false,
+                None,
             )
             .unwrap();
 
@@ -4915,5 +5402,260 @@ mod tests {
         assert_eq!(after.cache_used_mb, 0.0);
         assert_eq!(after.audio_cache_mb, 0.0);
         assert_eq!(after.spec_cache_mb, 0.0);
+    }
+
+    #[test]
+    fn progressive_stratified_downsampling_preserves_full_file_coverage_and_histogram() {
+        let mut job = DetectorJobState {
+            method: "spice".into(),
+            channel: 0,
+            low_hz: 1000.0,
+            high_hz: 40_000.0,
+            snr_db: 6.0,
+            shrimp_veto: false,
+            denoise_enabled: false,
+            params_json: None,
+            scan_start: 0.0,
+            scan_end: 1800.0,
+            total_span: 1800.0,
+            max_chunk_sec: 15.0,
+            step_sec: 14.5,
+            cursor: 0.0,
+            last_scanned_end: 1800.0,
+            chunks_run: 120,
+            total_chunks_est: 120,
+            done: true,
+            cancelled: false,
+            started_at: Instant::now(),
+            merged_dets: Vec::new(),
+            merged_clicks: Vec::new(),
+            click_waveforms: Vec::new(),
+            click_spectra_db: Vec::new(),
+            click_freqs_khz: Vec::new(),
+            merged_tpws: None,
+            total_vetoed: 0,
+            last_sperm: None,
+            last_fish: None,
+            last_reef: None,
+            merged_bearings: Vec::new(),
+            last_loc: None,
+            last_single_summary: None,
+            max_signal_peak_db: -10.0,
+            max_signal_rms_db: -25.0,
+            sample_rate: 96_000.0,
+            num_channels: 1,
+            density_histogram: vec![0u32; DENSITY_HISTOGRAM_BINS],
+            total_detections_found: 0,
+            keep_stride: 1,
+            seen_for_stride: 0,
+            downsampled_for_display: false,
+            file_duration_sec: 1800.0,
+        };
+
+        let total_events = 45_000usize;
+        for i in 0..total_events {
+            let t = (i as f64 / total_events as f64) * 1800.0;
+            job.push_deduped_detection(DetectionEvent {
+                start_sec: t,
+                end_sec: t + 0.002,
+                low_freq_hz: 10_000.0,
+                high_freq_hz: 40_000.0,
+                peak_freq_hz: Some(25_000.0),
+                snr_db: 12.0,
+                confidence: 0.9,
+                label: "Click".into(),
+                detector: "SPICE".into(),
+                notes: String::new(),
+            });
+        }
+
+        assert!(job.downsampled_for_display);
+        assert_eq!(job.total_detections_found, total_events);
+        assert_eq!(job.density_histogram.len(), 500);
+        let hist_sum: u64 = job.density_histogram.iter().map(|&c| c as u64).sum();
+        assert_eq!(hist_sum, total_events as u64);
+        assert!(
+            job.merged_dets.len() >= MAX_DISPLAY_DETECTIONS / 2
+                && job.merged_dets.len() < MAX_DISPLAY_DETECTIONS,
+            "Expected display count in [10000..20000), got {}",
+            job.merged_dets.len()
+        );
+
+        let early = job.merged_dets.iter().filter(|d| d.start_sec < 600.0).count();
+        let mid = job
+            .merged_dets
+            .iter()
+            .filter(|d| (600.0..1200.0).contains(&d.start_sec))
+            .count();
+        let late = job.merged_dets.iter().filter(|d| d.start_sec >= 1200.0).count();
+        assert!(early > 3000 && mid > 3000 && late > 3000, "Uniform coverage failed: early={early}, mid={mid}, late={late}");
+    }
+
+    #[test]
+    fn spectrogram_tile_96khz_30s_no_truncation_and_lru_cache_hit() {
+        let mut eng = SonicletEngine::new("test");
+        // 30 s @ 96 kHz = 2,880,000 frames (> MAX_SINGLE_CHUNK_FRAMES = 1.5M)
+        let wav = synth_wav_bytes(96_000, 30.0, 5000.0);
+        eng.open_audio_bytes("ocean_30s_96k.wav".into(), wav).unwrap();
+
+        let tile1 = eng
+            .compute_spectrogram_tile(
+                0,
+                0.0,
+                30.0,
+                1024,
+                None,
+                50.0,
+                "triton_hanning".into(),
+                "none".into(),
+                0.0,
+                0.0,
+                false,
+                false,
+                1.5,
+                false,
+                Some(false),
+            )
+            .unwrap();
+        assert!(tile1.len() > 48);
+        let cols = u32::from_le_bytes(tile1[0..4].try_into().unwrap()) as usize;
+        let rows = u32::from_le_bytes(tile1[4..8].try_into().unwrap()) as usize;
+        let t_start = f64::from_le_bytes(tile1[8..16].try_into().unwrap());
+        let t_end = f64::from_le_bytes(tile1[16..24].try_into().unwrap());
+        assert_eq!(cols, 1200);
+        assert_eq!(rows, 513);
+        assert!((t_start - 0.0).abs() < 1e-6);
+        assert!(
+            (t_end - 30.0).abs() < 0.05,
+            "Expected tEnd ~ 30.0 s (NOT 15.625 s!), got {t_end}"
+        );
+
+        // Second identical call must hit LRU cache and return identical bytes in < 2 ms
+        let t_hit = Instant::now();
+        let tile2 = eng
+            .compute_spectrogram_tile(
+                0,
+                0.0,
+                30.0,
+                1024,
+                None,
+                50.0,
+                "triton_hanning".into(),
+                "none".into(),
+                0.0,
+                0.0,
+                false,
+                false,
+                1.5,
+                false,
+                Some(false),
+            )
+            .unwrap();
+        let hit_ms = t_hit.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(tile1, tile2);
+        assert!(hit_ms < 2.0, "Expected LRU hit < 2 ms, got {hit_ms:.3} ms");
+    }
+
+    fn encode_pcm16_wav(sr: u32, samples: &[f64]) -> Vec<u8> {
+        let data_bytes = (samples.len() * 2) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for &s in samples {
+            let q = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            wav.extend_from_slice(&q.to_le_bytes());
+        }
+        wav
+    }
+
+    #[test]
+    fn nonlinear_nlp_pcm16_raw_adc_counts_detects_subharmonics_and_zero_fp_on_quiet_noise() {
+        let sr = 16_000u32;
+        let n = 16_000usize;
+        let f0 = 800.0_f64;
+
+        // 1. 16-bit PCM WAV (RawAdcCounts) with subharmonic vocalization -> MUST detect NLP_Subharmonics
+        let sub_sig: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = i as f64 / sr as f64;
+                if (0.2..0.8).contains(&t) {
+                    0.45 * (std::f64::consts::TAU * f0 * t).sin()
+                        + 0.25 * (std::f64::consts::TAU * 2.0 * f0 * t).sin()
+                        + 0.35 * (std::f64::consts::TAU * 0.5 * f0 * t).sin()
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let mut eng = SonicletEngine::new("test");
+        eng.open_audio_bytes("subharmonics_pcm16.wav".into(), encode_pcm16_wav(sr, &sub_sig))
+            .unwrap();
+        let out_json = eng
+            .run_detector(
+                "nonlinear_nlp".into(),
+                0,
+                0.0,
+                1.0,
+                150.0,
+                6000.0,
+                8.0,
+                false,
+                false,
+            )
+            .unwrap();
+        let resp: DetectorRunResponse = serde_json::from_str(&out_json).unwrap();
+        assert!(
+            resp.detections.iter().any(|d| d.label == "NLP_Subharmonics"),
+            "Expected NLP_Subharmonics on 16-bit PCM WAV, got {:?}",
+            resp.detections
+        );
+
+        // 2. 16-bit PCM WAV (RawAdcCounts) with -70 dBFS Gaussian noise -> MUST produce 0 FP
+        let amp = 10.0_f64.powf(-70.0 / 20.0);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u01 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64 / ((1u64 << 53) as f64)).clamp(1e-12, 1.0 - 1e-12)
+        };
+        let noise: Vec<f64> = (0..n)
+            .map(|_| {
+                let u1 = next_u01();
+                let u2 = next_u01();
+                amp * (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+            })
+            .collect();
+        eng.open_audio_bytes("quiet_70dbfs_pcm16.wav".into(), encode_pcm16_wav(sr, &noise))
+            .unwrap();
+        let quiet_json = eng
+            .run_detector(
+                "nonlinear_nlp".into(),
+                0,
+                0.0,
+                1.0,
+                150.0,
+                6000.0,
+                8.0,
+                false,
+                false,
+            )
+            .unwrap();
+        let quiet_resp: DetectorRunResponse = serde_json::from_str(&quiet_json).unwrap();
+        assert!(
+            quiet_resp.detections.is_empty(),
+            "Expected 0 FP on -70 dBFS 16-bit PCM noise, got {:?}",
+            quiet_resp.detections
+        );
     }
 }

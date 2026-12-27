@@ -234,6 +234,23 @@ const DETECTOR_SCHEMAS: Record<string, DetectorSchema> = {
     ],
   },
   vad: GENERIC_ENERGY_SCHEMA('vad', 'Energy VAD Segmenter', 'Adaptive Frame-Energy Voice/Call Activity'),
+  nonlinear_nlp: {
+    id: 'nonlinear_nlp',
+    title: 'Non-Linear Vocalizations (NLP) Detector',
+    basis: 'Wilden (1998) / Fitch (2002) — Subharmonics, Biphonation, Freq Jumps, Chaos & Burst-Pulses',
+    commonlyModified: [
+      { key: 'lowHz', label: 'Low Band Cutoff', unit: 'Hz', kind: 'number', defaultValue: 200, min: 10, max: 100000, step: 50 },
+      { key: 'highHz', label: 'High Band Cutoff', unit: 'Hz', kind: 'number', defaultValue: 12000, min: 100, max: 200000, step: 250 },
+      { key: 'snrDb', label: 'SNR Trigger Threshold', unit: 'dB', kind: 'number', defaultValue: 6, min: 1, max: 35, step: 0.5 },
+      { key: 'minDurMs', label: 'Min Vocalization Duration', unit: 'ms', kind: 'number', defaultValue: 60, min: 10, max: 5000, step: 10 },
+      { key: 'shrThreshDb', label: 'Subharmonic Ratio (SHR)', unit: 'dB', kind: 'number', defaultValue: -6, min: -25, max: 6, step: 0.5 },
+    ],
+    advanced: [
+      { key: 'jumpHz', label: 'Min Frequency Jump (Δf₀)', unit: 'Hz', kind: 'number', defaultValue: 350, min: 20, max: 10000, step: 25 },
+      { key: 'entropyThresh', label: 'Deterministic Chaos Entropy', kind: 'number', defaultValue: 0.72, min: 0.2, max: 0.99, step: 0.02 },
+      { key: 'burstMinRateHz', label: 'Min Burst-Pulse Rate', unit: 'Hz', kind: 'number', defaultValue: 40, min: 10, max: 1000, step: 10 },
+    ],
+  },
 };
 
 export function getDetectorSchema(id: string): DetectorSchema {

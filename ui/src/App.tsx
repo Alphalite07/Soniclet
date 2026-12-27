@@ -43,6 +43,7 @@ import type {
   DetectorScope,
   DiagnosticEntry,
   DspParams,
+  HpssMode,
   HubTabId,
   PopoutSyncPayload,
   ProgressEventPayload,
@@ -88,6 +89,7 @@ const DEFAULT_DSP: DspParams = {
   shrimpVetoEnabled: false,
   denoiseEnabled: false,
   denoiseStrength: 0.55,
+  hpssMode: 'off',
   welchMode: 'mean',
   heterodyneEnabled: false,
   heterodyneHz: 4000,
@@ -246,6 +248,7 @@ export const App: React.FC = () => {
     ...(savedSession.calibration ?? {}),
   }));
   const [calVersion, setCalVersion] = useState(0);
+  const [hpssVersion, setHpssVersion] = useState(0);
   const [tile, setTile] = useState<SpectrogramTile | null>(null);
   const [ltsaTile, setLtsaTile] = useState<SpectrogramTile | null>(null);
   const [waveform, setWaveform] = useState<WaveformData | null>(null);
@@ -279,6 +282,70 @@ export const App: React.FC = () => {
   const [redoStack, setRedoStack] = useState<SelectionRow[][]>([]);
   const [selectedRowId, setSelectedRowId] = useState<string | null>(null);
   const [hits, setHits] = useState<DetectorHit[]>([]);
+  const [densityHistogram, setDensityHistogram] = useState<number[] | undefined>(undefined);
+
+  // Strict 1-in-flight tile coalescer & lock-free scrubbing refs
+  interface TileFetchRequest {
+    gen: number;
+    summaryId: string;
+    channel: number;
+    viewStartSec: number;
+    viewEndSec: number;
+    params: DspParams;
+    dspMode: 'stft' | 'wavelet' | 'cepstrogram' | 'mel';
+    submode: SubModeId;
+    interactive: boolean;
+  }
+  const isScrubbingRef = useRef(false);
+  const lastNavMsRef = useRef(0);
+  const lastInteractiveDispatchRef = useRef(0);
+  const interactiveCooldownTimerRef = useRef<number | null>(null);
+  const tileInFlightRef = useRef(false);
+  const tileGenRef = useRef(0);
+  const pendingTileReqRef = useRef<TileFetchRequest | null>(null);
+  const settledTimerRef = useRef<number | null>(null);
+  const latestTileCtxRef = useRef<{
+    summary: AudioSummary | null;
+    channel: number;
+    viewStartSec: number;
+    viewEndSec: number;
+    params: DspParams;
+    submode: SubModeId;
+  }>({
+    summary: null,
+    channel: 0,
+    viewStartSec: 0,
+    viewEndSec: 6,
+    params,
+    submode,
+  });
+  latestTileCtxRef.current = {
+    summary,
+    channel: activeChannel,
+    viewStartSec,
+    viewEndSec,
+    params,
+    submode,
+  };
+
+  // C7: Compute global waveform peak from summary for visually consistent zoomed amplitude
+  const globalWaveformPeak = useMemo(() => {
+    if (!summary) return undefined;
+    let peak = 0.05;
+    if (summary.waveformMax) {
+      for (let i = 0; i < summary.waveformMax.length; i++) {
+        const a = Math.abs(summary.waveformMax[i]);
+        if (a > peak) peak = a;
+      }
+    }
+    if (summary.waveformMin) {
+      for (let i = 0; i < summary.waveformMin.length; i++) {
+        const a = Math.abs(summary.waveformMin[i]);
+        if (a > peak) peak = a;
+      }
+    }
+    return peak;
+  }, [summary]);
 
   const [selfTest, setSelfTest] = useState<SelfTestReport | null>(null);
   const [ramLimitMb, setRamLimitMb] = useState(
@@ -408,12 +475,21 @@ export const App: React.FC = () => {
     if (!userSettings.autoSaveSession) return;
     try {
       if (typeof localStorage === 'undefined') return;
+      // A4: Uniformly strided 2,000-row subset spanning entire file when > 2000 selections
+      let persistedSelections = selections;
+      if (selections.length > 2000) {
+        const step = selections.length / 2000;
+        persistedSelections = Array.from(
+          { length: 2000 },
+          (_, i) => selections[Math.min(selections.length - 1, Math.floor(i * step))],
+        );
+      }
       const snap: SavedSessionSnapshot = {
         theme,
         packId,
         params,
         calibration: { ...calibration, tfText: null },
-        selections: selections.slice(-2000),
+        selections: persistedSelections,
         ramLimitMb,
         lastNativePath,
       };
@@ -548,9 +624,20 @@ export const App: React.FC = () => {
       setIsPlaying(false);
       setIsPaused(false);
       setHits([]);
+      setDensityHistogram(undefined);
       setLtsaTile(null);
       ltsaCacheKeyRef.current = null;
       autoRangeFileIdRef.current = s.id;
+      tileGenRef.current++;
+      pendingTileReqRef.current = null;
+      if (settledTimerRef.current !== null) {
+        window.clearTimeout(settledTimerRef.current);
+        settledTimerRef.current = null;
+      }
+      if (interactiveCooldownTimerRef.current !== null) {
+        window.clearTimeout(interactiveCooldownTimerRef.current);
+        interactiveCooldownTimerRef.current = null;
+      }
       setErrorBanner(null);
       if (switchView) setView('workspace');
       logDiag(
@@ -570,6 +657,17 @@ export const App: React.FC = () => {
     ltsaCacheKeyRef.current = null;
     setWaveform(null);
     setHits([]);
+    setDensityHistogram(undefined);
+    tileGenRef.current++;
+    pendingTileReqRef.current = null;
+    if (settledTimerRef.current !== null) {
+      window.clearTimeout(settledTimerRef.current);
+      settledTimerRef.current = null;
+    }
+    if (interactiveCooldownTimerRef.current !== null) {
+      window.clearTimeout(interactiveCooldownTimerRef.current);
+      interactiveCooldownTimerRef.current = null;
+    }
     setIsPlaying(false);
     setIsPaused(false);
     setPlayheadSec(0);
@@ -730,6 +828,22 @@ export const App: React.FC = () => {
       });
   }, [logDiag]);
 
+  const handleChangeHpssMode = useCallback(
+    (mode: HpssMode) => {
+      setParams((p) => ({ ...p, hpssMode: mode }));
+      void sonicBackend
+        .setHpssMode(mode)
+        .then(() => {
+          setHpssVersion((v) => v + 1);
+          logDiag(`HPSS separation mode set to ${mode.toUpperCase()}`, 'info', 'DSP');
+        })
+        .catch((err) => {
+          logDiag(`HPSS mode update failed: ${err instanceof Error ? err.message : String(err)}`, 'error', 'DSP');
+        });
+    },
+    [logDiag],
+  );
+
   const handleChangeRamLimitMb = useCallback(
     (mb: number) => {
       setRamLimitMb(mb);
@@ -874,6 +988,7 @@ export const App: React.FC = () => {
     setRedoStack([]);
     setSelectedRowId(null);
     setHits([]);
+    setDensityHistogram(undefined);
     setLastNativePath(null);
     handleChangeRamLimitMb(DEFAULT_USER_SETTINGS.ramLimitMb);
     void sonicBackend.clearCalibration().then(() => setCalVersion((v) => v + 1));
@@ -1036,11 +1151,210 @@ export const App: React.FC = () => {
     };
   }, [summary, activeChannel, params.nfft, calVersion, submode, logDiag]);
 
-  // Recompute viewport spectrogram tile & waveform (never re-streams full-file LTSA on pan/zoom!)
+  // Strict 1-in-flight latest-wins tile coalescer with 55 ms interactive cooldown, monotonic gen ID & 65 ms settled refresh
+  const INTERACTIVE_COOLDOWN_MS = 55;
+
+  const runTileRequest = useCallback(
+    (req: TileFetchRequest) => {
+      tileInFlightRef.current = true;
+      if (req.interactive) {
+        lastInteractiveDispatchRef.current = performance.now();
+      } else if (interactiveCooldownTimerRef.current !== null) {
+        window.clearTimeout(interactiveCooldownTimerRef.current);
+        interactiveCooldownTimerRef.current = null;
+      }
+      const jobs: [Promise<SpectrogramTile | null>, Promise<WaveformData>] = [
+        req.submode === 'ltsa'
+          ? Promise.resolve(null)
+          : sonicBackend.computeSpectrogramTile(
+              req.channel,
+              req.viewStartSec,
+              req.viewEndSec,
+              req.params,
+              req.dspMode,
+              req.interactive,
+            ),
+        sonicBackend.getWaveformAsync(req.channel, req.viewStartSec, req.viewEndSec, 600),
+      ];
+
+      void Promise.all(jobs)
+        .then(async ([nextTile, nextWaveform]) => {
+          // Drop stale responses so rapid pans/zooms never snap backward
+          if (req.gen < tileGenRef.current || summaryRef.current?.id !== req.summaryId) {
+            return;
+          }
+          if (nextTile) setTile(nextTile);
+          setWaveform(nextWaveform);
+
+          // Auto-calibrate minDb / maxDb from 5th and 99th percentiles once per newly loaded file
+          if (autoRangeFileIdRef.current === req.summaryId && nextTile && nextTile.data.length > 0) {
+            autoRangeFileIdRef.current = null;
+            const stride = Math.max(1, Math.floor(nextTile.data.length / 4096));
+            const sampleVals: number[] = [];
+            for (let i = 0; i < nextTile.data.length; i += stride) {
+              const v = nextTile.data[i];
+              if (Number.isFinite(v) && v > -220) sampleVals.push(v);
+            }
+            if (sampleVals.length >= 16) {
+              sampleVals.sort((a, b) => a - b);
+              const p05 = sampleVals[Math.floor(sampleVals.length * 0.05)];
+              const p99 = sampleVals[Math.min(sampleVals.length - 1, Math.floor(sampleVals.length * 0.99))];
+              const autoMin = Math.round(p05 - 2);
+              const autoMax = Math.round(Math.max(autoMin + 24, p99 + 3));
+              setParams((p) => ({ ...p, minDb: autoMin, maxDb: autoMax }));
+            }
+          }
+
+          if (nextTile) {
+            setTelemetry((t) => ({ ...t, dspMs: Number(nextTile.computeMs.toFixed(1)) }));
+          }
+
+          // Only poll full backend telemetry on settled (non-interactive) fetches
+          if (!req.interactive) {
+            const snap = await sonicBackend.getTelemetry();
+            if (req.gen >= tileGenRef.current && snap) {
+              setTelemetry((t) => ({
+                ...t,
+                dspMs: nextTile ? Number(nextTile.computeMs.toFixed(1)) : t.dspMs,
+                cacheUsedMb: Number((snap.cache_used_mb ?? 0).toFixed(1)),
+                cacheLimitMb: snap.total_budget_mb ?? ramLimitMb,
+                audioCacheMb:
+                  typeof snap.audio_cache_mb === 'number'
+                    ? Number(snap.audio_cache_mb.toFixed(1))
+                    : t.audioCacheMb,
+                specCacheMb:
+                  typeof snap.spec_cache_mb === 'number'
+                    ? Number(snap.spec_cache_mb.toFixed(1))
+                    : t.specCacheMb,
+                systemRamMb: snap.system_ram_mb ?? t.systemRamMb,
+              }));
+            }
+          }
+        })
+        .catch((err) => {
+          if (req.gen >= tileGenRef.current) {
+            logDiag(
+              `Tile compute failed: ${err instanceof Error ? err.message : String(err)}`,
+              'error',
+              'DSP',
+            );
+          }
+        })
+        .finally(() => {
+          tileInFlightRef.current = false;
+          const pending = pendingTileReqRef.current;
+          if (pending) {
+            if (pending.interactive) {
+              const elapsed = performance.now() - lastInteractiveDispatchRef.current;
+              if (elapsed < INTERACTIVE_COOLDOWN_MS) {
+                if (interactiveCooldownTimerRef.current === null) {
+                  interactiveCooldownTimerRef.current = window.setTimeout(() => {
+                    interactiveCooldownTimerRef.current = null;
+                    if (tileInFlightRef.current) return;
+                    const nextPending = pendingTileReqRef.current;
+                    if (nextPending) {
+                      pendingTileReqRef.current = null;
+                      runTileRequest(nextPending);
+                    }
+                  }, Math.max(1, Math.ceil(INTERACTIVE_COOLDOWN_MS - elapsed)));
+                }
+                return;
+              }
+            }
+            pendingTileReqRef.current = null;
+            runTileRequest(pending);
+            return;
+          }
+          if (req.interactive && !isScrubbingRef.current) {
+            if (settledTimerRef.current !== null) {
+              window.clearTimeout(settledTimerRef.current);
+            }
+            settledTimerRef.current = window.setTimeout(() => {
+              settledTimerRef.current = null;
+              const ctx = latestTileCtxRef.current;
+              if (!ctx.summary || isScrubbingRef.current) return;
+              if (interactiveCooldownTimerRef.current !== null) {
+                window.clearTimeout(interactiveCooldownTimerRef.current);
+                interactiveCooldownTimerRef.current = null;
+              }
+              const settledMode: TileFetchRequest['dspMode'] =
+                ctx.submode === 'wavelet'
+                  ? 'wavelet'
+                  : ctx.submode === 'cepstrogram'
+                    ? 'cepstrogram'
+                    : ctx.submode === 'mel'
+                      ? 'mel'
+                      : 'stft';
+              const settledReq: TileFetchRequest = {
+                gen: ++tileGenRef.current,
+                summaryId: ctx.summary.id,
+                channel: ctx.channel,
+                viewStartSec: ctx.viewStartSec,
+                viewEndSec: ctx.viewEndSec,
+                params: ctx.params,
+                dspMode: settledMode,
+                submode: ctx.submode,
+                interactive: false,
+              };
+              if (tileInFlightRef.current) {
+                pendingTileReqRef.current = settledReq;
+              } else {
+                runTileRequest(settledReq);
+              }
+            }, 65);
+          }
+        });
+    },
+    [ramLimitMb, logDiag],
+  );
+
+  const handleScrubbingChange = useCallback(
+    (scrubbing: boolean) => {
+      isScrubbingRef.current = scrubbing;
+      if (!scrubbing) {
+        if (settledTimerRef.current !== null) {
+          window.clearTimeout(settledTimerRef.current);
+          settledTimerRef.current = null;
+        }
+        if (interactiveCooldownTimerRef.current !== null) {
+          window.clearTimeout(interactiveCooldownTimerRef.current);
+          interactiveCooldownTimerRef.current = null;
+        }
+        const ctx = latestTileCtxRef.current;
+        if (!ctx.summary) return;
+        const settledMode: TileFetchRequest['dspMode'] =
+          ctx.submode === 'wavelet'
+            ? 'wavelet'
+            : ctx.submode === 'cepstrogram'
+              ? 'cepstrogram'
+              : ctx.submode === 'mel'
+                ? 'mel'
+                : 'stft';
+        const settledReq: TileFetchRequest = {
+          gen: ++tileGenRef.current,
+          summaryId: ctx.summary.id,
+          channel: ctx.channel,
+          viewStartSec: ctx.viewStartSec,
+          viewEndSec: ctx.viewEndSec,
+          params: ctx.params,
+          dspMode: settledMode,
+          submode: ctx.submode,
+          interactive: false,
+        };
+        if (tileInFlightRef.current) {
+          pendingTileReqRef.current = settledReq;
+        } else {
+          runTileRequest(settledReq);
+        }
+      }
+    },
+    [runTileRequest],
+  );
+
+  // Enqueue viewport spectrogram tile & waveform via strict 1-in-flight coalescer + 55 ms interactive cooldown
   useEffect(() => {
     if (!summary) return;
-    let cancelled = false;
-    const dspMode =
+    const dspMode: TileFetchRequest['dspMode'] =
       submode === 'wavelet'
         ? 'wavelet'
         : submode === 'cepstrogram'
@@ -1049,65 +1363,61 @@ export const App: React.FC = () => {
             ? 'mel'
             : 'stft';
 
-    const jobs: [Promise<SpectrogramTile | null>, Promise<WaveformData>] = [
-      submode === 'ltsa'
-        ? Promise.resolve(null)
-        : sonicBackend.computeSpectrogramTile(activeChannel, viewStartSec, viewEndSec, params, dspMode),
-      sonicBackend.getWaveformAsync(activeChannel, viewStartSec, viewEndSec, 600),
-    ];
+    const now = performance.now();
+    const interactive = isScrubbingRef.current || now - lastNavMsRef.current < 120;
+    lastNavMsRef.current = now;
 
-    void Promise.all(jobs)
-      .then(async ([nextTile, nextWaveform]) => {
-        if (cancelled) return;
-        if (nextTile) setTile(nextTile);
-        setWaveform(nextWaveform);
+    if (settledTimerRef.current !== null) {
+      window.clearTimeout(settledTimerRef.current);
+      settledTimerRef.current = null;
+    }
 
-        // Auto-calibrate minDb / maxDb from 5th and 99th percentiles once per newly loaded file
-        if (autoRangeFileIdRef.current === summary.id && nextTile && nextTile.data.length > 0) {
-          autoRangeFileIdRef.current = null;
-          const stride = Math.max(1, Math.floor(nextTile.data.length / 4096));
-          const sampleVals: number[] = [];
-          for (let i = 0; i < nextTile.data.length; i += stride) {
-            const v = nextTile.data[i];
-            if (Number.isFinite(v) && v > -220) sampleVals.push(v);
-          }
-          if (sampleVals.length >= 16) {
-            sampleVals.sort((a, b) => a - b);
-            const p05 = sampleVals[Math.floor(sampleVals.length * 0.05)];
-            const p99 = sampleVals[Math.min(sampleVals.length - 1, Math.floor(sampleVals.length * 0.99))];
-            const autoMin = Math.round(p05 - 2);
-            const autoMax = Math.round(Math.max(autoMin + 24, p99 + 3));
-            setParams((p) => ({ ...p, minDb: autoMin, maxDb: autoMax }));
-          }
-        }
-
-        const snap = await sonicBackend.getTelemetry();
-        if (!cancelled) {
-          setTelemetry((t) => ({
-            ...t,
-            dspMs: nextTile ? Number(nextTile.computeMs.toFixed(1)) : t.dspMs,
-            cacheUsedMb: snap ? Number((snap.cache_used_mb ?? 0).toFixed(1)) : t.cacheUsedMb,
-            cacheLimitMb: snap ? snap.total_budget_mb : ramLimitMb,
-            audioCacheMb:
-              snap && typeof snap.audio_cache_mb === 'number'
-                ? Number(snap.audio_cache_mb.toFixed(1))
-                : t.audioCacheMb,
-            specCacheMb:
-              snap && typeof snap.spec_cache_mb === 'number'
-                ? Number(snap.spec_cache_mb.toFixed(1))
-                : t.specCacheMb,
-            systemRamMb: snap?.system_ram_mb ?? t.systemRamMb,
-          }));
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          logDiag(`Tile compute failed: ${err instanceof Error ? err.message : String(err)}`, 'error', 'DSP');
-        }
-      });
-    return () => {
-      cancelled = true;
+    const req: TileFetchRequest = {
+      gen: ++tileGenRef.current,
+      summaryId: summary.id,
+      channel: activeChannel,
+      viewStartSec,
+      viewEndSec,
+      params,
+      dspMode,
+      submode,
+      interactive,
     };
+
+    if (!interactive) {
+      if (interactiveCooldownTimerRef.current !== null) {
+        window.clearTimeout(interactiveCooldownTimerRef.current);
+        interactiveCooldownTimerRef.current = null;
+      }
+      if (tileInFlightRef.current) {
+        pendingTileReqRef.current = req;
+      } else {
+        runTileRequest(req);
+      }
+      return;
+    }
+
+    const elapsed = now - lastInteractiveDispatchRef.current;
+    if (tileInFlightRef.current || elapsed < INTERACTIVE_COOLDOWN_MS) {
+      pendingTileReqRef.current = req;
+      if (!tileInFlightRef.current && interactiveCooldownTimerRef.current === null) {
+        interactiveCooldownTimerRef.current = window.setTimeout(() => {
+          interactiveCooldownTimerRef.current = null;
+          if (tileInFlightRef.current) return;
+          const nextPending = pendingTileReqRef.current;
+          if (nextPending) {
+            pendingTileReqRef.current = null;
+            runTileRequest(nextPending);
+          }
+        }, Math.max(1, Math.ceil(INTERACTIVE_COOLDOWN_MS - elapsed)));
+      }
+    } else {
+      if (interactiveCooldownTimerRef.current !== null) {
+        window.clearTimeout(interactiveCooldownTimerRef.current);
+        interactiveCooldownTimerRef.current = null;
+      }
+      runTileRequest(req);
+    }
   }, [
     summary,
     activeChannel,
@@ -1124,13 +1434,14 @@ export const App: React.FC = () => {
     params.shrimpVetoEnabled,
     params.denoiseEnabled,
     params.denoiseStrength,
+    params.hpssMode,
+    hpssVersion,
     calVersion,
     submode,
-    ramLimitMb,
-    logDiag,
+    runTileRequest,
   ]);
 
-  // Playhead animation loop + Follow Playhead auto-paging
+  // Playhead animation loop + Follow Playhead auto-paging (C8: paused while scrubbing)
   useEffect(() => {
     if (!isPlaying) return;
     let raf = 0;
@@ -1142,7 +1453,12 @@ export const App: React.FC = () => {
       }
       setPlayheadSec(pos);
       const curSummary = summaryRef.current;
-      if (followPlayheadRef.current && curSummary && curSummary.durationSec > 0) {
+      if (
+        followPlayheadRef.current &&
+        !isScrubbingRef.current &&
+        curSummary &&
+        curSummary.durationSec > 0
+      ) {
         const { start: curStart, end: curEnd } = viewRangeRef.current;
         const span = Math.max(0.25, curEnd - curStart);
         const dur = curSummary.durationSec;
@@ -1304,6 +1620,11 @@ export const App: React.FC = () => {
         })
         .then((res) => {
           setHits((prev) => (shouldReplace ? res.hits : [...prev, ...res.hits]));
+          if (res.densityHistogram && res.densityHistogram.length > 0) {
+            setDensityHistogram(res.densityHistogram);
+          } else if (shouldReplace) {
+            setDensityHistogram(undefined);
+          }
           const asRows: SelectionRow[] = res.hits.map((h) => ({
             id: h.id,
             beginTimeSec: Number(h.tStart.toFixed(3)),
@@ -1374,6 +1695,7 @@ export const App: React.FC = () => {
 
   const handleClearHits = useCallback(() => {
     setHits([]);
+    setDensityHistogram(undefined);
     const hasDetectorRows = selections.some((s) => s.source === 'detector');
     if (hasDetectorRows) {
       const remaining = selections.filter((s) => s.source !== 'detector');
@@ -2329,6 +2651,7 @@ export const App: React.FC = () => {
           activePack={activePack}
           activeSpecies={activeSpecies}
           onChangeParams={(patch) => setParams((p) => ({ ...p, ...patch }))}
+          onChangeHpssMode={handleChangeHpssMode}
           onChangeCalibration={handleChangeCalibration}
           onLoadTfFile={handleLoadTfFile}
           onClearTfFile={handleClearTfFile}
@@ -2371,6 +2694,9 @@ export const App: React.FC = () => {
                 selections={selections}
                 selectedRowId={selectedRowId}
                 hits={hits}
+                densityHistogram={densityHistogram}
+                globalWaveformPeak={globalWaveformPeak}
+                defaultScope={userSettings.defaultScope}
                 detectorBusy={detectorBusy}
                 activeProgress={activeProgress}
                 showOverlays={showOverlays}
@@ -2381,6 +2707,7 @@ export const App: React.FC = () => {
                   setViewStartSec(s);
                   setViewEndSec(e);
                 }}
+                onScrubbingChange={handleScrubbingChange}
                 onSeek={(sec) => {
                   setPlayheadSec(sec);
                   if (isPlaying && summary) {
@@ -2455,6 +2782,8 @@ export const App: React.FC = () => {
                 summary={summary}
                 channel={activeChannel}
                 params={params}
+                viewStartSec={viewStartSec}
+                viewEndSec={viewEndSec}
                 shrimpVetoEnabled={params.shrimpVetoEnabled}
                 onToggleShrimpVeto={(v) => setParams((p) => ({ ...p, shrimpVetoEnabled: v }))}
                 onPlayRange={handlePlayRange}
@@ -2470,6 +2799,7 @@ export const App: React.FC = () => {
                 selections={selections}
                 welchMode={params.welchMode}
                 onChangeWelchMode={(mode) => setParams((p) => ({ ...p, welchMode: mode }))}
+                onJumpToTime={handleJumpToTime}
               />
             )}
             {view === 'ai' && (

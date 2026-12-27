@@ -96,6 +96,7 @@ impl SonicletWasmEngine {
         denoise_enabled: bool,
         denoise_strength: f64,
         ab_bypass: bool,
+        interactive: Option<bool>,
     ) -> Result<Uint8Array, JsValue> {
         let bytes = self
             .inner
@@ -114,6 +115,7 @@ impl SonicletWasmEngine {
                 denoise_enabled,
                 denoise_strength,
                 ab_bypass,
+                interactive,
             )
             .map_err(|e| JsValue::from_str(&e))?;
         Ok(Uint8Array::from(bytes.as_slice()))
@@ -507,5 +509,90 @@ impl SonicletWasmEngine {
             .compute_full_ltsa_streaming(channel, nfft, tave_sec)
             .map_err(|e| JsValue::from_str(&e))?;
         Ok(Uint8Array::from(bytes.as_slice()))
+    }
+
+    pub fn set_hpss_mode(&mut self, mode: String) -> Result<String, JsValue> {
+        self.inner
+            .set_hpss_mode(mode)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn compute_pitch_contour(
+        &mut self,
+        channel: Option<usize>,
+        start_sec: f64,
+        span_sec: f64,
+        min_f0_hz: f64,
+        max_f0_hz: f64,
+    ) -> Result<String, JsValue> {
+        self.inner
+            .compute_pitch_contour(channel.unwrap_or(0), start_sec, span_sec, min_f0_hz, max_f0_hz)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn analyze_traced_contour(
+        &mut self,
+        channel: Option<usize>,
+        points_json: String,
+    ) -> Result<String, JsValue> {
+        self.inner
+            .analyze_traced_contour(channel.unwrap_or(0), points_json)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn localize_3d_tdoa(
+        &self,
+        hydrophones_json: String,
+        tdoas_json: String,
+        sound_speed: f64,
+    ) -> Result<String, JsValue> {
+        self.inner
+            .localize_3d_tdoa(hydrophones_json, tdoas_json, sound_speed)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn solve_tma_bearings(&self, observations_json: String) -> Result<String, JsValue> {
+        self.inner
+            .solve_tma_bearings(observations_json)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn estimate_multipath_range(
+        &mut self,
+        channel: Option<usize>,
+        start_sec: f64,
+        span_sec: f64,
+        hydrophone_depth_m: f64,
+        water_depth_m: f64,
+        sound_speed: f64,
+    ) -> Result<String, JsValue> {
+        self.inner
+            .estimate_multipath_range(
+                channel.unwrap_or(0),
+                start_sec,
+                span_sec,
+                hydrophone_depth_m,
+                water_depth_m,
+                sound_speed,
+            )
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn compute_sonar_range(&self, req_json: String) -> Result<String, JsValue> {
+        self.inner
+            .compute_sonar_range(req_json)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn compute_presence_bouts(
+        &self,
+        times_json: String,
+        total_duration_sec: f64,
+        bin_sec: f64,
+        max_bout_gap_sec: f64,
+    ) -> Result<String, JsValue> {
+        self.inner
+            .compute_presence_bouts(times_json, total_duration_sec, bin_sec, max_bout_gap_sec)
+            .map_err(|e| JsValue::from_str(&e))
     }
 }

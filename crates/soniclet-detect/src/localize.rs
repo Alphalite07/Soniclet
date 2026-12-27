@@ -242,6 +242,846 @@ pub fn beamform_scan_response(
     response
 }
 
+// ============================================================================
+// WAVE 3 ADVANCED LOCALIZATION SUITE: 3D TDOA, TMA BEARINGS, MULTIPATH, KALMAN
+// ============================================================================
+
+/// 3D acoustic source localization solution from >= 4 hydrophones via damped Gauss-Newton / LM.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Localize3dResult {
+    pub x_m: f64,
+    pub y_m: f64,
+    pub z_m: f64,
+    pub range_m: f64,
+    pub azimuth_deg: f64,
+    pub elevation_deg: f64,
+    pub gdop: f64,
+    pub residual_ms: f64,
+    pub converged: bool,
+    pub iterations: usize,
+}
+
+#[inline]
+fn sanitize_f64(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+/// Solve a 3x3 linear system `A x = b` via Gaussian elimination with partial pivoting.
+fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
+    for col in 0..3 {
+        let mut pivot = col;
+        let mut max_abs = a[col][col].abs();
+        for (row, a_row) in a.iter().enumerate().skip(col + 1) {
+            let v = a_row[col].abs();
+            if v > max_abs {
+                max_abs = v;
+                pivot = row;
+            }
+        }
+        if max_abs < 1e-24 {
+            return None;
+        }
+        if pivot != col {
+            a.swap(col, pivot);
+            b.swap(col, pivot);
+        }
+        let diag = a[col][col];
+        for row in (col + 1)..3 {
+            let factor = a[row][col] / diag;
+            for k in col..3 {
+                a[row][k] -= factor * a[col][k];
+            }
+            b[row] -= factor * b[col];
+        }
+    }
+    let mut x = [0.0_f64; 3];
+    for row in (0..3).rev() {
+        let mut rhs = b[row];
+        for k in (row + 1)..3 {
+            rhs -= a[row][k] * x[k];
+        }
+        if a[row][row].abs() < 1e-24 {
+            return None;
+        }
+        x[row] = rhs / a[row][row];
+    }
+    if x.iter().all(|v| v.is_finite()) {
+        Some(x)
+    } else {
+        None
+    }
+}
+
+/// Invert a symmetric 3x3 matrix `M` to compute GDOP = `sqrt(trace(M^-1))`.
+fn invert_3x3_trace(m: [[f64; 3]; 3]) -> f64 {
+    let e0 = solve_3x3(m, [1.0, 0.0, 0.0]);
+    let e1 = solve_3x3(m, [0.0, 1.0, 0.0]);
+    let e2 = solve_3x3(m, [0.0, 0.0, 1.0]);
+    match (e0, e1, e2) {
+        (Some(c0), Some(c1), Some(c2)) => {
+            let tr = c0[0] + c1[1] + c2[2];
+            if tr.is_finite() && tr > 0.0 {
+                tr.sqrt().min(9999.0)
+            } else {
+                9999.0
+            }
+        }
+        _ => 9999.0,
+    }
+}
+
+/// Solve 3D acoustic source position `(x, y, z)` from >= 4 hydrophones using multi-start
+/// damped Gauss-Newton / Levenberg-Marquardt nonlinear least-squares over TDOAs.
+///
+/// `tdoas_sec[i]` = arrival time at hydrophone `i + 1` minus arrival time at hydrophone `0`
+/// (`tdoas_sec.len() == hydrophones.len() - 1`).
+pub fn localize_3d_tdoa(
+    hydrophones: &[[f64; 3]],
+    tdoas_sec: &[f64],
+    sound_speed: f64,
+) -> Result<Localize3dResult, String> {
+    let n = hydrophones.len();
+    if n < 4 {
+        return Err(format!(
+            "3D TDOA localization requires at least 4 hydrophones, got {n}"
+        ));
+    }
+    let dt_slice: &[f64] = if tdoas_sec.len() == n - 1 {
+        tdoas_sec
+    } else if tdoas_sec.len() == n && tdoas_sec[0].is_finite() && tdoas_sec[0].abs() < 1e-6 {
+        &tdoas_sec[1..]
+    } else {
+        return Err(format!(
+            "Expected {} TDOAs (hydrophones.len() - 1) or {} with leading 0.0, got {}",
+            n - 1,
+            n,
+            tdoas_sec.len()
+        ));
+    };
+    if !sound_speed.is_finite() || sound_speed <= 0.0 {
+        return Err(format!("Invalid sound speed: {sound_speed}"));
+    }
+    if hydrophones
+        .iter()
+        .any(|h| !h[0].is_finite() || !h[1].is_finite() || !h[2].is_finite())
+    {
+        return Err("Hydrophone coordinates must all be finite".into());
+    }
+    if dt_slice.iter().any(|t| !t.is_finite()) {
+        return Err("TDOA values must all be finite".into());
+    }
+
+    let cx = hydrophones.iter().map(|p| p[0]).sum::<f64>() / n as f64;
+    let cy = hydrophones.iter().map(|p| p[1]).sum::<f64>() / n as f64;
+    let cz = hydrophones.iter().map(|p| p[2]).sum::<f64>() / n as f64;
+    let radius = hydrophones
+        .iter()
+        .map(|p| ((p[0] - cx).powi(2) + (p[1] - cy).powi(2) + (p[2] - cz).powi(2)).sqrt())
+        .fold(1.0_f64, f64::max);
+
+    // Multi-start seeds across azimuths, elevations (including underwater -z), and scales
+    let mut seeds = vec![[cx, cy, cz], [cx, cy, cz - radius]];
+    for &scale in &[2.0_f64, 6.0, 15.0] {
+        for &elev_deg in &[-45.0_f64, 0.0, 45.0] {
+            let el = elev_deg.to_radians();
+            let cos_el = el.cos();
+            let sin_el = el.sin();
+            for k in 0..8 {
+                let az = (k as f64) * std::f64::consts::TAU / 8.0;
+                seeds.push([
+                    cx + scale * radius * cos_el * az.cos(),
+                    cy + scale * radius * cos_el * az.sin(),
+                    cz + scale * radius * sin_el,
+                ]);
+            }
+        }
+    }
+
+    let mut best: Option<Localize3dResult> = None;
+    for seed in seeds {
+        let sol = lm_solve_3d(hydrophones, dt_slice, sound_speed, seed, [cx, cy, cz]);
+        if best.is_none() || sol.residual_ms < best.unwrap().residual_ms {
+            best = Some(sol);
+            if sol.converged && sol.residual_ms < 1e-6 {
+                break;
+            }
+        }
+    }
+
+    best.ok_or_else(|| "3D TDOA solver failed to find a solution".into())
+}
+
+fn lm_solve_3d(
+    hyds: &[[f64; 3]],
+    dt_rel: &[f64],
+    c: f64,
+    init: [f64; 3],
+    centroid: [f64; 3],
+) -> Localize3dResult {
+    let m = dt_rel.len();
+    let mut x = init[0];
+    let mut y = init[1];
+    let mut z = init[2];
+    let mut lambda = 1e-4_f64;
+    let mut converged = false;
+    let mut iterations = 0usize;
+
+    let eval_cost = |px: f64, py: f64, pz: f64| -> (f64, Vec<f64>) {
+        let d0 = ((px - hyds[0][0]).powi(2)
+            + (py - hyds[0][1]).powi(2)
+            + (pz - hyds[0][2]).powi(2))
+        .sqrt()
+        .max(1e-9);
+        let mut r = Vec::with_capacity(m);
+        let mut cost = 0.0;
+        for i in 0..m {
+            let hi = hyds[i + 1];
+            let di = ((px - hi[0]).powi(2) + (py - hi[1]).powi(2) + (pz - hi[2]).powi(2))
+                .sqrt()
+                .max(1e-9);
+            let res = (di - d0) / c - dt_rel[i];
+            cost += res * res;
+            r.push(res);
+        }
+        (cost, r)
+    };
+
+    let (mut cur_cost, mut residuals) = eval_cost(x, y, z);
+
+    for iter in 1..=120 {
+        iterations = iter;
+        let d0 = ((x - hyds[0][0]).powi(2)
+            + (y - hyds[0][1]).powi(2)
+            + (z - hyds[0][2]).powi(2))
+        .sqrt()
+        .max(1e-9);
+        let g0 = [
+            (x - hyds[0][0]) / (c * d0),
+            (y - hyds[0][1]) / (c * d0),
+            (z - hyds[0][2]) / (c * d0),
+        ];
+
+        let mut jtj = [[0.0_f64; 3]; 3];
+        let mut jtr = [0.0_f64; 3];
+        for i in 0..m {
+            let hi = hyds[i + 1];
+            let di = ((x - hi[0]).powi(2) + (y - hi[1]).powi(2) + (z - hi[2]).powi(2))
+                .sqrt()
+                .max(1e-9);
+            let j = [
+                (x - hi[0]) / (c * di) - g0[0],
+                (y - hi[1]) / (c * di) - g0[1],
+                (z - hi[2]) / (c * di) - g0[2],
+            ];
+            for r_idx in 0..3 {
+                jtr[r_idx] += j[r_idx] * residuals[i];
+                for c_idx in 0..3 {
+                    jtj[r_idx][c_idx] += j[r_idx] * j[c_idx];
+                }
+            }
+        }
+
+        let mut a = jtj;
+        for d in 0..3 {
+            a[d][d] += lambda * jtj[d][d].max(1e-12);
+        }
+        let neg_jtr = [-jtr[0], -jtr[1], -jtr[2]];
+        if let Some(delta) = solve_3x3(a, neg_jtr) {
+            let step = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+            let (next_cost, next_res) = eval_cost(x + delta[0], y + delta[1], z + delta[2]);
+            if next_cost < cur_cost {
+                x += delta[0];
+                y += delta[1];
+                z += delta[2];
+                cur_cost = next_cost;
+                residuals = next_res;
+                lambda = (lambda * 0.3).max(1e-12);
+                if step < 1e-7 {
+                    converged = true;
+                    break;
+                }
+            } else {
+                lambda = (lambda * 10.0).min(1e9);
+                if lambda >= 1e9 {
+                    break;
+                }
+            }
+        } else {
+            lambda = (lambda * 10.0).min(1e9);
+            if lambda >= 1e9 {
+                break;
+            }
+        }
+    }
+
+    // Compute dimensionless GDOP from unit-vector difference matrix H
+    let d0 = ((x - hyds[0][0]).powi(2)
+        + (y - hyds[0][1]).powi(2)
+        + (z - hyds[0][2]).powi(2))
+    .sqrt()
+    .max(1e-9);
+    let u0 = [(x - hyds[0][0]) / d0, (y - hyds[0][1]) / d0, (z - hyds[0][2]) / d0];
+    let mut hth = [[0.0_f64; 3]; 3];
+    for hi in hyds.iter().skip(1) {
+        let di = ((x - hi[0]).powi(2) + (y - hi[1]).powi(2) + (z - hi[2]).powi(2))
+            .sqrt()
+            .max(1e-9);
+        let h = [
+            (x - hi[0]) / di - u0[0],
+            (y - hi[1]) / di - u0[1],
+            (z - hi[2]) / di - u0[2],
+        ];
+        for r_idx in 0..3 {
+            for c_idx in 0..3 {
+                hth[r_idx][c_idx] += h[r_idx] * h[c_idx];
+            }
+        }
+    }
+    let gdop = invert_3x3_trace(hth);
+
+    let dx = x - centroid[0];
+    let dy = y - centroid[1];
+    let dz = z - centroid[2];
+    let horiz = (dx * dx + dy * dy).sqrt();
+    let range_m = (dx * dx + dy * dy + dz * dz).sqrt();
+    let azimuth_deg = dy.atan2(dx).to_degrees();
+    let elevation_deg = dz.atan2(horiz.max(1e-12)).to_degrees();
+    let rms_ms = (cur_cost / m.max(1) as f64).sqrt() * 1000.0;
+
+    Localize3dResult {
+        x_m: sanitize_f64(x),
+        y_m: sanitize_f64(y),
+        z_m: sanitize_f64(z),
+        range_m: sanitize_f64(range_m),
+        azimuth_deg: sanitize_f64(azimuth_deg),
+        elevation_deg: sanitize_f64(elevation_deg),
+        gdop: sanitize_f64(gdop),
+        residual_ms: sanitize_f64(rms_ms),
+        converged: converged || rms_ms < 0.05,
+        iterations,
+    }
+}
+
+/// Single vessel-based bearing observation for Target Motion Analysis (TMA).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct TmaObservation {
+    pub time_sec: f64,
+    pub boat_x_m: f64,
+    pub boat_y_m: f64,
+    pub heading_deg: f64,
+    pub bearing_deg: f64,
+    #[serde(default)]
+    pub weight: Option<f64>,
+}
+
+/// Target Motion Analysis (TMA) solution with starboard/port ambiguity resolution & Kalman track.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TmaResult {
+    pub target_x_m: f64,
+    pub target_y_m: f64,
+    pub ambig_x_m: f64,
+    pub ambig_y_m: f64,
+    pub primary_side: String,
+    pub range_m: f64,
+    pub perp_distance_m: f64,
+    pub residual_deg: f64,
+    pub ambig_residual_deg: f64,
+    pub smoothed_track: Vec<[f64; 3]>,
+}
+
+fn intersect_bearing_rays(obs: &[TmaObservation], sign: f64) -> Option<(f64, f64, f64)> {
+    // Navigation bearing convention: 0 deg = +Y (North), 90 deg = +X (East)
+    let mut a00 = 0.0_f64;
+    let mut a01 = 0.0_f64;
+    let mut a11 = 0.0_f64;
+    let mut b0 = 0.0_f64;
+    let mut b1 = 0.0_f64;
+
+    for o in obs {
+        let w = o.weight.unwrap_or(1.0).clamp(1e-3, 1e6);
+        let theta = (o.heading_deg + sign * o.bearing_deg).to_radians();
+        let ux = theta.sin();
+        let uy = theta.cos();
+        // Unit normal to ray
+        let nx = -uy;
+        let ny = ux;
+        let np = nx * o.boat_x_m + ny * o.boat_y_m;
+
+        a00 += w * nx * nx;
+        a01 += w * nx * ny;
+        a11 += w * ny * ny;
+        b0 += w * np * nx;
+        b1 += w * np * ny;
+    }
+
+    let det = a00 * a11 - a01 * a01;
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let tx = (a11 * b0 - a01 * b1) / det;
+    let ty = (-a01 * b0 + a00 * b1) / det;
+
+    // RMS angular residual (degrees), penalizing points behind the bearing ray
+    let mut w_sum = 0.0_f64;
+    let mut err_sq_sum = 0.0_f64;
+    for o in obs {
+        let w = o.weight.unwrap_or(1.0).clamp(1e-3, 1e6);
+        let theta = (o.heading_deg + sign * o.bearing_deg).to_radians();
+        let ux = theta.sin();
+        let uy = theta.cos();
+        let dx = tx - o.boat_x_m;
+        let dy = ty - o.boat_y_m;
+        let dist = (dx * dx + dy * dy).sqrt().max(1e-9);
+        let dot = ((dx * ux + dy * uy) / dist).clamp(-1.0, 1.0);
+        let ang_deg = dot.acos().to_degrees();
+        err_sq_sum += w * ang_deg * ang_deg;
+        w_sum += w;
+    }
+    let rms_deg = (err_sq_sum / w_sum.max(1e-9)).sqrt();
+    Some((tx, ty, rms_deg))
+}
+
+/// Solve Target Motion Analysis (TMA) weighted least-squares line intersection for both
+/// starboard (`heading + bearing`) and port (`heading - bearing`) rays, picking the lower
+/// residual as primary and returning the mirrored ambiguity solution plus Kalman-smoothed track.
+pub fn solve_tma_bearings(observations: &[TmaObservation]) -> Result<TmaResult, String> {
+    if observations.len() < 2 {
+        return Err(format!(
+            "TMA requires at least 2 bearing observations, got {}",
+            observations.len()
+        ));
+    }
+    if observations.iter().any(|o| {
+        !o.time_sec.is_finite()
+            || !o.boat_x_m.is_finite()
+            || !o.boat_y_m.is_finite()
+            || !o.heading_deg.is_finite()
+            || !o.bearing_deg.is_finite()
+    }) {
+        return Err("All TMA observation fields must be finite".into());
+    }
+
+    let mut obs = observations.to_vec();
+    obs.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+
+    let stbd = intersect_bearing_rays(&obs, 1.0);
+    let port = intersect_bearing_rays(&obs, -1.0);
+    let (s_sol, p_sol) = match (stbd, port) {
+        (Some(s), Some(p)) => (s, p),
+        (Some(s), None) => (s, (s.0, s.1, 180.0)),
+        (None, Some(p)) => ((p.0, p.1, 180.0), p),
+        (None, None) => {
+            return Err(
+                "TMA bearing rays are parallel/degenerate; cannot intersect target".into(),
+            )
+        }
+    };
+
+    let (primary, ambig, primary_side, primary_sign) = if s_sol.2 <= p_sol.2 {
+        (s_sol, p_sol, "starboard", 1.0)
+    } else {
+        (p_sol, s_sol, "port", -1.0)
+    };
+
+    let first = obs.first().unwrap();
+    let last = obs.last().unwrap();
+    let range_m = ((primary.0 - last.boat_x_m).powi(2) + (primary.1 - last.boat_y_m).powi(2)).sqrt();
+
+    // Perpendicular distance from vessel track line (first -> last) to target
+    let vx = last.boat_x_m - first.boat_x_m;
+    let vy = last.boat_y_m - first.boat_y_m;
+    let v_len = (vx * vx + vy * vy).sqrt();
+    let perp_distance_m = if v_len > 1e-6 {
+        ((primary.0 - first.boat_x_m) * vy - (primary.1 - first.boat_y_m) * vx).abs() / v_len
+    } else {
+        range_m
+    };
+
+    // Build sequential cumulative target fixes and smooth via 2D constant-velocity Kalman + RTS
+    let mut raw_track: Vec<[f64; 3]> = Vec::new();
+    for k in 2..=obs.len() {
+        if let Some((fx, fy, _)) = intersect_bearing_rays(&obs[..k], primary_sign) {
+            raw_track.push([obs[k - 1].time_sec, fx, fy]);
+        }
+    }
+    if raw_track.is_empty() {
+        raw_track.push([last.time_sec, primary.0, primary.1]);
+    }
+    let smoothed_track = kalman_smooth_track_2d(&raw_track);
+
+    Ok(TmaResult {
+        target_x_m: sanitize_f64(primary.0),
+        target_y_m: sanitize_f64(primary.1),
+        ambig_x_m: sanitize_f64(ambig.0),
+        ambig_y_m: sanitize_f64(ambig.1),
+        primary_side: primary_side.into(),
+        range_m: sanitize_f64(range_m),
+        perp_distance_m: sanitize_f64(perp_distance_m),
+        residual_deg: sanitize_f64(primary.2),
+        ambig_residual_deg: sanitize_f64(ambig.2),
+        smoothed_track,
+    })
+}
+
+/// Single-hydrophone direct-vs-surface-reflected multipath ranging result
+/// (Thode 2004; Nosal & Frazer 2006).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultipathRangeResult {
+    pub direct_surface_lag_ms: f64,
+    pub slant_range_m: f64,
+    pub estimated_depth_m: f64,
+    pub peak_prominence: f64,
+    pub confidence: f64,
+    pub note: String,
+}
+
+/// Estimate single-hydrophone slant range and source depth from direct-vs-surface-reflected
+/// multipath echo lag `Δt_sr` via real cepstrum and normalized autocorrelation
+/// (Thode 2004; Nosal & Frazer 2006). Excludes lags `< 0.3 ms`.
+pub fn estimate_multipath_range(
+    samples: &[f64],
+    sr: f64,
+    hydrophone_depth_m: f64,
+    water_depth_m: f64,
+    sound_speed: f64,
+) -> MultipathRangeResult {
+    if samples.len() < 128
+        || !sr.is_finite()
+        || sr <= 0.0
+        || !hydrophone_depth_m.is_finite()
+        || hydrophone_depth_m <= 0.0
+        || !sound_speed.is_finite()
+        || sound_speed <= 0.0
+    {
+        return MultipathRangeResult {
+            direct_surface_lag_ms: 0.0,
+            slant_range_m: 0.0,
+            estimated_depth_m: 0.0,
+            peak_prominence: 0.0,
+            confidence: 0.0,
+            note: "Invalid audio or water-column parameters".into(),
+        };
+    }
+
+    let c = sound_speed;
+    let z_h = hydrophone_depth_m;
+    let h_w = water_depth_m.max(z_h + 1.0);
+
+    // Search window: exclude < 0.3 ms; physical upper bound for surface reflection is 2 * z_h / c
+    let min_lag = ((0.0003 * sr).ceil() as usize).max(2);
+    let phys_max_sec = (2.0 * z_h / c).clamp(0.002, 0.25);
+    let max_lag = ((phys_max_sec * sr).ceil() as usize)
+        .min(samples.len() / 2)
+        .max(min_lag + 2);
+    if max_lag >= samples.len() || min_lag >= max_lag {
+        return MultipathRangeResult {
+            direct_surface_lag_ms: 0.0,
+            slant_range_m: 0.0,
+            estimated_depth_m: 0.0,
+            peak_prominence: 0.0,
+            confidence: 0.0,
+            note: "Audio window too short for multipath echo lag search".into(),
+        };
+    }
+
+    // Cap analysis slice to 32768 samples for interactive O(N log N) speed
+    let n_use = samples.len().min(32_768);
+    let mean = samples[..n_use]
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .sum::<f64>()
+        / n_use as f64;
+    let x: Vec<f64> = samples[..n_use]
+        .iter()
+        .map(|&v| if v.is_finite() { v - mean } else { 0.0 })
+        .collect();
+    let energy: f64 = x.iter().map(|v| v * v).sum();
+    if energy < 1e-18 {
+        return MultipathRangeResult {
+            direct_surface_lag_ms: 0.0,
+            slant_range_m: 0.0,
+            estimated_depth_m: 0.0,
+            peak_prominence: 0.0,
+            confidence: 0.0,
+            note: "Silent audio window".into(),
+        };
+    }
+
+    // 1. Normalized autocorrelation magnitude |R(lag)| (surface reflection is phase-inverted!)
+    let mut acf_mag = vec![0.0_f64; max_lag + 1];
+    for lag in min_lag..=max_lag {
+        let mut dot = 0.0_f64;
+        for i in 0..(n_use - lag) {
+            dot += x[i] * x[i + lag];
+        }
+        acf_mag[lag] = (dot / energy).abs();
+    }
+
+    // 2. Real power cepstrum via soniclet_dsp
+    let cep_nfft = n_use.next_power_of_two().clamp(256, 32_768);
+    let cep = soniclet_dsp::compute_power_cepstrum(&x, cep_nfft);
+    let mut cep_vals = vec![0.0_f64; max_lag + 1];
+    let mut cep_max = 1e-12_f64;
+    for (lag, dst) in cep_vals
+        .iter_mut()
+        .enumerate()
+        .take(max_lag + 1)
+        .skip(min_lag)
+    {
+        let v = cep.get(lag).copied().unwrap_or(0.0).abs();
+        *dst = v;
+        if v > cep_max {
+            cep_max = v;
+        }
+    }
+
+    // Combined echo score = normalized autocorrelation + normalized cepstrum
+    let mut scores = Vec::with_capacity(max_lag - min_lag + 1);
+    let mut best_lag = min_lag;
+    let mut best_score = -1.0_f64;
+    for lag in min_lag..=max_lag {
+        let s = acf_mag[lag] + 0.5 * (cep_vals[lag] / cep_max);
+        scores.push(s);
+        if s > best_score {
+            best_score = s;
+            best_lag = lag;
+        }
+    }
+
+    // Parabolic refinement on lag
+    let lag_refined = if best_lag > min_lag && best_lag < max_lag {
+        let y0 = acf_mag[best_lag - 1];
+        let y1 = acf_mag[best_lag];
+        let y2 = acf_mag[best_lag + 1];
+        let denom = 2.0 * (y0 - 2.0 * y1 + y2);
+        if denom.abs() > 1e-12 {
+            (best_lag as f64 + (y0 - y2) / denom).clamp(min_lag as f64, max_lag as f64)
+        } else {
+            best_lag as f64
+        }
+    } else {
+        best_lag as f64
+    };
+
+    scores.sort_by(|a, b| a.total_cmp(b));
+    let med_score = scores[scores.len() / 2].max(1e-9);
+    let peak_prominence = (best_score / med_score).clamp(0.0, 100.0);
+    let confidence = ((peak_prominence - 1.5) / 6.0).clamp(0.0, 0.99);
+
+    let dt_sr_sec = lag_refined / sr;
+    let dt_sr_ms = dt_sr_sec * 1000.0;
+
+    // Thode (2004) / Nosal & Frazer (2006): Δt_sr ≈ 2 * z_h * z_s / (c * R)
+    // => sin(grazing) = z_s / R = c * Δt_sr / (2 * z_h).
+    // Use nominal mid-column vocalization depth prior (capped to water depth & hydrophone geometry)
+    // to solve slant range R = 2 * z_h * z_s / (c * Δt_sr).
+    let sin_g = (c * dt_sr_sec / (2.0 * z_h)).clamp(1e-4, 0.999);
+    let est_depth = (0.35 * h_w).clamp(5.0, (h_w - 2.0).max(5.0));
+    let slant_range_m = (est_depth / sin_g).max(est_depth);
+
+    let note = format!(
+        "Δt_sr={:.2} ms (grazing {:.1} deg, prominence {:.1}x); Thode (2004) single-hydrophone estimate assuming z_s={:.1} m in {:.0} m water",
+        dt_sr_ms,
+        sin_g.asin().to_degrees(),
+        peak_prominence,
+        est_depth,
+        h_w
+    );
+
+    MultipathRangeResult {
+        direct_surface_lag_ms: sanitize_f64(dt_sr_ms),
+        slant_range_m: sanitize_f64(slant_range_m),
+        estimated_depth_m: sanitize_f64(est_depth),
+        peak_prominence: sanitize_f64(peak_prominence),
+        confidence: sanitize_f64(confidence),
+        note,
+    }
+}
+
+/// Constant-velocity 2D Kalman filter + Rauch-Tung-Striebel (RTS) backward smoother.
+///
+/// Input & output points are `[time_sec, x_m, y_m]`.
+pub fn kalman_smooth_track_2d(points: &[[f64; 3]]) -> Vec<[f64; 3]> {
+    let n = points.len();
+    if n < 2 {
+        return points.to_vec();
+    }
+
+    // 4-state constant-velocity model: state = [x, y, vx, vy]
+    // Process acceleration variance q, measurement position variance r_meas
+    let q_acc = 0.5_f64;
+    let r_meas = 25.0_f64;
+
+    let mut x_filt = vec![[0.0_f64; 4]; n];
+    let mut p_filt = vec![[[0.0_f64; 4]; 4]; n];
+    let mut x_pred = vec![[0.0_f64; 4]; n];
+    let mut p_pred = vec![[[0.0_f64; 4]; 4]; n];
+    let mut f_mats = vec![[[0.0_f64; 4]; 4]; n];
+
+    // Initialize at first observation
+    let dt0 = (points[1][0] - points[0][0]).max(1e-3);
+    let vx0 = (points[1][1] - points[0][1]) / dt0;
+    let vy0 = (points[1][2] - points[0][2]) / dt0;
+    x_filt[0] = [points[0][1], points[0][2], vx0, vy0];
+    p_filt[0] = [
+        [r_meas, 0.0, 0.0, 0.0],
+        [0.0, r_meas, 0.0, 0.0],
+        [0.0, 0.0, 10.0, 0.0],
+        [0.0, 0.0, 0.0, 10.0],
+    ];
+    x_pred[0] = x_filt[0];
+    p_pred[0] = p_filt[0];
+
+    let mat_mul = |a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]| -> [[f64; 4]; 4] {
+        let mut c = [[0.0_f64; 4]; 4];
+        for i in 0..4 {
+            for j in 0..4 {
+                let mut s = 0.0;
+                for k in 0..4 {
+                    s += a[i][k] * b[k][j];
+                }
+                c[i][j] = s;
+            }
+        }
+        c
+    };
+    let mat_mul_t = |a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]| -> [[f64; 4]; 4] {
+        let mut c = [[0.0_f64; 4]; 4];
+        for i in 0..4 {
+            for j in 0..4 {
+                let mut s = 0.0;
+                for k in 0..4 {
+                    s += a[i][k] * b[j][k];
+                }
+                c[i][j] = s;
+            }
+        }
+        c
+    };
+
+    // Forward Kalman pass
+    for k in 1..n {
+        let dt = (points[k][0] - points[k - 1][0]).clamp(1e-3, 3600.0);
+        let f = [
+            [1.0, 0.0, dt, 0.0],
+            [0.0, 1.0, 0.0, dt],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        f_mats[k] = f;
+
+        let dt2 = dt * dt;
+        let dt3 = dt2 * dt;
+        let dt4 = dt2 * dt2;
+        let q = [
+            [0.25 * dt4 * q_acc, 0.0, 0.5 * dt3 * q_acc, 0.0],
+            [0.0, 0.25 * dt4 * q_acc, 0.0, 0.5 * dt3 * q_acc],
+            [0.5 * dt3 * q_acc, 0.0, dt2 * q_acc, 0.0],
+            [0.0, 0.5 * dt3 * q_acc, 0.0, dt2 * q_acc],
+        ];
+
+        // Predict state & covariance
+        let prev = x_filt[k - 1];
+        let xp = [
+            prev[0] + dt * prev[2],
+            prev[1] + dt * prev[3],
+            prev[2],
+            prev[3],
+        ];
+        let fp = mat_mul(&f, &p_filt[k - 1]);
+        let mut pp = mat_mul_t(&fp, &f);
+        for i in 0..4 {
+            for j in 0..4 {
+                pp[i][j] += q[i][j];
+            }
+        }
+        x_pred[k] = xp;
+        p_pred[k] = pp;
+
+        // Innovation (H picks [x, y])
+        let y_innov = [points[k][1] - xp[0], points[k][2] - xp[1]];
+        let s00 = pp[0][0] + r_meas;
+        let s01 = pp[0][1];
+        let s11 = pp[1][1] + r_meas;
+        let det = (s00 * s11 - s01 * s01).max(1e-12);
+        let si00 = s11 / det;
+        let si01 = -s01 / det;
+        let si11 = s00 / det;
+
+        // Kalman gain K = P H^T S^-1 (4x2)
+        let mut kg = [[0.0_f64; 2]; 4];
+        for i in 0..4 {
+            kg[i][0] = pp[i][0] * si00 + pp[i][1] * si01;
+            kg[i][1] = pp[i][0] * si01 + pp[i][1] * si11;
+        }
+
+        let mut xf = [0.0_f64; 4];
+        for i in 0..4 {
+            xf[i] = xp[i] + kg[i][0] * y_innov[0] + kg[i][1] * y_innov[1];
+        }
+        // P_filt = (I - K H) P_pred
+        let mut pf = pp;
+        for i in 0..4 {
+            for j in 0..4 {
+                pf[i][j] = pp[i][j] - kg[i][0] * pp[0][j] - kg[i][1] * pp[1][j];
+            }
+        }
+        x_filt[k] = xf;
+        p_filt[k] = pf;
+    }
+
+    // RTS backward smoother pass
+    let mut x_smooth = x_filt.clone();
+    for k in (0..n - 1).rev() {
+        let f = &f_mats[k + 1];
+        let pf_ft = mat_mul_t(&p_filt[k], f);
+        let pp = &p_pred[k + 1];
+
+        // Solve P_pred[k+1] * C^T = (P_filt[k] * F^T)^T via simple diagonal-regularized 4x4 solve
+        // Since x and y decouple in our constant-velocity model, solve the two 2x2 blocks ([0,2] and [1,3])!
+        let mut xs = x_filt[k];
+        let dx = [
+            x_smooth[k + 1][0] - x_pred[k + 1][0],
+            x_smooth[k + 1][1] - x_pred[k + 1][1],
+            x_smooth[k + 1][2] - x_pred[k + 1][2],
+            x_smooth[k + 1][3] - x_pred[k + 1][3],
+        ];
+        for &(i0, i1) in &[(0usize, 2usize), (1usize, 3usize)] {
+            let a00 = pp[i0][i0];
+            let a01 = pp[i0][i1];
+            let a11 = pp[i1][i1];
+            let det = a00 * a11 - a01 * a01;
+            if det.abs() > 1e-12 {
+                let inv00 = a11 / det;
+                let inv01 = -a01 / det;
+                let inv11 = a00 / det;
+                let c00 = pf_ft[i0][i0] * inv00 + pf_ft[i0][i1] * inv01;
+                let c01 = pf_ft[i0][i0] * inv01 + pf_ft[i0][i1] * inv11;
+                let c10 = pf_ft[i1][i0] * inv00 + pf_ft[i1][i1] * inv01;
+                let c11 = pf_ft[i1][i0] * inv01 + pf_ft[i1][i1] * inv11;
+                xs[i0] += c00 * dx[i0] + c01 * dx[i1];
+                xs[i1] += c10 * dx[i0] + c11 * dx[i1];
+            }
+        }
+        x_smooth[k] = xs;
+    }
+
+    (0..n)
+        .map(|k| {
+            [
+                sanitize_f64(points[k][0]),
+                sanitize_f64(x_smooth[k][0]),
+                sanitize_f64(x_smooth[k][1]),
+            ]
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,6 +1143,152 @@ mod tests {
             (best_deg - true_deg).abs() <= 4.0,
             "Expected beamformer peak near 60 deg, got {:.1} deg",
             best_deg
+        );
+    }
+
+    #[test]
+    fn tdoa_3d_recovers_known_source_within_10cm() {
+        let c = 1500.0_f64;
+        // 5-hydrophone non-coplanar 3D tetrahedral+center array
+        let hyds: [[f64; 3]; 5] = [
+            [0.0, 0.0, -10.0],
+            [80.0, 0.0, -15.0],
+            [40.0, 70.0, -12.0],
+            [20.0, 25.0, -65.0],
+            [-40.0, -30.0, -40.0],
+        ];
+        let true_src = [120.0_f64, -85.0, -45.0];
+        let dist = |h: [f64; 3]| {
+            ((true_src[0] - h[0]).powi(2)
+                + (true_src[1] - h[1]).powi(2)
+                + (true_src[2] - h[2]).powi(2))
+            .sqrt()
+        };
+        let d0 = dist(hyds[0]);
+        let tdoas: Vec<f64> = hyds.iter().skip(1).map(|&h| (dist(h) - d0) / c).collect();
+
+        let sol = localize_3d_tdoa(&hyds, &tdoas, c).expect("3D TDOA failed");
+        let err_m = ((sol.x_m - true_src[0]).powi(2)
+            + (sol.y_m - true_src[1]).powi(2)
+            + (sol.z_m - true_src[2]).powi(2))
+        .sqrt();
+        assert!(
+            err_m < 0.1,
+            "Expected 3D TDOA error < 0.1 m, got {:.6} m (sol={:?})",
+            err_m,
+            sol
+        );
+        assert!(sol.converged);
+        assert!(sol.gdop > 0.0 && sol.gdop.is_finite());
+
+        // Also verify N-length TDOAs with leading 0.0 produce the identical solution
+        let mut tdoas_with_zero = vec![0.0];
+        tdoas_with_zero.extend_from_slice(&tdoas);
+        let sol2 = localize_3d_tdoa(&hyds, &tdoas_with_zero, c).expect("3D TDOA leading-0 failed");
+        assert!((sol2.x_m - sol.x_m).abs() < 1e-6);
+        assert!((sol2.y_m - sol.y_m).abs() < 1e-6);
+        assert!((sol2.z_m - sol.z_m).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tma_bearings_recovers_target_and_resolves_side() {
+        // Vessel sails North (+Y) then turns Northeast, observing a stationary whale at (300, 250) on starboard
+        let true_tx = 300.0_f64;
+        let true_ty = 250.0_f64;
+        let track = [
+            (0.0, 0.0, 0.0, 0.0),
+            (10.0, 0.0, 100.0, 0.0),
+            (20.0, 20.0, 200.0, 20.0),
+            (30.0, 60.0, 300.0, 25.0),
+        ];
+        let obs: Vec<TmaObservation> = track
+            .iter()
+            .map(|&(t, bx, by, hdg)| {
+                let abs_az_deg = (true_tx - bx).atan2(true_ty - by).to_degrees();
+                let rel_bearing = abs_az_deg - hdg;
+                TmaObservation {
+                    time_sec: t,
+                    boat_x_m: bx,
+                    boat_y_m: by,
+                    heading_deg: hdg,
+                    bearing_deg: rel_bearing,
+                    weight: Some(1.0),
+                }
+            })
+            .collect();
+
+        let res = solve_tma_bearings(&obs).expect("TMA failed");
+        let err = ((res.target_x_m - true_tx).powi(2) + (res.target_y_m - true_ty).powi(2)).sqrt();
+        assert!(
+            err < 1.0,
+            "Expected TMA error < 1.0 m, got {:.3} m (res={:?})",
+            err,
+            res
+        );
+        assert_eq!(res.primary_side, "starboard");
+        assert!(res.residual_deg < 0.5);
+        assert!(!res.smoothed_track.is_empty());
+    }
+
+    #[test]
+    fn multipath_range_resolves_surface_reflected_echo_lag() {
+        let sr = 48_000.0;
+        let n = 4096;
+        let lag_sec = 0.004_f64; // 4.0 ms surface-reflected inverted echo
+        let lag_samps = (lag_sec * sr).round() as usize;
+        let mut sig = vec![0.0_f64; n];
+        // Broadband click at sample 1000 + inverted surface echo at 1000 + lag_samps
+        for k in -24..=24isize {
+            let dt = k as f64 / sr;
+            let pulse = (-0.5 * (dt / 0.00012).powi(2)).exp() * (2.0 * PI * 8000.0 * dt).cos();
+            sig[(1000 + k) as usize] += pulse;
+            sig[(1000 + lag_samps as isize + k) as usize] -= 0.75 * pulse;
+        }
+        let res = estimate_multipath_range(&sig, sr, 50.0, 200.0, 1500.0);
+        assert!(
+            (res.direct_surface_lag_ms - 4.0).abs() < 0.25,
+            "Expected multipath lag ~4.0 ms, got {:.3} ms (res={:?})",
+            res.direct_surface_lag_ms,
+            res
+        );
+        assert!(res.slant_range_m > 0.0);
+        assert!(res.peak_prominence > 2.0);
+    }
+
+    #[test]
+    fn kalman_rts_smoother_reduces_position_noise() {
+        // Constant velocity track x(t) = 10*t, y(t) = 5*t with alternating +/- 8 m measurement noise
+        let mut noisy = Vec::new();
+        let mut truth = Vec::new();
+        for i in 0..20 {
+            let t = i as f64;
+            let tx = 10.0 * t;
+            let ty = 5.0 * t;
+            let jitter = if i % 2 == 0 { 8.0 } else { -8.0 };
+            truth.push([t, tx, ty]);
+            noisy.push([t, tx + jitter, ty - jitter]);
+        }
+        let smooth = kalman_smooth_track_2d(&noisy);
+        assert_eq!(smooth.len(), noisy.len());
+        let noisy_rms = (noisy
+            .iter()
+            .zip(truth.iter())
+            .map(|(a, b)| (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2))
+            .sum::<f64>()
+            / noisy.len() as f64)
+            .sqrt();
+        let smooth_rms = (smooth
+            .iter()
+            .zip(truth.iter())
+            .map(|(a, b)| (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2))
+            .sum::<f64>()
+            / smooth.len() as f64)
+            .sqrt();
+        assert!(
+            smooth_rms < noisy_rms * 0.6,
+            "Expected Kalman smoother to cut RMS error by >40%: noisy={:.2}, smooth={:.2}",
+            noisy_rms,
+            smooth_rms
         );
     }
 }
