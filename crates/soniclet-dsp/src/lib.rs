@@ -2,6 +2,7 @@ pub mod denoise;
 pub mod filter;
 pub mod hpss;
 pub mod metrics;
+pub mod pcen;
 pub mod pitch;
 pub mod sonar;
 pub mod soundscape;
@@ -19,6 +20,7 @@ pub use metrics::{
     compute_decidecade_bands, compute_ecoacoustic_indices, compute_selection_metrics,
     DecidecadeBand, EcoacousticIndices, PfcMetrics, SelectionMetrics,
 };
+pub use pcen::{compute_pcen_matrix, compute_pcen_spectrogram, PcenConfig, PcenSpectrogramResult};
 pub use pitch::{
     analyze_traced_contour, compute_pitch_contour, PitchContourResult, TracedContourAnalysis,
 };

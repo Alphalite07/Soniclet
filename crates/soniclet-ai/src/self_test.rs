@@ -340,7 +340,8 @@ fn check_6_stereo_tdoa_bearing() -> SelfTestCheckResult {
     let spacing_m = 1.5;
     let c_mps = 1500.0;
     let target_deg = 60.0;
-    // tau = (spacing / c) * cos(60 deg) = 0.001 * 0.5 = 0.0005 s = 50 samples
+    // Plane wave from +x 60 deg: reaches sensor 1 (x = +1.5 m) BEFORE sensor 0 (x = 0)
+    // tau = t1 - t0 = -(spacing / c) * cos(60 deg) = -0.0005 s = -50 samples
     let delay_samples = 50usize;
     let mut ch0 = vec![0.0_f64; 1024];
     let mut ch1 = vec![0.0_f64; 1024];
@@ -348,8 +349,8 @@ fn check_6_stereo_tdoa_bearing() -> SelfTestCheckResult {
         let t_ms = d as f64 / 100.0;
         let env = (-0.5 * (t_ms / 0.12).powi(2)).exp();
         let val = env * (2.0 * PI * (28.0 * t_ms + 12.0 * t_ms * t_ms)).cos();
-        ch0[(450 + d) as usize] = val;
-        ch1[(450 + delay_samples as i32 + d) as usize] = val;
+        ch0[(450 + delay_samples as i32 + d) as usize] = val;
+        ch1[(450 + d) as usize] = val;
     }
 
     let (measured, passed, detail) =

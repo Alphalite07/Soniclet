@@ -338,6 +338,7 @@ mod scan_tests {
                 window_sec: 1.0,
                 sample_rate: 16_000,
             },
+            output_kind: crate::manifest::ModelOutputKind::ClassificationLogits1D,
             apply_sigmoid: false,
             default_threshold: 0.5,
             description: String::new(),

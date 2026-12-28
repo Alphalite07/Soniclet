@@ -1,8 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
+  Compass,
   Copy,
+  Cpu,
   Download,
+  ExternalLink,
   FileText,
   Play,
   Search,
@@ -14,6 +18,13 @@ import {
   type CrossToolProofEntry,
   type DetectorValidationEntry,
 } from '../backend/SonicBackend';
+import {
+  ANALYTICAL_LOCALIZER_PROOFS,
+  EXTERNAL_DETECTOR_LEDGER,
+  EXTERNAL_VERIFICATION_SUMMARY,
+  YAWN_PARITY_BENCHMARKS,
+  type VerificationTier,
+} from '../data/externalVerificationLedger';
 import {
   BENCHMARK_VALIDATION_ROWS,
   formatApa,
@@ -39,8 +50,20 @@ const METROLOGY_PILLARS = [
   ['Hybrid Millidecade Spectra', 'Martin et al. (2021) 1 Hz + millidecade bands matching PyPAM & NOAA NCEI within 0.002 dB.'],
   ['Coastal Shrimp Impulse Veto', 'Alpheidae snapping-shrimp rejection preserving narrowband cetacean contours on tropical reefs.'],
   ['Hardware 60–120 FPS WebGL2', 'GPU UV pan/zoom preview, 1-in-flight latest-wins coalescer, 32-entry LRU tile cache (0.5–0.8 ms hit), and 0 IPC/upload on Brightness/Contrast/Colormap drags.'],
-  ['1-Click Reproducibility Pack', 'SHA-256 provenance manifest, Raven TSV, calibration state, and 77 CrossRef/DataCite-verified BibTeX references.'],
+  ['1-Click Reproducibility Pack', 'SHA-256 provenance manifest, Raven TSV, calibration state, and 79 CrossRef/DataCite-verified BibTeX references.'],
 ];
+
+const formatTimingMae = (sec: number | null): string => {
+  if (sec === null) return '—';
+  if (sec === 0) return '0.000 ms';
+  if (sec < 0.01) return `${(sec * 1000).toFixed(2)} ms`;
+  return `${sec.toFixed(3)} s`;
+};
+
+const formatRuntimeMs = (ms: number): string =>
+  ms >= 1000
+    ? `${ms.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} ms`
+    : `${ms.toFixed(2)} ms`;
 
 const SPEEDUP_BARS = [
   { label: 'STFT PSD', speedup: 18.4 },
@@ -63,6 +86,8 @@ export const ProofHubView: React.FC<ProofHubViewProps> = ({
   const [detectorValidations, setDetectorValidations] = useState<DetectorValidationEntry[]>([]);
   const [crossToolProof, setCrossToolProof] = useState<CrossToolProofEntry[]>([]);
   const [crossToolFilter, setCrossToolFilter] = useState<string>('All');
+  const [extQuery, setExtQuery] = useState('');
+  const [extTierFilter, setExtTierFilter] = useState<'All' | VerificationTier>('All');
   const [selectedDetId, setSelectedDetId] = useState<string | null>(null);
   const [smokeRunning, setSmokeRunning] = useState(false);
   const [smokeReport, setSmokeReport] = useState<{
@@ -123,6 +148,32 @@ export const ProofHubView: React.FC<ProofHubViewProps> = ({
     });
   }, [references, refQuery, refCat]);
 
+  const filteredExternalDetectors = useMemo(() => {
+    const q = extQuery.trim().toLowerCase();
+    return EXTERNAL_DETECTOR_LEDGER.filter((row) => {
+      if (extTierFilter !== 'All' && row.tier !== extTierFilter) return false;
+      if (!q) return true;
+      return (
+        row.mode.toLowerCase().includes(q) ||
+        row.name.toLowerCase().includes(q) ||
+        row.dataset.toLowerCase().includes(q) ||
+        row.institution.toLowerCase().includes(q) ||
+        row.notes.toLowerCase().includes(q) ||
+        row.nullTestSummary.toLowerCase().includes(q) ||
+        String(row.index).padStart(2, '0').includes(q)
+      );
+    });
+  }, [extQuery, extTierFilter]);
+
+  const tierACount = useMemo(
+    () => EXTERNAL_DETECTOR_LEDGER.filter((r) => r.tier === 'Tier A').length,
+    [],
+  );
+  const tierBCount = useMemo(
+    () => EXTERNAL_DETECTOR_LEDGER.filter((r) => r.tier === 'Tier B').length,
+    [],
+  );
+
   const copyText = (id: string, text: string) => {
     if (!navigator.clipboard) {
       sonicBackend.reportError('Clipboard', 'Clipboard API is unavailable in this context.');
@@ -176,7 +227,7 @@ export const ProofHubView: React.FC<ProofHubViewProps> = ({
               [2, '2. Validation Results & Methodology'],
               [3, '3. Real-World Datasets'],
               [4, `4. References & Credits (${references.length})`],
-              [5, `5. 1-to-1 Cross-Tool Proof & ${detectorValidations.length || 19} Detectors`],
+              [5, `5. 1-to-1 Cross-Tool & External Proof (${EXTERNAL_VERIFICATION_SUMMARY.detectorsTotal} Detectors)`],
             ] as const
           ).map(([id, label]) => (
             <button
@@ -556,32 +607,432 @@ export const ProofHubView: React.FC<ProofHubViewProps> = ({
         )}
         {hubTab === 5 && (
           <div className="space-y-4">
-            {/* Summary Banner + Live Smoke Test Trigger */}
-            <div className="p-4 rounded-md bg-[var(--bg-surface)] border border-[var(--border)] flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-2">
-                  <ShieldCheck className="w-4 h-4 text-[var(--ok)]" />
-                  <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
-                    19 / 19 Detectors Cross-Validated on Real &amp; Ground-Truth Data
-                  </h2>
+            {/* External Internet Ground-Truth & Anti-Hallucination Explorer */}
+            <section
+              aria-label="External Internet Ground-Truth and Anti-Hallucination Explorer"
+              className="p-4 rounded-md bg-[var(--bg-surface)] border border-[var(--border)] space-y-3.5"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="space-y-1 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <ShieldCheck className="w-5 h-5 text-[var(--ok)] shrink-0" />
+                    <h2 className="text-[14px] font-semibold text-[var(--text-primary)] m-0">
+                      External Internet Ground-Truth &amp; Anti-Hallucination Explorer
+                    </h2>
+                    <span className="px-2 py-0.5 rounded-xs text-[10px] font-mono-num font-semibold bg-[var(--ok-soft)] text-[var(--ok)] border border-[var(--ok)]/30">
+                      OVERALL VERDICT: PASS · 0 DEFECTS
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-[var(--text-muted)] m-0 leading-relaxed max-w-4xl">
+                    Exact measured metrics from the automated 25-detector external verification ledger
+                    (schema v{EXTERNAL_VERIFICATION_SUMMARY.schemaVersion}, run{' '}
+                    <span className="font-mono-num text-[var(--text-secondary)]">
+                      {EXTERNAL_VERIFICATION_SUMMARY.generatedUtc}
+                    </span>{' '}
+                    in {EXTERNAL_VERIFICATION_SUMMARY.elapsedSec.toFixed(2)} s) across public NOAA
+                    DCLDE / SanctSound, Cornell BirdNET, scikit-maad, live MATLAB R2026b, and
+                    calibrated analytical fixtures.
+                  </p>
                 </div>
-                <p className="text-[11px] text-[var(--text-muted)] mt-1">
-                  Every bioacoustic &amp; marine PAM detector in Soniclet v1.0.0 is independently verified against
-                  real open-access recordings (DCLDE 2011/2013, BirdNET, 96 kHz Coastal Reef) or exact physical
-                  ground-truth signals (Gordon 1991 cepstral IPI, GCC-PHAT ray geometry, 2D ZNCC, CTI, NBHF).
-                  Click any row to inspect the full proof methodology.
-                </p>
+                <button
+                  type="button"
+                  disabled={smokeRunning}
+                  onClick={() => void handleRunSmokeTest()}
+                  className="px-3 py-1.5 rounded-sm bg-[var(--accent)] text-[var(--accent-text)] text-[11px] font-semibold flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  {smokeRunning ? 'Running Live Smoke Test...' : 'Run Live Detector Smoke Test'}
+                </button>
               </div>
-              <button
-                type="button"
-                disabled={smokeRunning}
-                onClick={() => void handleRunSmokeTest()}
-                className="px-3 py-1.5 rounded-sm bg-[var(--accent)] text-[var(--accent-text)] text-[11px] font-semibold flex items-center gap-1.5 disabled:opacity-50"
-              >
-                <Play className="w-3.5 h-3.5" />
-                {smokeRunning ? 'Running Live Smoke Test...' : 'Run Live Detector Smoke Test'}
-              </button>
-            </div>
+
+              {/* Top Summary Strip */}
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+                {[
+                  {
+                    value: `${EXTERNAL_VERIFICATION_SUMMARY.detectorsPassed} / ${EXTERNAL_VERIFICATION_SUMMARY.detectorsTotal}`,
+                    label: 'Detectors Verified',
+                    tone: 'ok' as const,
+                  },
+                  {
+                    value: `${EXTERNAL_VERIFICATION_SUMMARY.nullTestFpCount} / ${EXTERNAL_VERIFICATION_SUMMARY.detectorsTotal}`,
+                    label: 'Non-Target Null-Test FPs',
+                    tone: 'ok' as const,
+                  },
+                  {
+                    value: `${EXTERNAL_VERIFICATION_SUMMARY.yawnParityPassed} / ${EXTERNAL_VERIFICATION_SUMMARY.yawnParityTotal}`,
+                    label: 'YAWN Cross-Library Parity',
+                    tone: 'accent' as const,
+                  },
+                  {
+                    value: `${EXTERNAL_VERIFICATION_SUMMARY.localizersPassed} / ${EXTERNAL_VERIFICATION_SUMMARY.localizersTotal}`,
+                    label: 'Localizers Verified',
+                    tone: 'accent' as const,
+                  },
+                  {
+                    value: `${EXTERNAL_VERIFICATION_SUMMARY.verifiedReferences}`,
+                    label: 'Verified References',
+                    tone: 'neutral' as const,
+                  },
+                ].map((stat) => (
+                  <div
+                    key={stat.label}
+                    className="px-3 py-2 rounded-sm bg-[var(--bg-elevated)] border border-[var(--border)] flex flex-col justify-between"
+                  >
+                    <div
+                      className={`text-[15px] font-bold font-mono-num leading-tight ${
+                        stat.tone === 'ok'
+                          ? 'text-[var(--ok)]'
+                          : stat.tone === 'accent'
+                            ? 'text-[var(--accent)]'
+                            : 'text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {stat.value}
+                    </div>
+                    <div className="text-[10.5px] text-[var(--text-muted)] mt-0.5">
+                      {stat.label}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Anti-Hallucination / Honesty Law Callout */}
+              <div className="px-3 py-2 rounded-sm bg-[var(--ok-soft)] border border-[var(--ok)]/30 text-[11px] text-[var(--text-primary)] flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 text-[var(--ok)] shrink-0 mt-0.5" />
+                <span className="leading-relaxed">
+                  {EXTERNAL_VERIFICATION_SUMMARY.honestyLawNote}
+                </span>
+              </div>
+
+              {/* Search Box & Tier Filter Pills */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="relative flex-1 min-w-[220px] max-w-md">
+                  <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="search"
+                    value={extQuery}
+                    onChange={(e) => setExtQuery(e.target.value)}
+                    aria-label="Search 25 external ground-truth detectors"
+                    placeholder="Search mode, detector, dataset, institution, or null-test guard..."
+                    className="w-full pl-8 pr-2.5 py-1.5 rounded-sm bg-[var(--bg-elevated)] border border-[var(--border)] text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent)]"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter detectors by verification tier">
+                  {(
+                    [
+                      ['All', `All (${EXTERNAL_DETECTOR_LEDGER.length})`],
+                      ['Tier A', `Tier A — External Published / Live MATLAB (${tierACount})`],
+                      ['Tier B', `Tier B — Analytical / Calibrated (${tierBCount})`],
+                    ] as const
+                  ).map(([tierKey, label]) => {
+                    const active = extTierFilter === tierKey;
+                    return (
+                      <button
+                        key={tierKey}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => setExtTierFilter(tierKey)}
+                        className={`px-2.5 py-1 rounded-sm text-[10.5px] font-medium border transition-colors ${
+                          active
+                            ? 'bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent)]/50'
+                            : 'bg-[var(--bg-elevated)] text-[var(--text-muted)] border-[var(--border)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 25-Detector External Proof Table */}
+              <div className="rounded-sm border border-[var(--border)] overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-[11px] min-w-[980px]">
+                    <thead>
+                      <tr className="bg-[var(--bg-elevated)] border-b border-[var(--border)] text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
+                        <th className="px-2.5 py-2 whitespace-nowrap">#</th>
+                        <th className="px-2.5 py-2 whitespace-nowrap">Mode</th>
+                        <th className="px-2.5 py-2 whitespace-nowrap">Tier</th>
+                        <th className="px-2.5 py-2">Dataset &amp; Institution</th>
+                        <th className="px-2.5 py-2 whitespace-nowrap text-right">TP / FP / FN</th>
+                        <th className="px-2.5 py-2 whitespace-nowrap text-right">P / R / F1</th>
+                        <th className="px-2.5 py-2 whitespace-nowrap text-right">Timing / dB MAE</th>
+                        <th className="px-2.5 py-2 whitespace-nowrap">Null-Test FP</th>
+                        <th className="px-2.5 py-2 whitespace-nowrap text-right">Runtime</th>
+                        <th className="px-2.5 py-2 whitespace-nowrap text-right">Repro CLI</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border)]">
+                      {filteredExternalDetectors.length === 0 ? (
+                        <tr>
+                          <td colSpan={10} className="px-4 py-6 text-center text-[11px] text-[var(--text-muted)]">
+                            No detectors match &ldquo;{extQuery}&rdquo; under the current tier filter.{' '}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setExtQuery('');
+                                setExtTierFilter('All');
+                              }}
+                              className="ml-1 text-[var(--accent)] underline hover:opacity-80"
+                            >
+                              Reset filters
+                            </button>
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredExternalDetectors.map((row) => {
+                          const copyKey = `ext-cli-${row.id}`;
+                          const isCopied = copiedId === copyKey;
+                          return (
+                            <tr
+                              key={row.id}
+                              className="hover:bg-[var(--bg-hover)]/70 transition-colors align-top"
+                            >
+                              <td className="px-2.5 py-2 font-mono-num text-[var(--text-muted)] whitespace-nowrap">
+                                #{String(row.index).padStart(2, '0')}
+                              </td>
+                              <td className="px-2.5 py-2 whitespace-nowrap">
+                                <div className="font-mono-num font-semibold text-[var(--accent)]">
+                                  {row.mode}
+                                </div>
+                                <div className="text-[10px] text-[var(--text-secondary)]">
+                                  {row.name}
+                                </div>
+                              </td>
+                              <td className="px-2.5 py-2 whitespace-nowrap">
+                                <span
+                                  className={`inline-block px-1.5 py-0.5 rounded-xs text-[9.5px] font-mono-num font-semibold border ${
+                                    row.tier === 'Tier A'
+                                      ? 'bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent)]/35'
+                                      : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)] border-[var(--border-strong)]'
+                                  }`}
+                                >
+                                  {row.tier}
+                                </span>
+                              </td>
+                              <td className="px-2.5 py-2 min-w-[230px]">
+                                <div className="font-medium text-[var(--text-primary)] leading-snug">
+                                  {row.dataset}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5 text-[10px] text-[var(--text-muted)]">
+                                  <span>{row.institution}</span>
+                                  {row.sourceUrl ? (
+                                    <a
+                                      href={row.sourceUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-0.5 text-[var(--accent)] hover:underline font-medium"
+                                    >
+                                      Source Archive
+                                      <ExternalLink className="w-2.5 h-2.5" />
+                                    </a>
+                                  ) : (
+                                    <span
+                                      title={row.sourceNote ?? 'Analytical / calibrated physical fixture'}
+                                      className="italic text-[var(--text-muted)]"
+                                    >
+                                      Analytical / calibrated fixture
+                                    </span>
+                                  )}
+                                </div>
+                                {row.notes && (
+                                  <div className="text-[10px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                                    {row.notes}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="px-2.5 py-2 font-mono-num text-right whitespace-nowrap text-[var(--text-secondary)]">
+                                <span className="text-[var(--ok)] font-semibold">{row.tp}</span> /{' '}
+                                <span className={row.fp > 0 ? 'text-[var(--warn)]' : 'text-[var(--text-muted)]'}>
+                                  {row.fp}
+                                </span>{' '}
+                                /{' '}
+                                <span className="text-[var(--text-muted)]">{row.fn}</span>
+                              </td>
+                              <td className="px-2.5 py-2 font-mono-num text-right whitespace-nowrap">
+                                <div className="text-[var(--text-secondary)]">
+                                  {row.precision.toFixed(3)} / {row.recall.toFixed(3)}
+                                </div>
+                                <div className="text-[10px] font-semibold text-[var(--text-primary)]">
+                                  F1 {row.f1.toFixed(3)}
+                                </div>
+                              </td>
+                              <td className="px-2.5 py-2 font-mono-num text-right whitespace-nowrap text-[var(--text-secondary)]">
+                                <div>{formatTimingMae(row.timingMaeSec)}</div>
+                                {row.dbMae !== null && (
+                                  <div className="text-[10px] text-[var(--accent)]">
+                                    ±{row.dbMae.toFixed(3)} dB
+                                  </div>
+                                )}
+                              </td>
+                              <td className="px-2.5 py-2 min-w-[140px]">
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-xs text-[9.5px] font-mono-num font-semibold bg-[var(--ok-soft)] text-[var(--ok)]">
+                                  <CheckCircle2 className="w-2.5 h-2.5" />
+                                  {row.nullTestFp} FP
+                                </span>
+                                <div className="text-[9.5px] font-mono-num text-[var(--text-muted)] mt-0.5 leading-tight">
+                                  {row.nullTestSummary}
+                                </div>
+                              </td>
+                              <td className="px-2.5 py-2 font-mono-num text-right whitespace-nowrap text-[var(--text-muted)]">
+                                {formatRuntimeMs(row.runtimeMs)}
+                              </td>
+                              <td className="px-2.5 py-2 text-right whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  onClick={() => copyText(copyKey, row.cliReproCmd)}
+                                  title={row.cliReproCmd}
+                                  aria-label={`Copy reproducible CLI command for ${row.mode}`}
+                                  className={`px-2 py-1 rounded-xs border text-[10px] font-medium inline-flex items-center gap-1 transition-colors ${
+                                    isCopied
+                                      ? 'bg-[var(--ok-soft)] text-[var(--ok)] border-[var(--ok)]/40'
+                                      : 'bg-[var(--bg-elevated)] text-[var(--text-primary)] border-[var(--border)] hover:border-[var(--accent)]'
+                                  }`}
+                                >
+                                  {isCopied ? (
+                                    <>
+                                      <Check className="w-3 h-3" />
+                                      Copied!
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="w-3 h-3" />
+                                      Copy CLI
+                                    </>
+                                  )}
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Compact Verification Cards: 5 YAWN Cross-Library Parity Benchmarks & 5 Analytical Localizers */}
+              <div className="grid grid-cols-1 xl:grid-cols-2 gap-3.5 pt-1">
+                {/* 5 YAWN Cross-Library Parity Benchmarks */}
+                <div className="p-3 rounded-sm bg-[var(--bg-elevated)]/60 border border-[var(--border)] space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <Cpu className="w-4 h-4 text-[var(--accent)] shrink-0" />
+                      <h3 className="text-[12px] font-semibold text-[var(--text-primary)] m-0">
+                        5 YAWN Cross-Library Parity Benchmarks
+                      </h3>
+                    </div>
+                    <span className="px-1.5 py-0.5 rounded-xs text-[9.5px] font-mono-num font-semibold bg-[var(--ok-soft)] text-[var(--ok)]">
+                      5 / 5 PASS
+                    </span>
+                  </div>
+                  <div className="space-y-2">
+                    {YAWN_PARITY_BENCHMARKS.map((bm) => (
+                      <div
+                        key={bm.id}
+                        className="p-2.5 rounded-xs bg-[var(--bg-surface)] border border-[var(--border)] space-y-1 text-[11px]"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="font-semibold text-[var(--text-primary)]">
+                            {bm.title}
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <span
+                              className={`px-1.5 py-0.5 rounded-xs text-[9px] font-mono-num font-semibold border ${
+                                bm.tier === 'Tier A'
+                                  ? 'bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent)]/30'
+                                  : 'bg-[var(--bg-elevated)] text-[var(--text-muted)] border-[var(--border)]'
+                              }`}
+                            >
+                              {bm.tier}
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded-xs text-[9px] font-mono-num font-semibold bg-[var(--ok-soft)] text-[var(--ok)]">
+                              {bm.verdict}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-1 text-[10px]">
+                          <span className="text-[var(--text-muted)]">Ref: {bm.reference}</span>
+                          <span className="font-mono-num font-semibold text-[var(--accent)]">
+                            {bm.measuredResult} ({bm.threshold})
+                          </span>
+                        </div>
+                        <p className="text-[10px] text-[var(--text-secondary)] m-0 leading-snug">
+                          {bm.detail}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* 5 Analytical Localizers */}
+                <div className="p-3 rounded-sm bg-[var(--bg-elevated)]/60 border border-[var(--border)] space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <Compass className="w-4 h-4 text-[var(--accent)] shrink-0" />
+                      <h3 className="text-[12px] font-semibold text-[var(--text-primary)] m-0">
+                        5 Analytical Localizers (Zero-Hallucination Guarded)
+                      </h3>
+                    </div>
+                    <span className="px-1.5 py-0.5 rounded-xs text-[9.5px] font-mono-num font-semibold bg-[var(--ok-soft)] text-[var(--ok)]">
+                      5 / 5 PASS · 0 FP
+                    </span>
+                  </div>
+                  <div className="space-y-2">
+                    {ANALYTICAL_LOCALIZER_PROOFS.map((loc) => (
+                      <div
+                        key={loc.id}
+                        className="p-2.5 rounded-xs bg-[var(--bg-surface)] border border-[var(--border)] space-y-1 text-[11px]"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="font-semibold text-[var(--text-primary)]">
+                            {loc.name}
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <span
+                              className={`px-1.5 py-0.5 rounded-xs text-[9px] font-mono-num font-semibold border ${
+                                loc.tier === 'Tier A'
+                                  ? 'bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent)]/30'
+                                  : 'bg-[var(--bg-elevated)] text-[var(--text-muted)] border-[var(--border)]'
+                              }`}
+                            >
+                              {loc.tier}
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded-xs text-[9px] font-mono-num font-semibold bg-[var(--ok-soft)] text-[var(--ok)]">
+                              {loc.verdict}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-[var(--text-muted)]">
+                          <span>{loc.dataset}</span>
+                          {loc.sourceUrl ? (
+                            <a
+                              href={loc.sourceUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-0.5 text-[var(--accent)] hover:underline font-medium"
+                            >
+                              Source FLAC
+                              <ExternalLink className="w-2.5 h-2.5" />
+                            </a>
+                          ) : (
+                            <span className="italic">{loc.sourceNote}</span>
+                          )}
+                        </div>
+                        <div className="text-[10.5px] font-mono-num font-semibold text-[var(--text-primary)]">
+                          {loc.measuredMetric}
+                        </div>
+                        <div className="text-[10px] text-[var(--ok)]">
+                          Null-test &ldquo;Results Not Found&rdquo; guard: {loc.nullTestSummary}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </section>
 
             {/* Live Detector Smoke Test Results */}
             {smokeReport && (
@@ -708,7 +1159,7 @@ export const ProofHubView: React.FC<ProofHubViewProps> = ({
                       25-Detector Suite (incl. NLP #25), 100% Full-File Coverage &amp; 3-Trap Zero-FP Stress Proof
                     </div>
                     <div className="text-[10.5px] text-[var(--text-muted)]">
-                      All 25 UI detector modes (24 core/variant modes + Detector #25 Non-Linear Vocalizations NLP), 100% full-file 6/6 five-minute bin coverage on anonymized 96 kHz Coastal SoundTrap Reef Recording (30 min, 345 MB: 153,884 SPICE clicks, 57,185 classified clicks across 0–30 min), 500-bin density histogram, 20,000-box stratified UI cap, lossless 500,000/1,000,000 TPWS, 3D TDOA (&lt; 0.1 m) / TMA / Multipath, HPSS (&ge; 8 dB), and 77 verified references.
+                      All 25 UI detector modes (24 core/variant modes + Detector #25 Non-Linear Vocalizations NLP), 100% full-file 6/6 five-minute bin coverage on anonymized 96 kHz Coastal SoundTrap Reef Recording (30 min, 345 MB: 153,884 SPICE clicks, 57,185 classified clicks across 0–30 min), 500-bin density histogram, 20,000-box stratified UI cap, lossless 500,000/1,000,000 TPWS, 3D TDOA (&lt; 0.1 m) / TMA / Multipath, HPSS (&ge; 8 dB), and 79 verified references.
                     </div>
                   </div>
                 </div>

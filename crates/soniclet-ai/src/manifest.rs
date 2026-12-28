@@ -25,8 +25,23 @@ pub enum ModelInputKind {
     },
 }
 
+/// Describes the semantic output tensor layout of an ONNX bioacoustics model.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub enum ModelOutputKind {
+    /// Standard 1D classification logits / probabilities `[1, num_classes]`.
+    #[default]
+    ClassificationLogits1D,
+    /// Dense 2D time-frequency segmentation mask `[1, 1, height, width]` (e.g., U-Net whistle mask).
+    SegmentationMask2D {
+        height: usize,
+        width: usize,
+        f_min_hz: f64,
+        f_max_hz: f64,
+    },
+}
+
 /// Standardized sidecar `model.json` manifest enabling plug-and-play BirdNET, Perch, Triton NNet,
-/// Animal_Classifier, and Soniclet-trained `.onnx` models.
+/// Animal_Classifier, 2D U-Net segmentation masks, and Soniclet-trained `.onnx` models.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelManifest {
     pub name: String,
@@ -34,6 +49,8 @@ pub struct ModelManifest {
     pub onnx_file: String,
     pub labels: Vec<String>,
     pub input_kind: ModelInputKind,
+    #[serde(default)]
+    pub output_kind: ModelOutputKind,
     /// Apply sigmoid to raw logits (BirdNET multi-label); false if model already ends in Softmax.
     pub apply_sigmoid: bool,
     pub default_threshold: f32,
@@ -105,6 +122,23 @@ impl ModelManifest {
                 }
             }
         }
+        if let ModelOutputKind::SegmentationMask2D {
+            height,
+            width,
+            f_min_hz,
+            f_max_hz,
+        } = self.output_kind
+        {
+            if height == 0
+                || width == 0
+                || !f_min_hz.is_finite()
+                || !f_max_hz.is_finite()
+                || f_min_hz < 0.0
+                || f_max_hz <= f_min_hz
+            {
+                return Err(bad("invalid segmentation mask geometry/frequency band"));
+            }
+        }
         Ok(())
     }
 
@@ -118,6 +152,7 @@ impl ModelManifest {
                 sample_rate: 48_000,
                 window_sec: 3.0,
             },
+            output_kind: ModelOutputKind::ClassificationLogits1D,
             apply_sigmoid: true,
             default_threshold: 0.25,
             description: "Cornell BirdNET v2.4 ONNX (48 kHz, 3 s window, 6000+ species)".into(),

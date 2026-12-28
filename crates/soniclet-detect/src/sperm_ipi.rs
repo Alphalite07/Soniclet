@@ -277,5 +277,24 @@ mod tests {
             estimate_sperm_whale_ipi(&sine_clicks, sr).is_none(),
             "Pure 2 kHz sine wave must not yield a Sperm Whale IPI"
         );
+
+        // 3. Stationary white noise snippets (no coherent multi-pulse echo)
+        let mut noise_clicks = Vec::new();
+        let mut nrng: u64 = 77777;
+        for _ in 0..8usize {
+            let w: Vec<f64> = (0..click_len)
+                .map(|_| {
+                    nrng = nrng
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (((nrng >> 33) as f64) / (u32::MAX as f64) - 0.5) * 0.1
+                })
+                .collect();
+            noise_clicks.push(w);
+        }
+        assert!(
+            estimate_sperm_whale_ipi(&noise_clicks, sr).is_none(),
+            "Stationary white noise must not yield a Sperm Whale IPI"
+        );
     }
 }

@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertCircle,
   ArrowUpDown,
   Check,
   Download,
@@ -23,6 +24,7 @@ interface SelectionDrawerProps {
   canUndo: boolean;
   canRedo: boolean;
   hasAudio: boolean;
+  sampleRateHz?: number;
   onSelect: (id: string) => void;
   onJump: (sel: SelectionRow) => void;
   onPlay: (sel: SelectionRow) => void;
@@ -32,6 +34,7 @@ interface SelectionDrawerProps {
   onDeleteMany: (ids: string[]) => void;
   onClearAll: () => void;
   onImportSelections: (rows: SelectionRow[]) => void;
+  onNotify?: (msg: string, kind?: 'ok' | 'info' | 'warn') => void;
   onUndo: () => void;
   onRedo: () => void;
   onExportFormat: (fmt: 'raven_tsv' | 'audacity' | 'csv' | 'json' | 'tethys_xml' | 'sqlite') => void;
@@ -127,6 +130,7 @@ export const SelectionDrawer: React.FC<SelectionDrawerProps> = ({
   canUndo,
   canRedo,
   hasAudio,
+  sampleRateHz,
   onSelect,
   onJump,
   onPlay,
@@ -136,6 +140,7 @@ export const SelectionDrawer: React.FC<SelectionDrawerProps> = ({
   onDeleteMany,
   onClearAll,
   onImportSelections,
+  onNotify,
   onUndo,
   onRedo,
   onExportFormat,
@@ -150,6 +155,7 @@ export const SelectionDrawer: React.FC<SelectionDrawerProps> = ({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState<Partial<SelectionRow>>({});
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
   const [pageIdx, setPageIdx] = useState(0);
   const PAGE_SIZE = 100;
 
@@ -315,23 +321,49 @@ export const SelectionDrawer: React.FC<SelectionDrawerProps> = ({
             <Redo2 className="w-3.5 h-3.5" />
           </button>
 
-          {/* Import Raven / Audacity / CSV / JSON */}
-          <label className="px-2 py-0.5 rounded-sm bg-[var(--bg-elevated)] border border-[var(--border)] hover:border-[var(--accent)] text-[11px] text-[var(--text-secondary)] flex items-center gap-1 cursor-pointer">
+          {/* Import Raven / Audacity / CSV / JSON / PAMGuard (.pgdf) */}
+          <label
+            title="Import TSV / CSV / JSON / PAMGuard (.pgdf)"
+            className="px-2 py-0.5 rounded-sm bg-[var(--bg-elevated)] border border-[var(--border)] hover:border-[var(--accent)] text-[11px] text-[var(--text-secondary)] flex items-center gap-1 cursor-pointer"
+          >
             <Upload className="w-3 h-3" />
             Import
             <input
               type="file"
-              accept=".txt,.tsv,.csv,.json"
+              accept=".tsv,.txt,.csv,.json,.pgdf"
+              aria-label="Import TSV / CSV / JSON / PAMGuard (.pgdf)"
               className="hidden"
               onChange={(e) => {
                 const f = e.target.files?.[0];
                 e.target.value = '';
                 if (!f) return;
+                setImportError(null);
+                const isPgdf = f.name.toLowerCase().endsWith('.pgdf');
+                if (isPgdf) {
+                  void f
+                    .arrayBuffer()
+                    .then((buf) => sonicBackend.importPgdfBytes(new Uint8Array(buf), sampleRateHz))
+                    .then((res) => {
+                      onImportSelections(res.detections);
+                      onNotify?.(
+                        `Imported ${res.detections.length} detections from PAMGuard .pgdf (${res.module_name || res.module_type})`,
+                        res.detections.length > 0 ? 'ok' : 'info',
+                      );
+                    })
+                    .catch((err) => {
+                      const msg = err instanceof Error ? err.message : String(err);
+                      setImportError(`Failed to import PAMGuard .pgdf '${f.name}': ${msg}`);
+                    });
+                  return;
+                }
                 void f.text().then((txt) => {
                   try {
                     const parsed = parseImportedSelections(f.name, txt);
                     onImportSelections(parsed);
+                    onNotify?.(`Imported ${parsed.length} selections from ${f.name}`, 'ok');
                   } catch (err) {
+                    const msg = err instanceof Error ? err.message : String(err);
+                    setImportError(`Failed to parse '${f.name}': ${msg}`);
                     sonicBackend.reportError('ImportSelections', err);
                   }
                 });
@@ -387,6 +419,27 @@ export const SelectionDrawer: React.FC<SelectionDrawerProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Inline Import Error Banner (e.g., corrupt .pgdf) */}
+      {importError && (
+        <div
+          role="alert"
+          className="px-3 py-1.5 border-b border-[var(--err)]/40 bg-[var(--err-soft)] text-[11px] text-[var(--text-primary)] flex items-center justify-between gap-2 shrink-0"
+        >
+          <span className="flex items-center gap-1.5 truncate">
+            <AlertCircle className="w-3.5 h-3.5 text-[var(--err)] shrink-0" />
+            <span className="truncate">{importError}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setImportError(null)}
+            aria-label="Dismiss import error"
+            className="p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      )}
 
       {/* Table */}
       <div className="flex-1 overflow-auto">

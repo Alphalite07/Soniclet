@@ -1,10 +1,12 @@
 use chrono::{DateTime, Duration, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use soniclet_ai::{
-    extract_builtin_acoustic_embedding, extract_mel_patch_2d, run_live_gold_standard_self_test,
-    train_agile_classifier, train_spec_cnn, AgileTrainConfig, ClassificationReport, ClusterPoint2D,
-    EmbeddingItem, EpochMetrics, FlowGraph, NodeRunReport, SimilarityHit, SimilarityIndex,
-    SpecCnnConfig,
+    apply_time_shift_jitter, encode_conv2d_sigmoid_mask_onnx, extract_builtin_acoustic_embedding,
+    extract_contours_from_mask_2d, extract_mel_patch_2d_with_pcen, mine_background_windows,
+    run_live_gold_standard_self_test, run_segmentation_mask_2d, train_agile_classifier,
+    train_spec_cnn, AgileTrainConfig, ClassificationReport, ClusterPoint2D, EmbeddingItem,
+    EpochMetrics, FlowGraph, NegativeMiningMode, NodeRunReport, OnnxSession,
+    SegmentedWhistleContour, SimilarityHit, SimilarityIndex, SpecCnnConfig,
 };
 use soniclet_audio::{
     encode_playback_chunk_bytes, encode_playback_pcm_bytes, select_playback_samples,
@@ -36,15 +38,15 @@ use soniclet_detect::{
 use soniclet_dsp::{
     analyze_traced_contour, compute_cepstrogram, compute_decidecade_bands,
     compute_ecoacoustic_indices, compute_hybrid_millidecades, compute_ltsa_columns,
-    compute_mel_spectrogram, compute_morlet_scalogram, compute_pitch_contour,
-    compute_presence_bouts, compute_selection_metrics, compute_sonar_range,
-    compute_soundscape_percentiles, compute_spectrogram, compute_welch_psd,
+    compute_mel_spectrogram, compute_morlet_scalogram, compute_pcen_spectrogram,
+    compute_pitch_contour, compute_presence_bouts, compute_selection_metrics,
+    compute_sonar_range, compute_soundscape_percentiles, compute_spectrogram, compute_welch_psd,
     compute_welch_psd_with_mode, decimate_signal, separate_hpss, spectral_gate_wiener,
     CepstrogramConfig, DecidecadeBand, DenoiseConfig, EcoacousticIndices, FilterBand, HpssMode,
-    HybridMillidecadeBin, LtsaConfig, SelectionMetrics, SonarRangeRequest, SoundscapePercentiles,
-    SpectrogramConfig, WaveletConfig, WelchAveraging, WindowKind,
+    HybridMillidecadeBin, LtsaConfig, PcenConfig, SelectionMetrics, SonarRangeRequest,
+    SoundscapePercentiles, SpectrogramConfig, WaveletConfig, WelchAveraging, WindowKind,
 };
-use soniclet_io::UniversalAudioSource;
+use soniclet_io::{parse_pgdf_bytes, UniversalAudioSource};
 use soniclet_store::{
     build_reproducibility_pack_zip_bytes, compute_diel_activity, encode_tpws_mat_bytes,
     format_references_bibtex, format_references_markdown, format_references_ris, lookup_itis_tsn,
@@ -245,14 +247,48 @@ pub struct FlowchartRunResponse {
     pub compute_ms: f64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AiTrainOptions {
+    #[serde(default)]
+    pub use_pcen: bool,
+    #[serde(default)]
+    pub neg_mining: Option<String>,
+    #[serde(default)]
+    pub neg_ratio: Option<f64>,
+    #[serde(default)]
+    pub time_jitter_pct: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiTrainResponse {
     pub arch: String,
     pub labels: Vec<String>,
     pub history: Vec<EpochMetrics>,
     pub report: ClassificationReport,
+    #[serde(rename = "macroPrAuc")]
+    pub macro_pr_auc: f32,
+    #[serde(rename = "optimalThreshold")]
+    pub optimal_threshold: f32,
+    #[serde(rename = "prCurve")]
+    pub pr_curve: Vec<[f32; 2]>,
+    #[serde(rename = "thresholdCurve")]
+    pub threshold_curve: Vec<[f32; 4]>,
     pub cluster_pts: Vec<ClusterPoint2D>,
     pub compute_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SegmentationScanResponse {
+    pub mask_cols: usize,
+    pub mask_rows: usize,
+    pub t_start: f64,
+    pub t_end: f64,
+    pub f_min: f64,
+    pub f_max: f64,
+    pub mask_probs: Vec<f32>,
+    pub detections: Vec<DetectionEvent>,
+    pub contours: Vec<SegmentedWhistleContour>,
+    pub diagnostic_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -373,6 +409,7 @@ pub struct SonicletEngine {
     pub cancel_flag: Arc<AtomicBool>,
     pub active_detector_job: Option<DetectorJobState>,
     pub hpss_mode: HpssMode,
+    pub pcen_config: PcenConfig,
 }
 
 impl Default for SonicletEngine {
@@ -400,6 +437,7 @@ impl SonicletEngine {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             active_detector_job: None,
             hpss_mode: HpssMode::Off,
+            pcen_config: PcenConfig::default(),
         }
     }
 
@@ -1055,7 +1093,7 @@ impl SonicletEngine {
         let kind_lc = kind.trim().to_ascii_lowercase();
 
         // O(1)-RAM strided chunked path for wide viewports (> MAX_SINGLE_CHUNK_FRAMES, e.g. 345 MB–50 GB files)
-        if frame_count > MAX_SINGLE_CHUNK_FRAMES as u64 && matches!(kind_lc.as_str(), "ltsa" | "mel" | "cepstrogram" | "cepstrum") {
+        if frame_count > MAX_SINGLE_CHUNK_FRAMES as u64 && matches!(kind_lc.as_str(), "ltsa" | "mel" | "cepstrogram" | "cepstrum" | "pcen") {
             let pager = self.require_pager()?;
             let nfft_eff = nfft.clamp(64, 8192);
             let nfft_eff = if nfft_eff.is_multiple_of(2) { nfft_eff } else { nfft_eff.saturating_sub(1).max(64) };
@@ -1104,6 +1142,20 @@ impl SonicletEngine {
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
                 self.last_dsp_ms = ms;
                 return Ok(Self::encode_tile_binary(num_cols, n_mels, t_start_clamped, t_end_actual, 0.0, sr * 0.5, ms, &col_major));
+            } else if kind_lc == "pcen" {
+                let mut packed = Vec::with_capacity(num_cols * nfft_eff);
+                for c in 0..num_cols {
+                    let off = if num_cols > 1 { (c as u64).saturating_mul(max_offset) / ((num_cols - 1) as u64) } else { 0 };
+                    let mut seg = pager.read_cached_window(ch, start_frame.saturating_add(off), nfft_eff)
+                        .map_err(|e| format!("Strided PCEN read failed: {e}"))?;
+                    if seg.len() < nfft_eff { seg.resize(nfft_eff, 0.0); }
+                    packed.extend_from_slice(&seg[..nfft_eff]);
+                }
+                let pcen = compute_pcen_spectrogram(&packed, sr, nfft_eff, 0.0, &self.pcen_config)
+                    .map_err(|e| format!("Strided PCEN failed: {e}"))?;
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                self.last_dsp_ms = ms;
+                return Ok(Self::encode_tile_binary(pcen.ntime, pcen.nfreq, t_start_clamped, t_end_actual, 0.0, sr * 0.5, ms, &pcen.pcen_display_db_f32));
             } else {
                 // Strided cepstrogram
                 let ccfg = CepstrogramConfig { nfft: nfft_eff, overlap_pct: 0.0, min_quefrency_ms: 0.5, max_quefrency_ms: 12.0 };
@@ -1248,9 +1300,47 @@ impl SonicletEngine {
                     &cep.cepstrum_f32,
                 )
             }
+            "pcen" => {
+                let pcen = compute_pcen_spectrogram(&samples, sr, nfft_eff, 50.0, &self.pcen_config)
+                    .map_err(|e| format!("PCEN spectrogram failed: {e}"))?;
+                let (emit_cols, emit_data): (usize, Vec<f32>) = if pcen.ntime > 1536 {
+                    let target = 1024usize;
+                    let nfreq = pcen.nfreq;
+                    let mut pooled = vec![f32::NEG_INFINITY; target * nfreq];
+                    for tc in 0..target {
+                        let c0 = (tc * pcen.ntime) / target;
+                        let c1 = (((tc + 1) * pcen.ntime) / target).max(c0 + 1).min(pcen.ntime);
+                        for c in c0..c1 {
+                            let src_base = c * nfreq;
+                            let dst_base = tc * nfreq;
+                            for r in 0..nfreq {
+                                let v = pcen.pcen_display_db_f32[src_base + r];
+                                if v > pooled[dst_base + r] {
+                                    pooled[dst_base + r] = v;
+                                }
+                            }
+                        }
+                    }
+                    (target, pooled)
+                } else {
+                    (pcen.ntime, pcen.pcen_display_db_f32)
+                };
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                self.last_dsp_ms = ms;
+                Self::encode_tile_binary(
+                    emit_cols,
+                    pcen.nfreq,
+                    t_start,
+                    t_end,
+                    0.0,
+                    sr * 0.5,
+                    ms,
+                    &emit_data,
+                )
+            }
             other => {
                 return Err(format!(
-                    "Unknown transform kind '{other}' (expected ltsa, mel, wavelet, or cepstrogram)"
+                    "Unknown transform kind '{other}' (expected ltsa, mel, wavelet, cepstrogram, or pcen)"
                 ))
             }
         };
@@ -1703,12 +1793,31 @@ impl SonicletEngine {
                 sr
             );
         }
+        if matches!(
+            m.as_str(),
+            "spice"
+                | "spice_batch"
+                | "spice_click"
+                | "click"
+                | "click_classifier"
+                | "pamguard_click"
+                | "click_template"
+                | "cti"
+                | "click_train"
+                | "chinese_whispers"
+                | "cw_cluster"
+        ) && lo >= 5_000.0
+            && nyq < 10_000.0
+        {
+            return "Ultrasonic click band exceeds file Nyquist frequency; no valid results found."
+                .to_string();
+        }
         if matches!(m.as_str(), "bearing" | "tdoa_bearing" | "beamformer" | "localize_2d")
             && num_channels < 2
         {
             return format!(
-                "{} requires >= 2 audio channels for TDOA/beamforming, but loaded file is mono (1 channel).",
-                method
+                "Requires >= 2 channels for TDOA/Beamformer (loaded file has {} channel, mono). No valid results found.",
+                num_channels
             );
         }
         let pval: serde_json::Value = params_json
@@ -2219,6 +2328,186 @@ impl SonicletEngine {
         }
     }
 
+    fn run_ship_full_span_ltsa(
+        &mut self,
+        job: &mut DetectorJobState,
+    ) -> Result<ProgressEventPayload, String> {
+        let pager = self.require_pager()?;
+        let meta = &pager.source.meta;
+        let sr = meta.sample_rate as f64;
+        let repr = meta.sample_repr;
+        let ch = job.channel.min(meta.num_channels.saturating_sub(1) as usize);
+        let fs_scale = match repr {
+            SampleRepresentation::RawAdcCounts { bits_per_sample } => {
+                (1u64 << bits_per_sample.saturating_sub(1).min(31)) as f64
+            }
+            SampleRepresentation::NormalizedFullScale => 1.0,
+        };
+        let start_frame = (job.scan_start * sr).floor() as u64;
+        let end_frame = ((job.scan_end * sr).ceil() as u64)
+            .min(meta.total_frames)
+            .max(start_frame);
+        let total_span = (end_frame.saturating_sub(start_frame)) as f64 / sr;
+        let tave_sec = if total_span >= 180.0 {
+            5.0
+        } else {
+            (total_span / 40.0).clamp(0.5, 5.0)
+        };
+        let slice_frames = ((tave_sec * sr).round() as usize).clamp(256, MAX_SINGLE_CHUNK_FRAMES);
+        let dec_factor = if sr > 8_000.0 {
+            ((sr / 8_000.0).floor() as usize).clamp(2, 32)
+        } else {
+            1
+        };
+        let eff_sr = sr / dec_factor as f64;
+        let lf_nfft = if eff_sr >= 4_000.0 { 2048usize } else { 1024usize };
+        let w_cfg = SpectrogramConfig {
+            nfft: lf_nfft,
+            overlap_pct: 50.0,
+            window: WindowKind::TritonHanning,
+            detrend_mean: true,
+            window_len: None,
+        };
+        let pval: serde_json::Value = job
+            .params_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+        let p_f64 = |key: &str, def: f64| -> f64 {
+            pval.get(key)
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+                .unwrap_or(def)
+        };
+
+        let mut ltsa_freqs: Vec<f64> = Vec::new();
+        let mut ltsa_times: Vec<f64> = Vec::new();
+        let mut ltsa_data: Vec<f32> = Vec::new();
+        let mut cur = start_frame;
+        while cur < end_frame {
+            if self.cancel_flag.load(Ordering::SeqCst) {
+                job.cancelled = true;
+                break;
+            }
+            let take = (end_frame - cur).min(slice_frames as u64) as usize;
+            if take < 256 {
+                break;
+            }
+            let t_off = cur as f64 / sr;
+            let raw = pager
+                .read_cached_window(ch, cur, take)
+                .map_err(|e| format!("Ship LTSA read failed: {e}"))?;
+            let mut pk = 0.0_f64;
+            let mut sq = 0.0_f64;
+            for &s in &raw {
+                let a = s.abs();
+                if a > pk {
+                    pk = a;
+                }
+                sq += s * s;
+            }
+            let rms = (sq / raw.len().max(1) as f64).sqrt();
+            let pk_db = 20.0 * (pk / fs_scale).max(1e-12).log10();
+            let rm_db = 20.0 * (rms / fs_scale).max(1e-12).log10();
+            if pk_db > job.max_signal_peak_db {
+                job.max_signal_peak_db = pk_db;
+            }
+            if rm_db > job.max_signal_rms_db {
+                job.max_signal_rms_db = rm_db;
+            }
+
+            let (lf_slice, lf_sr) = if dec_factor > 1 {
+                match decimate_signal(&raw, sr, dec_factor) {
+                    Ok((dec, nsr)) if dec.len() >= 256 => (dec, nsr),
+                    _ => (raw, sr),
+                }
+            } else {
+                (raw, sr)
+            };
+            let nfft_use = lf_nfft.min(lf_slice.len()).max(64);
+            let nfft_use = if nfft_use.is_multiple_of(2) {
+                nfft_use
+            } else {
+                nfft_use.saturating_sub(1).max(64)
+            };
+            let cur_cfg = SpectrogramConfig {
+                nfft: nfft_use,
+                ..w_cfg
+            };
+            if let Ok(w) = compute_welch_psd_with_mode(
+                &lf_slice,
+                lf_sr,
+                &cur_cfg,
+                &self.calibration,
+                repr,
+                WelchAveraging::Mean,
+            ) {
+                if ltsa_freqs.is_empty() {
+                    ltsa_freqs = w.freqs_hz.clone();
+                }
+                if w.psd_db.len() == ltsa_freqs.len() {
+                    ltsa_times.push(t_off + 0.5 * (take as f64 / sr));
+                    for &db in &w.psd_db {
+                        ltsa_data.push(if db.is_finite() { db as f32 } else { -120.0 });
+                    }
+                }
+            }
+            job.chunks_run += 1;
+            job.last_scanned_end = (cur + take as u64) as f64 / sr;
+            cur = cur.saturating_add(take as u64);
+        }
+
+        if ltsa_times.len() >= 3 && !ltsa_freqs.is_empty() {
+            let nfreq = ltsa_freqs.len();
+            let ntime = ltsa_times.len();
+            let full_ltsa = soniclet_dsp::LtsaResult {
+                freqs_hz: ltsa_freqs,
+                times_sec: ltsa_times,
+                nfreq,
+                ntime,
+                data_db_f32: ltsa_data,
+                data_db_i8: Vec::new(),
+            };
+            let default_min_dur = if total_span >= 180.0 { 60.0 } else { 10.0 };
+            let min_dur = p_f64("min_duration_sec", default_min_dur).max(2.0);
+            let bg_win = p_f64(
+                "background_window_sec",
+                (total_span * 2.0).clamp(60.0, 3600.0),
+            );
+            let ship_events = run_ship_detector(
+                &full_ltsa,
+                &ShipDetectorConfig {
+                    low_freq_hz: job.low_hz.min(400.0),
+                    high_freq_hz: job.high_hz.min(eff_sr * 0.45).max(job.low_hz.min(400.0) + 50.0),
+                    snr_threshold_db: job.snr_db.max(1.0),
+                    min_duration_sec: min_dur,
+                    background_window_sec: bg_win,
+                    ..ShipDetectorConfig::default()
+                },
+            );
+            for ev in ship_events {
+                job.push_deduped_detection(ev);
+            }
+        }
+        job.done = true;
+        Ok(ProgressEventPayload {
+            op: "detector".into(),
+            detector: job.method.clone(),
+            pct: 100.0,
+            processed_sec: (job.last_scanned_end - job.scan_start).max(0.0),
+            total_sec: job.total_span,
+            detections_so_far: job.merged_dets.len(),
+            total_detections_found: job.total_detections_found,
+            eta_sec: Some(0.0),
+            stage: format!(
+                "Ship full-span LTSA complete ({} slices, {} transits)",
+                job.chunks_run, job.total_detections_found
+            ),
+            done: true,
+            cancelled: job.cancelled,
+        })
+    }
+
     /// Run any detector in bounded chunked streaming mode with live progress callbacks
     /// (O(1) RAM: <= 12 MB per chunk, 0.5 s overlap halo, boundary deduplication, cancellable via `cancel_flag`).
     #[allow(clippy::too_many_arguments)]
@@ -2253,6 +2542,13 @@ impl SonicletEngine {
         on_progress(init_ev);
 
         while !job.done {
+            if matches!(job.method.trim().to_ascii_lowercase().as_str(), "ship" | "vessel")
+                && job.total_span > job.max_chunk_sec
+            {
+                let ev = self.run_ship_full_span_ltsa(&mut job)?;
+                on_progress(ev);
+                break;
+            }
             let ev = self.step_job_once(&mut job)?;
             on_progress(ev);
         }
@@ -2468,6 +2764,21 @@ impl SonicletEngine {
         let lo = low_hz.clamp(1.0, (nyq * 0.95).max(2.0));
         let hi = high_hz.clamp(lo + 1.0, (nyq * 0.99).max(lo + 1.0));
         let dur_sec = (samples.len() as f64 / sr).max(0.01);
+        let ultrasonic_blocked = matches!(
+            method.trim().to_ascii_lowercase().as_str(),
+            "spice"
+                | "spice_batch"
+                | "spice_click"
+                | "click"
+                | "click_classifier"
+                | "pamguard_click"
+                | "click_template"
+                | "cti"
+                | "click_train"
+                | "chinese_whispers"
+                | "cw_cluster"
+        ) && low_hz >= 5_000.0
+            && nyq < 10_000.0;
 
         // Compute signal peak & RMS dBFS for zero-detection diagnostic telemetry (O(N), zero extra I/O)
         let fs_scale = match repr {
@@ -2586,6 +2897,10 @@ impl SonicletEngine {
                 )
             }
             "spice" | "spice_batch" | "spice_click" | "click" => {
+                if ultrasonic_blocked {
+                    "Ultrasonic click band exceeds file Nyquist frequency; no valid results found."
+                        .to_string()
+                } else {
                 let guided_windows: Option<Vec<(f64, f64)>> = pval
                     .get("guided_windows")
                     .and_then(|v| v.as_array())
@@ -2715,6 +3030,7 @@ impl SonicletEngine {
                     n_clusters,
                     detections.len()
                 )
+                }
             }
             "click_classifier" | "pamguard_click" | "nbhf" | "beaked" => {
                 if m == "nbhf" && nyq < 110_000.0 {
@@ -2727,6 +3043,9 @@ impl SonicletEngine {
                         "Beaked Whale FM Sweep requires Nyquist >= 25 kHz (file Nyquist is {:.1} kHz) — 0 matches",
                         nyq / 1000.0
                     )
+                } else if ultrasonic_blocked {
+                    "Ultrasonic click band exceeds file Nyquist frequency; no valid results found."
+                        .to_string()
                 } else {
                     let preset = if m == "nbhf" {
                         PamGuardClickPreset::NbhfPorpoiseKogia
@@ -2802,162 +3121,220 @@ impl SonicletEngine {
                 }
             }
             "click_template" => {
-                let clicks = run_spice_click_detector(
-                    &samples,
-                    sr,
-                    &SpiceClickConfig {
-                        low_freq_hz: lo,
-                        high_freq_hz: hi,
-                        tkeo_mad_multiplier: snr_db.max(4.0),
-                        ..SpiceClickConfig::default()
-                    },
-                )
-                .map_err(|e| format!("Template click search failed: {e}"))?;
-                classified_clicks = classify_clicks_pamguard(
-                    &samples,
-                    sr,
-                    &clicks,
-                    PamGuardClickPreset::Delphinid,
-                );
-                if let Some(best) = classified_clicks.iter().max_by(|a, b| {
-                    a.click
-                        .event
-                        .snr_db
-                        .total_cmp(&b.click.event.snr_db)
-                }) {
-                    let tpl: Vec<f64> = best.waveform_snippet.iter().map(|&v| v as f64).collect();
-                    let min_corr = (snr_db / 12.0).clamp(0.45, 0.92);
-                    let mut matched = 0usize;
-                    for cc in &classified_clicks {
-                        let wf: Vec<f64> = cc.waveform_snippet.iter().map(|&v| v as f64).collect();
-                        let corr = match_click_waveform_template(&wf, &tpl);
-                        if corr >= min_corr {
-                            matched += 1;
-                            if detections.len() < 5_000 {
-                                detections.push(DetectionEvent {
-                                    start_sec: (cc.click.peak_time_sec - 0.002).max(0.0),
-                                    end_sec: cc.click.peak_time_sec + 0.002,
-                                    low_freq_hz: lo,
-                                    high_freq_hz: hi,
-                                    peak_freq_hz: Some(cc.click.peak_freq_hz),
-                                    snr_db: cc.click.event.snr_db,
-                                    confidence: corr.clamp(0.0, 1.0),
-                                    label: "Matched_Template_Click".into(),
-                                    detector: "PAMGuard_TemplateClick".into(),
-                                    notes: format!("Waveform NCC={:.3} (thresh {:.2})", corr, min_corr),
-                                });
-                            }
-                        }
-                    }
-                    format!(
-                        "Matched-Template Click Classifier matched {}/{} clicks (NCC >= {:.2})",
-                        matched,
-                        classified_clicks.len(),
-                        min_corr
-                    )
+                if ultrasonic_blocked {
+                    "Ultrasonic click band exceeds file Nyquist frequency; no valid results found."
+                        .to_string()
                 } else {
-                    "Matched-Template Click Classifier: 0 candidate clicks found".into()
+                    let clicks = run_spice_click_detector(
+                        &samples,
+                        sr,
+                        &SpiceClickConfig {
+                            low_freq_hz: lo,
+                            high_freq_hz: hi,
+                            tkeo_mad_multiplier: snr_db.max(4.0),
+                            ..SpiceClickConfig::default()
+                        },
+                    )
+                    .map_err(|e| format!("Template click search failed: {e}"))?;
+                    classified_clicks = classify_clicks_pamguard(
+                        &samples,
+                        sr,
+                        &clicks,
+                        PamGuardClickPreset::Delphinid,
+                    );
+                    if classified_clicks.len() >= 2 {
+                        if let Some(best) = classified_clicks.iter().max_by(|a, b| {
+                            a.click
+                                .event
+                                .snr_db
+                                .total_cmp(&b.click.event.snr_db)
+                        }) {
+                            let tpl: Vec<f64> =
+                                best.waveform_snippet.iter().map(|&v| v as f64).collect();
+                            let min_corr = (snr_db / 12.0).clamp(0.55, 0.78);
+                            let mut matched_evs = Vec::new();
+                            for cc in &classified_clicks {
+                                let wf: Vec<f64> =
+                                    cc.waveform_snippet.iter().map(|&v| v as f64).collect();
+                                let corr = match_click_waveform_template(&wf, &tpl);
+                                if corr >= min_corr && matched_evs.len() < 5_000 {
+                                    matched_evs.push(DetectionEvent {
+                                        start_sec: (cc.click.peak_time_sec - 0.002).max(0.0),
+                                        end_sec: cc.click.peak_time_sec + 0.002,
+                                        low_freq_hz: lo,
+                                        high_freq_hz: hi,
+                                        peak_freq_hz: Some(cc.click.peak_freq_hz),
+                                        snr_db: cc.click.event.snr_db,
+                                        confidence: corr.clamp(0.0, 1.0),
+                                        label: "Matched_Template_Click".into(),
+                                        detector: "PAMGuard_TemplateClick".into(),
+                                        notes: format!(
+                                            "Waveform NCC={:.3} (thresh {:.2})",
+                                            corr, min_corr
+                                        ),
+                                    });
+                                }
+                            }
+                            if matched_evs.len() >= 2 {
+                                let cnt = matched_evs.len();
+                                detections = matched_evs;
+                                format!(
+                                    "Matched-Template Click Classifier matched {}/{} clicks (NCC >= {:.2})",
+                                    cnt,
+                                    classified_clicks.len(),
+                                    min_corr
+                                )
+                            } else {
+                                "Matched-Template Click Classifier: 0 repeated template matches found"
+                                    .into()
+                            }
+                        } else {
+                            "Matched-Template Click Classifier: 0 candidate clicks found".into()
+                        }
+                    } else {
+                        "Matched-Template Click Classifier: 0 candidate clicks found".into()
+                    }
                 }
             }
             "cti" | "click_train" => {
-                let clicks = run_spice_click_detector(
-                    &samples,
-                    sr,
-                    &SpiceClickConfig {
-                        low_freq_hz: lo,
-                        high_freq_hz: hi,
-                        tkeo_mad_multiplier: snr_db.max(4.0),
-                        ..SpiceClickConfig::default()
-                    },
-                )
-                .map_err(|e| format!("CTI click search failed: {e}"))?;
-                classified_clicks = classify_clicks_pamguard(
-                    &samples,
-                    sr,
-                    &clicks,
-                    PamGuardClickPreset::Delphinid,
-                );
-                let n_trains = identify_click_trains(&mut classified_clicks, 250.0, 0.35, 3);
-                for tid in 1..=n_trains {
-                    let members: Vec<&ClassifiedClick> = classified_clicks
-                        .iter()
-                        .filter(|c| c.train_id == Some(tid))
-                        .collect();
-                    if let (Some(first), Some(last)) = (members.first(), members.last()) {
-                        let mean_f = members.iter().map(|c| c.click.peak_freq_hz).sum::<f64>()
-                            / members.len() as f64;
-                        let mean_ici = if members.len() > 1 {
-                            ((last.click.peak_time_sec - first.click.peak_time_sec) * 1000.0)
-                                / (members.len() - 1) as f64
-                        } else {
-                            0.0
-                        };
-                        detections.push(DetectionEvent {
-                            start_sec: first.click.peak_time_sec,
-                            end_sec: (last.click.peak_time_sec + 0.01).max(first.click.peak_time_sec + 0.02),
+                if ultrasonic_blocked {
+                    "Ultrasonic click band exceeds file Nyquist frequency; no valid results found."
+                        .to_string()
+                } else {
+                    let clicks = run_spice_click_detector(
+                        &samples,
+                        sr,
+                        &SpiceClickConfig {
                             low_freq_hz: lo,
                             high_freq_hz: hi,
-                            peak_freq_hz: Some(mean_f),
-                            snr_db: members.iter().map(|c| c.click.event.snr_db).fold(0.0, f64::max),
-                            confidence: 0.9,
-                            label: format!("ClickTrain_#{tid}"),
-                            detector: "PAMGuard_CTI".into(),
-                            notes: format!("{} clicks, mean ICI {:.1} ms", members.len(), mean_ici),
-                        });
+                            tkeo_mad_multiplier: snr_db.max(4.0),
+                            ..SpiceClickConfig::default()
+                        },
+                    )
+                    .map_err(|e| format!("CTI click search failed: {e}"))?;
+                    classified_clicks = classify_clicks_pamguard(
+                        &samples,
+                        sr,
+                        &clicks,
+                        PamGuardClickPreset::Delphinid,
+                    );
+                    let n_trains = identify_click_trains(&mut classified_clicks, 250.0, 0.35, 3);
+                    for tid in 1..=n_trains {
+                        let members: Vec<&ClassifiedClick> = classified_clicks
+                            .iter()
+                            .filter(|c| c.train_id == Some(tid))
+                            .collect();
+                        if let (Some(first), Some(last)) = (members.first(), members.last()) {
+                            let mean_f = members.iter().map(|c| c.click.peak_freq_hz).sum::<f64>()
+                                / members.len() as f64;
+                            let mean_ici = if members.len() > 1 {
+                                ((last.click.peak_time_sec - first.click.peak_time_sec) * 1000.0)
+                                    / (members.len() - 1) as f64
+                            } else {
+                                0.0
+                            };
+                            detections.push(DetectionEvent {
+                                start_sec: first.click.peak_time_sec,
+                                end_sec: (last.click.peak_time_sec + 0.01)
+                                    .max(first.click.peak_time_sec + 0.02),
+                                low_freq_hz: lo,
+                                high_freq_hz: hi,
+                                peak_freq_hz: Some(mean_f),
+                                snr_db: members
+                                    .iter()
+                                    .map(|c| c.click.event.snr_db)
+                                    .fold(0.0, f64::max),
+                                confidence: 0.9,
+                                label: format!("ClickTrain_#{tid}"),
+                                detector: "PAMGuard_CTI".into(),
+                                notes: format!(
+                                    "{} clicks, mean ICI {:.1} ms",
+                                    members.len(),
+                                    mean_ici
+                                ),
+                            });
+                        }
                     }
+                    format!(
+                        "PAMGuard CTI identified {} click trains across {} clicks",
+                        n_trains,
+                        clicks.len()
+                    )
                 }
-                format!(
-                    "PAMGuard CTI identified {} click trains across {} clicks",
-                    n_trains,
-                    clicks.len()
-                )
             }
             "chinese_whispers" | "cw_cluster" => {
-                let clicks = run_spice_click_detector(
-                    &samples,
-                    sr,
-                    &SpiceClickConfig {
-                        low_freq_hz: lo,
-                        high_freq_hz: hi,
-                        tkeo_mad_multiplier: snr_db.max(4.0),
-                        ..SpiceClickConfig::default()
-                    },
-                )
-                .map_err(|e| format!("CW click search failed: {e}"))?;
-                classified_clicks = classify_clicks_pamguard(
-                    &samples,
-                    sr,
-                    &clicks,
-                    PamGuardClickPreset::Delphinid,
-                );
-                let cap = classified_clicks.len().min(300);
-                let n_clusters = chinese_whispers_cluster_clicks(&mut classified_clicks[..cap], 0.75, 12);
-                for cid in 0..n_clusters {
-                    let members: Vec<&ClassifiedClick> = classified_clicks[..cap]
-                        .iter()
-                        .filter(|c| c.cluster_id == Some(cid))
-                        .collect();
-                    if let (Some(first), Some(last)) = (members.first(), members.last()) {
-                        let mean_f = members.iter().map(|c| c.click.peak_freq_hz).sum::<f64>()
-                            / members.len() as f64;
-                        detections.push(DetectionEvent {
-                            start_sec: first.click.peak_time_sec,
-                            end_sec: (last.click.peak_time_sec + 0.01).max(first.click.peak_time_sec + 0.02),
+                if ultrasonic_blocked {
+                    "Ultrasonic click band exceeds file Nyquist frequency; no valid results found."
+                        .to_string()
+                } else {
+                    let clicks = run_spice_click_detector(
+                        &samples,
+                        sr,
+                        &SpiceClickConfig {
                             low_freq_hz: lo,
                             high_freq_hz: hi,
-                            peak_freq_hz: Some(mean_f),
-                            snr_db: members.iter().map(|c| c.click.event.snr_db).fold(0.0, f64::max),
-                            confidence: 0.85,
-                            label: format!("CW_Cluster_{}", cid + 1),
-                            detector: "ChineseWhispers".into(),
-                            notes: format!("{} clicks, mean peak {:.1} kHz", members.len(), mean_f / 1000.0),
+                            tkeo_mad_multiplier: snr_db.max(4.0),
+                            ..SpiceClickConfig::default()
+                        },
+                    )
+                    .map_err(|e| format!("CW click search failed: {e}"))?;
+                    classified_clicks = classify_clicks_pamguard(
+                        &samples,
+                        sr,
+                        &clicks,
+                        PamGuardClickPreset::Delphinid,
+                    );
+                    if classified_clicks.len() > 300 {
+                        classified_clicks.sort_by(|a, b| {
+                            b.click.event.snr_db.total_cmp(&a.click.event.snr_db)
+                        });
+                        classified_clicks.truncate(300);
+                        classified_clicks.sort_by(|a, b| {
+                            a.click.peak_time_sec.total_cmp(&b.click.peak_time_sec)
                         });
                     }
+                    let cap = classified_clicks.len();
+                    let n_clusters =
+                        chinese_whispers_cluster_clicks(&mut classified_clicks[..cap], 0.75, 12);
+                    for cid in 0..n_clusters {
+                        let members: Vec<&ClassifiedClick> = classified_clicks[..cap]
+                            .iter()
+                            .filter(|c| c.cluster_id == Some(cid))
+                            .collect();
+                        if members.len() < 3 {
+                            continue;
+                        }
+                        if let (Some(first), Some(last)) = (members.first(), members.last()) {
+                            let mean_f = members.iter().map(|c| c.click.peak_freq_hz).sum::<f64>()
+                                / members.len() as f64;
+                            detections.push(DetectionEvent {
+                                start_sec: first.click.peak_time_sec,
+                                end_sec: (last.click.peak_time_sec + 0.01)
+                                    .max(first.click.peak_time_sec + 0.02),
+                                low_freq_hz: lo,
+                                high_freq_hz: hi,
+                                peak_freq_hz: Some(mean_f),
+                                snr_db: members
+                                    .iter()
+                                    .map(|c| c.click.event.snr_db)
+                                    .fold(0.0, f64::max),
+                                confidence: 0.85,
+                                label: format!("CW_Cluster_{}", cid + 1),
+                                detector: "ChineseWhispers".into(),
+                                notes: format!(
+                                    "{} clicks, mean peak {:.1} kHz",
+                                    members.len(),
+                                    mean_f / 1000.0
+                                ),
+                            });
+                        }
+                    }
+                    format!(
+                        "Chinese Whispers grouped {} clicks into {} spectral clusters",
+                        cap,
+                        detections.len()
+                    )
                 }
-                format!(
-                    "Chinese Whispers grouped {} clicks into {} spectral clusters",
-                    cap, n_clusters
-                )
             }
             "whistle" | "whistle_moan" | "rocca" => {
                 let spec = compute_spectrogram(&samples, sr, &spec_cfg, &self.calibration, repr)
@@ -3118,9 +3495,9 @@ impl SonicletEngine {
                 )
             }
             "ship" | "vessel" => {
-                // Auto-decimate high-SR recordings for crisp 20-500 Hz vessel band resolution
-                let (lf_samples, lf_sr) = if sr > 4000.0 {
-                    let factor = ((sr / 2000.0).floor() as usize).clamp(2, 64);
+                // Auto-decimate high-SR recordings to <= 8 kHz (retaining full 20-3500 Hz vessel + cavitation spectrum)
+                let (lf_samples, lf_sr) = if sr > 8_000.0 {
+                    let factor = ((sr / 8_000.0).floor() as usize).clamp(2, 32);
                     match decimate_signal(&samples, sr, factor) {
                         Ok((dec, new_sr)) if dec.len() >= 256 => (dec, new_sr),
                         _ => (samples.clone(), sr),
@@ -3128,10 +3505,15 @@ impl SonicletEngine {
                 } else {
                     (samples.clone(), sr)
                 };
-                let lf_nfft = 1024usize.min(lf_samples.len().max(64));
+                let lf_nfft = (if lf_sr >= 4_000.0 { 2048usize } else { 1024usize })
+                    .min(lf_samples.len().max(64));
                 let lf_nfft = if lf_nfft.is_multiple_of(2) { lf_nfft } else { lf_nfft.saturating_sub(1).max(64) };
                 let lf_dur = lf_samples.len() as f64 / lf_sr;
-                let tave = (lf_dur / 40.0).max(lf_nfft as f64 / lf_sr);
+                let tave = if lf_dur >= 180.0 {
+                    5.0
+                } else {
+                    (lf_dur / 40.0).max(lf_nfft as f64 / lf_sr)
+                };
                 let ltsa = compute_ltsa_columns(
                     &lf_samples,
                     lf_sr,
@@ -3145,7 +3527,12 @@ impl SonicletEngine {
                     repr,
                 )
                 .map_err(|e| format!("Ship LTSA failed: {e}"))?;
-                let min_dur = p_f64("min_duration_sec", 10.0).max(2.0);
+                let default_min_dur = if dur_sec >= 180.0 { 60.0 } else { 10.0 };
+                let min_dur = p_f64("min_duration_sec", default_min_dur).max(2.0);
+                let bg_win = p_f64(
+                    "background_window_sec",
+                    (dur_sec * 2.0).clamp(60.0, 3600.0),
+                );
                 detections = run_ship_detector(
                     &ltsa,
                     &ShipDetectorConfig {
@@ -3153,7 +3540,7 @@ impl SonicletEngine {
                         high_freq_hz: hi.min(lf_sr * 0.45).max(lo.min(400.0) + 50.0),
                         snr_threshold_db: snr_db.max(1.0),
                         min_duration_sec: min_dur,
-                        background_window_sec: (dur_sec * 2.0).clamp(30.0, 3600.0),
+                        background_window_sec: bg_win,
                         ..ShipDetectorConfig::default()
                     },
                 );
@@ -3277,7 +3664,7 @@ impl SonicletEngine {
             }
             "bearing" | "tdoa_bearing" => {
                 if num_ch < 2 {
-                    "Stereo TDOA Bearing requires >= 2 channels (loaded file is mono)".to_string()
+                    "Requires >= 2 channels for TDOA/Beamformer (loaded file has 1 channel). No valid results found.".to_string()
                 } else {
                     let (ch1, _, _, _) = self.read_processed_window(
                         1, start_sec, span_sec, "none", lo, hi, shrimp_veto, denoise_enabled, 1.5, false,
@@ -3508,7 +3895,7 @@ impl SonicletEngine {
             }
             "beamformer" | "localize_2d" => {
                 if num_ch < 2 {
-                    "2D Beamformer / Localizer requires >= 2 channels (loaded file is mono)".to_string()
+                    "Requires >= 2 channels for TDOA/Beamformer (loaded file has 1 channel). No valid results found.".to_string()
                 } else {
                     let mut ch_bufs: Vec<Vec<f64>> = vec![samples.clone()];
                     for c_idx in 1..(num_ch as usize).min(4) {
@@ -4088,13 +4475,39 @@ impl SonicletEngine {
         selections_json: String,
         channel: usize,
         epochs: usize,
+        opts_json: Option<String>,
     ) -> Result<String, String> {
         let t0 = Instant::now();
+        let opts: AiTrainOptions = match opts_json.as_deref() {
+            Some(s) if !s.trim().is_empty() => serde_json::from_str(s)
+                .map_err(|e| format!("Invalid train options JSON: {e}"))?,
+            _ => AiTrainOptions::default(),
+        };
+        let neg_mode = opts
+            .neg_mining
+            .as_deref()
+            .map(NegativeMiningMode::from_str_lossy)
+            .unwrap_or(NegativeMiningMode::Off);
+        let jitter_pct = opts.time_jitter_pct.unwrap_or(0.0).clamp(0.0, 0.25);
+
         let selections: Vec<SelectionRecord> = serde_json::from_str(&selections_json)
             .map_err(|e| format!("Invalid selections JSON: {e}"))?;
-        if selections.len() < 4 {
+        if selections.len() < 4 && neg_mode == NegativeMiningMode::Off {
             return Err("Need at least 4 labeled selections across >= 2 classes to train".into());
         }
+        if selections.len() < 2 {
+            return Err("Need at least 2 labeled selections to train".into());
+        }
+
+        let (total_dur, sr_meta, num_ch_meta) = {
+            let p = self.require_pager()?;
+            (
+                p.source.meta.duration_sec,
+                p.source.meta.sample_rate as f64,
+                p.source.meta.num_channels,
+            )
+        };
+        let ch_clamped = channel.min(num_ch_meta.saturating_sub(1) as usize);
 
         let mut label_to_idx: HashMap<String, usize> = HashMap::new();
         let mut labels: Vec<String> = Vec::new();
@@ -4105,113 +4518,299 @@ impl SonicletEngine {
                 labels.push(s.label.clone());
             }
         }
-        if labels.len() < 2 {
+        if labels.len() < 2 && neg_mode == NegativeMiningMode::Off {
             return Err("Need at least 2 distinct species/call labels to train a classifier".into());
         }
 
-        let mut idx = SimilarityIndex::new();
-        let mut embs: Vec<Vec<f32>> = Vec::with_capacity(selections.len());
-        let mut patches: Vec<Vec<f32>> = Vec::with_capacity(selections.len());
-        let mut rocca_feats: Vec<RoccaFeatures> = Vec::with_capacity(selections.len());
-        let mut ys: Vec<usize> = Vec::with_capacity(selections.len());
+        // Per-class stratified contiguous temporal-block 75/25 split (sorted by time to avoid leakage)
+        let mut by_class: Vec<Vec<usize>> = vec![Vec::new(); labels.len()];
+        for (i, s) in selections.iter().enumerate() {
+            by_class[label_to_idx[&s.label]].push(i);
+        }
+        for idxs in &mut by_class {
+            idxs.sort_by(|&a, &b| {
+                selections[a]
+                    .begin_time_sec
+                    .total_cmp(&selections[b].begin_time_sec)
+            });
+        }
+
+        // Tuples: (begin_sec, end_sec, low_hz, high_hz, class_idx, label, source_file, is_positive)
+        type SampleItem = (f64, f64, f64, f64, usize, String, String, bool);
+        let mut train_items: Vec<SampleItem> = Vec::new();
+        let mut val_items: Vec<SampleItem> = Vec::new();
+        for idxs in &by_class {
+            if idxs.len() == 1 {
+                let s = &selections[idxs[0]];
+                train_items.push((
+                    s.begin_time_sec,
+                    s.end_time_sec,
+                    s.low_freq_hz,
+                    s.high_freq_hz,
+                    label_to_idx[&s.label],
+                    s.label.clone(),
+                    s.source_file.clone(),
+                    true,
+                ));
+            } else {
+                let cut = (idxs.len() * 3 / 4).max(1).min(idxs.len() - 1);
+                for &i in &idxs[..cut] {
+                    let s = &selections[i];
+                    train_items.push((
+                        s.begin_time_sec,
+                        s.end_time_sec,
+                        s.low_freq_hz,
+                        s.high_freq_hz,
+                        label_to_idx[&s.label],
+                        s.label.clone(),
+                        s.source_file.clone(),
+                        true,
+                    ));
+                }
+                for &i in &idxs[cut..] {
+                    let s = &selections[i];
+                    val_items.push((
+                        s.begin_time_sec,
+                        s.end_time_sec,
+                        s.low_freq_hz,
+                        s.high_freq_hz,
+                        label_to_idx[&s.label],
+                        s.label.clone(),
+                        s.source_file.clone(),
+                        true,
+                    ));
+                }
+            }
+        }
+        if val_items.is_empty() && train_items.len() >= 2 {
+            if let Some(last) = train_items.pop() {
+                val_items.push(last);
+            }
+        }
+
+        // Optional zero-leakage Hard-Negative / Uniform Background Mining
+        if neg_mode != NegativeMiningMode::Off && total_dur > 2.0 {
+            let bg_label = "Background".to_string();
+            let bg_cls = if let Some(&existing) = label_to_idx.get(&bg_label) {
+                existing
+            } else {
+                let idx = labels.len();
+                label_to_idx.insert(bg_label.clone(), idx);
+                labels.push(bg_label.clone());
+                idx
+            };
+
+            let all_anns: Vec<(f64, f64)> = selections
+                .iter()
+                .map(|s| (s.begin_time_sec, s.end_time_sec))
+                .collect();
+            let mean_dur = (selections
+                .iter()
+                .map(|s| (s.end_time_sec - s.begin_time_sec).max(0.05))
+                .sum::<f64>()
+                / selections.len().max(1) as f64)
+                .clamp(0.1, 3.0);
+            let mean_lo = selections.iter().map(|s| s.low_freq_hz).sum::<f64>()
+                / selections.len().max(1) as f64;
+            let mean_hi = selections.iter().map(|s| s.high_freq_hz).sum::<f64>()
+                / selections.len().max(1) as f64;
+            let neg_ratio = opts.neg_ratio.unwrap_or(1.0).clamp(0.25, 4.0);
+            let tr_neg_target = ((train_items.len() as f64 * neg_ratio).round() as usize).clamp(2, 64);
+            let va_neg_target = ((val_items.len() as f64 * neg_ratio).round() as usize).clamp(1, 32);
+
+            // Temporal split point for strict zero-leakage negative mining
+            let split_t = (total_dur * 0.75).clamp(mean_dur + 0.5, (total_dur - mean_dur - 0.5).max(mean_dur));
+
+            let pager_ref = self.require_pager()?;
+            let energy_fn = |w0: f64, w1: f64| -> f64 {
+                let sf = (w0.max(0.0) * sr_meta).floor() as u64;
+                let nf = (((w1 - w0).max(0.02) * sr_meta).ceil() as usize).clamp(32, 32_768);
+                match pager_ref.read_cached_window(ch_clamped, sf, nf) {
+                    Ok(buf) if !buf.is_empty() => {
+                        let e = buf.iter().map(|&v| v * v).sum::<f64>() / buf.len() as f64;
+                        e.sqrt()
+                    }
+                    _ => 0.0,
+                }
+            };
+
+            let tr_negs = mine_background_windows(
+                0.0,
+                split_t,
+                &all_anns,
+                mean_dur,
+                0.5,
+                tr_neg_target,
+                neg_mode,
+                202_701,
+                energy_fn,
+            );
+            let va_negs = mine_background_windows(
+                split_t,
+                total_dur,
+                &all_anns,
+                mean_dur,
+                0.5,
+                va_neg_target,
+                neg_mode,
+                202_702,
+                energy_fn,
+            );
+
+            for (w0, w1) in tr_negs {
+                train_items.push((
+                    w0,
+                    w1,
+                    mean_lo,
+                    mean_hi,
+                    bg_cls,
+                    bg_label.clone(),
+                    self.session_name.clone(),
+                    false,
+                ));
+            }
+            for (w0, w1) in va_negs {
+                val_items.push((
+                    w0,
+                    w1,
+                    mean_lo,
+                    mean_hi,
+                    bg_cls,
+                    bg_label.clone(),
+                    self.session_name.clone(),
+                    false,
+                ));
+            }
+        }
+
+        if labels.len() < 2 {
+            return Err("Need at least 2 distinct classes to train a classifier".into());
+        }
 
         let arch_lc = arch.trim().to_ascii_lowercase();
-        for s in &selections {
-            let span = (s.end_time_sec - s.begin_time_sec).max(0.05);
+        let mut idx = SimilarityIndex::new();
+        let mut tr_embs: Vec<Vec<f32>> = Vec::with_capacity(train_items.len());
+        let mut va_embs: Vec<Vec<f32>> = Vec::with_capacity(val_items.len());
+        let mut tr_patches: Vec<Vec<f32>> = Vec::with_capacity(train_items.len());
+        let mut va_patches: Vec<Vec<f32>> = Vec::with_capacity(val_items.len());
+        let mut tr_rocca: Vec<RoccaFeatures> = Vec::with_capacity(train_items.len());
+        let mut va_rocca: Vec<RoccaFeatures> = Vec::with_capacity(val_items.len());
+        let mut tr_y: Vec<usize> = Vec::with_capacity(train_items.len());
+        let mut va_y: Vec<usize> = Vec::with_capacity(val_items.len());
+
+        let pcen_cfg = self.pcen_config;
+        let use_pcen = opts.use_pcen;
+
+        for (i, item) in train_items.iter().enumerate() {
+            let (mut b0, mut b1, lo_hz, hi_hz, cls, ref lbl, ref src_f, is_pos) = *item;
+            if is_pos && jitter_pct > 0.0 {
+                let (j0, j1) =
+                    apply_time_shift_jitter(b0, b1, total_dur, jitter_pct, 9001 + i as u64);
+                b0 = j0;
+                b1 = j1;
+            }
+            let span = (b1 - b0).max(0.05);
             let (samples, sr, _, _) = self.read_processed_window(
-                channel,
-                s.begin_time_sec,
-                span,
-                "none",
-                s.low_freq_hz,
-                s.high_freq_hz,
-                false,
-                false,
-                1.5,
-                true,
+                channel, b0, span, "none", lo_hz, hi_hz, false, false, 1.5, true,
             )?;
             let emb = extract_builtin_acoustic_embedding(&samples, sr);
             idx.add(EmbeddingItem {
                 id: 0,
-                label: s.label.clone(),
-                source_file: s.source_file.clone(),
-                start_sec: s.begin_time_sec,
-                end_sec: s.end_time_sec,
-                low_freq_hz: s.low_freq_hz,
-                high_freq_hz: s.high_freq_hz,
+                label: lbl.clone(),
+                source_file: src_f.clone(),
+                start_sec: b0,
+                end_sec: b1,
+                low_freq_hz: lo_hz,
+                high_freq_hz: hi_hz,
                 vector: emb.clone(),
             });
-            embs.push(emb);
             if arch_lc == "spec_cnn" {
-                let patch = extract_mel_patch_2d(
+                let patch = extract_mel_patch_2d_with_pcen(
                     &samples,
                     sr,
                     512,
                     32,
-                    s.low_freq_hz.max(10.0),
-                    s.high_freq_hz.min(sr * 0.5).max(s.low_freq_hz + 50.0),
+                    lo_hz.max(10.0),
+                    hi_hz.min(sr * 0.5).max(lo_hz + 50.0),
                     32,
+                    use_pcen,
+                    Some(&pcen_cfg),
                 );
-                patches.push(patch);
+                tr_patches.push(patch);
             } else if arch_lc == "rocca_rf" {
                 let mut vals = [0.0_f64; 50];
-                for (i, &v) in embs.last().unwrap().iter().take(50).enumerate() {
-                    vals[i] = v as f64;
+                for (k, &v) in emb.iter().take(50).enumerate() {
+                    vals[k] = v as f64;
                 }
-                vals[0] = s.low_freq_hz;
-                vals[1] = s.high_freq_hz;
+                vals[0] = lo_hz;
+                vals[1] = hi_hz;
                 vals[18] = span;
-                rocca_feats.push(RoccaFeatures { values: vals });
+                tr_rocca.push(RoccaFeatures { values: vals });
             }
-            ys.push(label_to_idx[&s.label]);
+            tr_embs.push(emb);
+            tr_y.push(cls);
+        }
+
+        for item in &val_items {
+            let (b0, b1, lo_hz, hi_hz, cls, ref lbl, ref src_f, _) = *item;
+            let span = (b1 - b0).max(0.05);
+            let (samples, sr, _, _) = self.read_processed_window(
+                channel, b0, span, "none", lo_hz, hi_hz, false, false, 1.5, true,
+            )?;
+            let emb = extract_builtin_acoustic_embedding(&samples, sr);
+            idx.add(EmbeddingItem {
+                id: 0,
+                label: lbl.clone(),
+                source_file: src_f.clone(),
+                start_sec: b0,
+                end_sec: b1,
+                low_freq_hz: lo_hz,
+                high_freq_hz: hi_hz,
+                vector: emb.clone(),
+            });
+            if arch_lc == "spec_cnn" {
+                let patch = extract_mel_patch_2d_with_pcen(
+                    &samples,
+                    sr,
+                    512,
+                    32,
+                    lo_hz.max(10.0),
+                    hi_hz.min(sr * 0.5).max(lo_hz + 50.0),
+                    32,
+                    use_pcen,
+                    Some(&pcen_cfg),
+                );
+                va_patches.push(patch);
+            } else if arch_lc == "rocca_rf" {
+                let mut vals = [0.0_f64; 50];
+                for (k, &v) in emb.iter().take(50).enumerate() {
+                    vals[k] = v as f64;
+                }
+                vals[0] = lo_hz;
+                vals[1] = hi_hz;
+                vals[18] = span;
+                va_rocca.push(RoccaFeatures { values: vals });
+            }
+            va_embs.push(emb);
+            va_y.push(cls);
         }
 
         let cluster_pts = idx.project_2d_and_cluster(labels.len().clamp(2, 8));
         self.similarity_index = idx;
 
-        // Per-class stratified contiguous temporal-block 75/25 split so every class appears in train & val!
-        let mut by_class: Vec<Vec<usize>> = vec![Vec::new(); labels.len()];
-        for (i, &cls) in ys.iter().enumerate() {
-            by_class[cls].push(i);
-        }
-        let mut train_idx = Vec::new();
-        let mut val_idx = Vec::new();
-        for idxs in &by_class {
-            if idxs.len() == 1 {
-                train_idx.push(idxs[0]);
-            } else {
-                let cut = (idxs.len() * 3 / 4).max(1).min(idxs.len() - 1);
-                train_idx.extend_from_slice(&idxs[..cut]);
-                val_idx.extend_from_slice(&idxs[cut..]);
-            }
-        }
-        if val_idx.is_empty() && train_idx.len() >= 2 {
-            if let Some(last) = train_idx.pop() {
-                val_idx.push(last);
-            }
-        }
-        let tr_y: Vec<usize> = train_idx.iter().map(|&i| ys[i]).collect();
-        let va_y: Vec<usize> = val_idx.iter().map(|&i| ys[i]).collect();
-
         let (history, report) = match arch_lc.as_str() {
             "spec_cnn" => {
-                let tr_x: Vec<Vec<f32>> = train_idx.iter().map(|&i| patches[i].clone()).collect();
-                let va_x: Vec<Vec<f32>> = val_idx.iter().map(|&i| patches[i].clone()).collect();
                 let cfg = SpecCnnConfig {
                     epochs: epochs.clamp(3, 60),
                     ..SpecCnnConfig::default()
                 };
-                let out = train_spec_cnn(&tr_x, &tr_y, &va_x, &va_y, labels.clone(), &cfg)
+                let out = train_spec_cnn(&tr_patches, &tr_y, &va_patches, &va_y, labels.clone(), &cfg)
                     .map_err(|e| format!("SpecCNN training failed: {e}"))?;
                 (out.history, out.val_report)
             }
             "rocca_rf" => {
-                let tr_x: Vec<RoccaFeatures> =
-                    train_idx.iter().map(|&i| rocca_feats[i].clone()).collect();
-                let va_x: Vec<RoccaFeatures> =
-                    val_idx.iter().map(|&i| rocca_feats[i].clone()).collect();
-                let rf = train_rocca_rf(&tr_x, &tr_y, labels.clone(), &RoccaRfConfig::default());
-                let pred_probs: Vec<Vec<f32>> = va_x
+                let rf = train_rocca_rf(&tr_rocca, &tr_y, labels.clone(), &RoccaRfConfig::default());
+                let pred_probs: Vec<Vec<f32>> = va_rocca
                     .iter()
                     .map(|f| {
                         predict_whistle(&rf, f)
@@ -4225,20 +4824,18 @@ impl SonicletEngine {
                 let hist = vec![EpochMetrics {
                     epoch: 1,
                     train_loss: 0.0,
-                    val_loss: 1.0 - report.accuracy as f32,
-                    train_acc: report.accuracy as f32,
-                    val_acc: report.accuracy as f32,
+                    val_loss: 1.0 - report.accuracy,
+                    train_acc: report.accuracy,
+                    val_acc: report.accuracy,
                 }];
                 (hist, report)
             }
             _ => {
-                let tr_x: Vec<Vec<f32>> = train_idx.iter().map(|&i| embs[i].clone()).collect();
-                let va_x: Vec<Vec<f32>> = val_idx.iter().map(|&i| embs[i].clone()).collect();
                 let cfg = AgileTrainConfig {
                     epochs: epochs.clamp(5, 200),
                     ..AgileTrainConfig::default()
                 };
-                let out = train_agile_classifier(&tr_x, &tr_y, &va_x, &va_y, labels.clone(), &cfg)
+                let out = train_agile_classifier(&tr_embs, &tr_y, &va_embs, &va_y, labels.clone(), &cfg)
                     .map_err(|e| format!("Agile MLP training failed: {e}"))?;
                 (out.history, out.val_report)
             }
@@ -4247,11 +4844,20 @@ impl SonicletEngine {
         let compute_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_dsp_ms = compute_ms;
 
+        let macro_pr_auc = report.macro_pr_auc;
+        let optimal_threshold = report.optimal_threshold;
+        let pr_curve = report.pr_curve.clone();
+        let threshold_curve = report.threshold_curve.clone();
+
         to_safe_json(&AiTrainResponse {
             arch: arch_lc,
             labels,
             history,
             report,
+            macro_pr_auc,
+            optimal_threshold,
+            pr_curve,
+            threshold_curve,
             cluster_pts,
             compute_ms,
         })
@@ -4585,6 +5191,240 @@ impl SonicletEngine {
         }))
     }
 
+    pub fn set_pcen_params(
+        &mut self,
+        time_constant_sec: f64,
+        gain: f64,
+        bias: f64,
+        power: f64,
+    ) -> Result<String, String> {
+        let cfg = PcenConfig {
+            time_constant_sec: if time_constant_sec.is_finite() {
+                time_constant_sec.clamp(0.01, 10.0)
+            } else {
+                0.400
+            },
+            gain: if gain.is_finite() {
+                gain.clamp(0.0, 1.0)
+            } else {
+                0.98
+            },
+            bias: if bias.is_finite() {
+                bias.clamp(0.0, 20.0)
+            } else {
+                2.0
+            },
+            power: if power.is_finite() {
+                power.clamp(0.0, 1.0)
+            } else {
+                0.5
+            },
+            eps: self.pcen_config.eps,
+        };
+        self.pcen_config = cfg;
+        self.tile_lru.clear();
+        self.log.info(
+            Subsystem::Dsp,
+            format!(
+                "PCEN updated: T={:.3}s, alpha={:.2}, delta={:.2}, r={:.2}",
+                cfg.time_constant_sec, cfg.gain, cfg.bias, cfg.power
+            ),
+        );
+        to_safe_json(&cfg)
+    }
+
+    pub fn run_segmentation_scan(
+        &mut self,
+        channel: Option<usize>,
+        start_sec: f64,
+        span_sec: f64,
+        threshold: f64,
+    ) -> Result<String, String> {
+        let t0 = Instant::now();
+        let ch = channel.unwrap_or(0);
+        let thr = if threshold.is_finite() {
+            threshold.clamp(0.05, 0.99) as f32
+        } else {
+            0.5
+        };
+        let (samples, sr, t_start, t_end) = self.read_processed_window(
+            ch, start_sec, span_sec, "none", 0.0, 0.0, false, false, 1.5, false,
+        )?;
+
+        let mask_rows = 48usize;
+        let mask_cols = 64usize;
+        let f_min = (sr * 0.02).clamp(100.0, 2_000.0);
+        let f_max = (sr * 0.45).max(f_min + 200.0);
+
+        let rms = if samples.is_empty() {
+            0.0
+        } else {
+            (samples.iter().map(|v| v * v).sum::<f64>() / samples.len() as f64).sqrt()
+        };
+        let peak_abs = samples
+            .iter()
+            .map(|v| v.abs())
+            .fold(0.0_f64, f64::max);
+        let peak_db = 20.0 * peak_abs.max(1e-12).log10();
+
+        let mut patch = vec![0.0_f32; mask_rows * mask_cols];
+        let nfft_seg = 512usize.min(samples.len().next_power_of_two()).max(64);
+        if rms >= 1e-4 && peak_db >= -50.0 && samples.len() >= nfft_seg {
+            if let Ok(pcen) =
+                compute_pcen_spectrogram(&samples, sr, nfft_seg, 50.0, &self.pcen_config)
+            {
+                let df = sr / nfft_seg as f64;
+                for r in 0..mask_rows {
+                    let f_hz =
+                        f_min + (r as f64 / (mask_rows - 1).max(1) as f64) * (f_max - f_min);
+                    let bin_f = (f_hz / df).clamp(0.0, (pcen.nfreq.saturating_sub(1)) as f64);
+                    let b0 = bin_f.floor() as usize;
+                    let b1 = (b0 + 1).min(pcen.nfreq.saturating_sub(1));
+                    let bf = bin_f - b0 as f64;
+                    for c in 0..mask_cols {
+                        let col_f = (c as f64 / (mask_cols - 1).max(1) as f64)
+                            * (pcen.ntime.saturating_sub(1) as f64);
+                        let c0 = col_f.floor() as usize;
+                        let c1 = (c0 + 1).min(pcen.ntime.saturating_sub(1));
+                        let cf = col_f - c0 as f64;
+                        let v00 = pcen.pcen_raw[c0 * pcen.nfreq + b0];
+                        let v01 = pcen.pcen_raw[c0 * pcen.nfreq + b1];
+                        let v10 = pcen.pcen_raw[c1 * pcen.nfreq + b0];
+                        let v11 = pcen.pcen_raw[c1 * pcen.nfreq + b1];
+                        let v0 = v00 + (v01 - v00) * bf;
+                        let v1 = v10 + (v11 - v10) * bf;
+                        patch[r * mask_cols + c] = (v0 + (v1 - v0) * cf) as f32;
+                    }
+                }
+                let n = patch.len() as f64;
+                let mean = patch.iter().map(|&v| v as f64).sum::<f64>() / n;
+                let std = (patch
+                    .iter()
+                    .map(|&v| {
+                        let d = v as f64 - mean;
+                        d * d
+                    })
+                    .sum::<f64>()
+                    / n)
+                    .sqrt();
+                if std > 1e-6 {
+                    for v in &mut patch {
+                        *v = (((*v as f64) - mean) / std).clamp(-6.0, 6.0) as f32;
+                    }
+                } else {
+                    patch.fill(0.0);
+                }
+            }
+        }
+
+        // Pure-Rust ONNX 2D Conv(3x3 tonal ridge filter) -> Sigmoid segmentation mask
+        let ridge_kernel: [f32; 9] = [
+            -0.40, -0.60, -0.40, //
+            0.70, 1.40, 0.70, //
+            -0.40, -0.60, -0.40,
+        ];
+        let bias = -5.5_f32;
+        let onnx_bytes = encode_conv2d_sigmoid_mask_onnx(&ridge_kernel, bias, mask_rows, mask_cols);
+        let sess = OnnxSession::load_from_bytes(&onnx_bytes, Some(&[1, 1, mask_rows, mask_cols]))
+            .map_err(|e| format!("Segmentation ONNX load failed: {e}"))?;
+        let mask_probs = run_segmentation_mask_2d(&sess, &patch, mask_rows, mask_cols, false)
+            .map_err(|e| format!("Segmentation ONNX inference failed: {e}"))?;
+
+        let contours = extract_contours_from_mask_2d(
+            &mask_probs,
+            mask_rows,
+            mask_cols,
+            thr,
+            t_start,
+            t_end,
+            f_min,
+            f_max,
+        );
+
+        let detections: Vec<DetectionEvent> = contours
+            .iter()
+            .map(|c| DetectionEvent {
+                start_sec: c.start_sec,
+                end_sec: c.end_sec,
+                low_freq_hz: c.low_freq_hz,
+                high_freq_hz: c.high_freq_hz,
+                peak_freq_hz: Some(c.peak_freq_hz),
+                snr_db: (c.mean_confidence as f64 * 20.0),
+                confidence: c.mean_confidence as f64,
+                label: format!("SegMask_{}", c.predicted_species),
+                detector: "ONNX_SegMask2D".into(),
+                notes: format!(
+                    "2D ONNX Mask ({} px, mask {:.0}%) | ROCCA RF: {} ({:.0}%)",
+                    c.pixel_count,
+                    c.mean_confidence * 100.0,
+                    c.predicted_species,
+                    c.species_confidence * 100.0
+                ),
+            })
+            .collect();
+
+        let diagnostic_note = if detections.is_empty() {
+            Some(format!(
+                "2D ONNX segmentation mask found 0 contours above threshold {:.2} across {:.0}-{:.0} Hz.",
+                thr, f_min, f_max
+            ))
+        } else {
+            None
+        };
+
+        self.last_dsp_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        to_safe_json(&SegmentationScanResponse {
+            mask_cols,
+            mask_rows,
+            t_start: sanitize_f64(t_start),
+            t_end: sanitize_f64(t_end),
+            f_min: sanitize_f64(f_min),
+            f_max: sanitize_f64(f_max),
+            mask_probs,
+            detections,
+            contours,
+            diagnostic_note,
+        })
+    }
+
+    pub fn import_pgdf_bytes(
+        &self,
+        bytes: Vec<u8>,
+        fallback_sr: Option<u32>,
+    ) -> Result<String, String> {
+        let sr = fallback_sr
+            .or_else(|| self.pager.as_ref().map(|p| p.source.meta.sample_rate))
+            .or(Some(96_000));
+        let parsed = parse_pgdf_bytes(&bytes, sr).map_err(|e| format!("{e}"))?;
+        let detections: Vec<DetectionEvent> = parsed
+            .detections
+            .iter()
+            .map(|d| DetectionEvent {
+                start_sec: sanitize_f64(d.start_sec),
+                end_sec: sanitize_f64(d.end_sec),
+                low_freq_hz: sanitize_f64(d.low_freq_hz),
+                high_freq_hz: sanitize_f64(d.high_freq_hz),
+                peak_freq_hz: d.peak_freq_hz.map(sanitize_f64),
+                snr_db: sanitize_f64(d.amplitude_db),
+                confidence: 1.0,
+                label: d.label.clone(),
+                detector: d.detector.clone(),
+                notes: d.notes.clone(),
+            })
+            .collect();
+        let count = detections.len();
+        to_safe_json(&serde_json::json!({
+            "header": parsed.header,
+            "module_version": parsed.module_version,
+            "sample_rate_used": parsed.sample_rate_used,
+            "has_file_footer": parsed.has_file_footer,
+            "skipped_records": parsed.skipped_records,
+            "count": count,
+            "pgdf_detections": parsed.detections,
+            "detections": detections,
+        }))
+    }
+
     pub fn compute_pitch_contour(
         &mut self,
         channel: usize,
@@ -4822,14 +5662,14 @@ impl SonicletEngine {
         {
             let sr = 48_000.0;
             let n = 4096usize;
-            let delay = 24usize; // 0.5 ms -> cos(theta) = 1500*0.0005/1.5 = 0.5 -> 60.0 deg
+            let delay = 24usize; // +x 60 deg -> ch1 leads ch0 by 0.5 ms -> cos(theta) = 0.5
             let mut ch0 = vec![0.0_f64; n];
             let mut ch1 = vec![0.0_f64; n];
             for i in 400..1200 {
                 let t = (i - 400) as f64 / sr;
                 let s = (2.0 * PI * (2000.0 + 3000.0 * t) * t).sin();
-                ch0[i] = s;
-                ch1[i + delay] = s;
+                ch0[i + delay] = s;
+                ch1[i] = s;
             }
             let t0 = Instant::now();
             let brg = estimate_tdoa_bearing(&ch0, &ch1, sr, 1.5, 1500.0);
@@ -5657,5 +6497,88 @@ mod tests {
             "Expected 0 FP on -70 dBFS 16-bit PCM noise, got {:?}",
             quiet_resp.detections
         );
+    }
+
+    #[test]
+    fn mono_bearing_and_beamformer_return_zero_with_diagnostic_note() {
+        let sr = 48_000u32;
+        let sig: Vec<f64> = (0..sr as usize)
+            .map(|i| 0.4 * (std::f64::consts::TAU * 4_000.0 * i as f64 / sr as f64).sin())
+            .collect();
+        let mut eng = SonicletEngine::new("test");
+        eng.open_audio_bytes("mono.wav".into(), encode_pcm16_wav(sr, &sig))
+            .unwrap();
+
+        for method in ["bearing", "beamformer"] {
+            let json = eng
+                .run_detector(method.into(), 0, 0.0, 1.0, 500.0, 10_000.0, 6.0, false, false)
+                .unwrap();
+            let resp: DetectorRunResponse = serde_json::from_str(&json).unwrap();
+            assert!(resp.detections.is_empty(), "{method} must return 0 detections on mono");
+            assert!(resp.bearings_deg.is_empty(), "{method} must return 0 bearings on mono");
+            let note = resp.diagnostic_note.unwrap_or_default();
+            assert!(
+                note.contains("Requires >= 2 channels for TDOA/Beamformer"),
+                "Expected mono diagnostic note for {method}, got: {note}"
+            );
+        }
+    }
+
+    #[test]
+    fn pcen_tile_pgdf_import_and_segmentation_scan_work_end_to_end() {
+        let sr = 32_000u32;
+        let n = (sr as usize) * 2;
+        // Whistle chirp from 4 kHz to 9 kHz at t = 0.4..1.4 s
+        let chirp: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = i as f64 / sr as f64;
+                if (0.4..=1.4).contains(&t) {
+                    let u = t - 0.4;
+                    let phase = std::f64::consts::TAU * (4_000.0 * u + 2_500.0 * u * u);
+                    0.5 * phase.sin()
+                } else {
+                    0.002 * ((i as f64 * 12.9898).sin() * 43758.5453).fract()
+                }
+            })
+            .collect();
+
+        let mut eng = SonicletEngine::new("test");
+        eng.open_audio_bytes("chirp.wav".into(), encode_pcm16_wav(sr, &chirp))
+            .unwrap();
+
+        // 1. PCEN params + PCEN transform tile
+        let pcen_cfg_json = eng.set_pcen_params(0.35, 0.95, 2.0, 0.5).unwrap();
+        assert!(pcen_cfg_json.contains("0.35"));
+        let tile = eng
+            .compute_transform_tile("pcen".into(), 0, 0.0, 2.0, 512)
+            .unwrap();
+        assert!(tile.len() > 48);
+
+        // 2. 2D ONNX segmentation scan on whistle chirp -> detects contour
+        let seg_json = eng.run_segmentation_scan(Some(0), 0.0, 2.0, 0.5).unwrap();
+        let seg: SegmentationScanResponse = serde_json::from_str(&seg_json).unwrap();
+        assert_eq!(seg.mask_rows, 48);
+        assert_eq!(seg.mask_cols, 64);
+        assert_eq!(seg.mask_probs.len(), 48 * 64);
+        assert!(!seg.detections.is_empty(), "Expected segmented whistle contour");
+
+        // 3. 2D ONNX segmentation scan on silent noise -> 0 detections
+        let quiet = vec![0.0_f64; n];
+        eng.open_audio_bytes("quiet.wav".into(), encode_pcm16_wav(sr, &quiet))
+            .unwrap();
+        let seg_q_json = eng.run_segmentation_scan(Some(0), 0.0, 2.0, 0.5).unwrap();
+        let seg_q: SegmentationScanResponse = serde_json::from_str(&seg_q_json).unwrap();
+        assert!(seg_q.detections.is_empty(), "Silent audio must yield 0 segmented contours");
+
+        // 4. Direct PAMGuard .pgdf whistle & click import
+        let w_bytes = soniclet_io::write_pgdf_whistle_fixture(6);
+        let w_json = eng.import_pgdf_bytes(w_bytes, Some(96_000)).unwrap();
+        let w_val: serde_json::Value = serde_json::from_str(&w_json).unwrap();
+        assert_eq!(w_val["count"].as_u64(), Some(2));
+
+        let c_bytes = soniclet_io::write_pgdf_click_fixture(6);
+        let c_json = eng.import_pgdf_bytes(c_bytes, Some(96_000)).unwrap();
+        let c_val: serde_json::Value = serde_json::from_str(&c_json).unwrap();
+        assert_eq!(c_val["count"].as_u64(), Some(3));
     }
 }

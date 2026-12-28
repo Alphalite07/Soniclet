@@ -25,6 +25,8 @@ in vec2 v_uv;
 out vec4 outColor;
 
 uniform sampler2D u_tex;
+uniform sampler2D u_underlayTex;
+uniform int u_hasUnderlay;
 uniform float u_minDb;
 uniform float u_maxDb;
 uniform float u_brightness;
@@ -33,8 +35,12 @@ uniform int u_colormap;
 uniform int u_logFreq;
 uniform float u_fMin;
 uniform float u_fMax;
+uniform float u_freqMinNorm;
+uniform float u_freqMaxNorm;
 uniform vec2 u_uvOffset;
 uniform vec2 u_uvScale;
+uniform vec2 u_underlayUvOffset;
+uniform vec2 u_underlayUvScale;
 
 vec3 viridis(float t) {
   const vec3 c0 = vec3(0.267, 0.005, 0.329);
@@ -106,19 +112,36 @@ vec3 applyColormap(float t, int id) {
 }
 
 void main() {
-  float ux = v_uv.x * u_uvScale.x + u_uvOffset.x;
-  if (ux < 0.0 || ux > 1.0) {
-    outColor = vec4(0.03, 0.045, 0.07, 1.0);
-    return;
-  }
-  float y = v_uv.y;
+  float fMinN = clamp(u_freqMinNorm, 0.0, 0.999);
+  float fMaxN = clamp(u_freqMaxNorm, fMinN + 0.001, 1.0);
+  float y;
   if (u_logFreq == 1) {
-    float fLo = max(10.0, u_fMin);
-    float fHi = max(fLo + 10.0, u_fMax);
-    float f = fLo * pow(fHi / fLo, y);
+    float fLo = max(10.0, mix(u_fMin, u_fMax, fMinN));
+    float fHi = max(fLo + 10.0, mix(u_fMin, u_fMax, fMaxN));
+    float f = fLo * pow(fHi / fLo, v_uv.y);
     y = clamp((f - u_fMin) / max(1.0, u_fMax - u_fMin), 0.0, 1.0);
+  } else {
+    y = clamp(mix(fMinN, fMaxN, v_uv.y), 0.0, 1.0);
   }
-  float db = texture(u_tex, vec2(ux, y)).r;
+
+  float ux = v_uv.x * u_uvScale.x + u_uvOffset.x;
+  float db;
+  if (ux < 0.0 || ux > 1.0) {
+    if (u_hasUnderlay == 1) {
+      float uux = v_uv.x * u_underlayUvScale.x + u_underlayUvOffset.x;
+      if (uux < 0.0 || uux > 1.0) {
+        outColor = vec4(0.03, 0.045, 0.07, 1.0);
+        return;
+      }
+      db = texture(u_underlayTex, vec2(uux, y)).r;
+    } else {
+      outColor = vec4(0.03, 0.045, 0.07, 1.0);
+      return;
+    }
+  } else {
+    db = texture(u_tex, vec2(ux, y)).r;
+  }
+
   float span = max(1.0, u_maxDb - u_minDb);
   float norm = (db - u_minDb) / span;
   norm = (norm - 0.5) * u_contrast + 0.5 + u_brightness;
@@ -193,6 +216,52 @@ export interface SpectrogramRenderUniforms {
   logFreq: boolean;
   uvOffset?: [number, number];
   uvScale?: [number, number];
+  underlayUvOffset?: [number, number];
+  underlayUvScale?: [number, number];
+  freqMinNorm?: number;
+  freqMaxNorm?: number;
+}
+
+/**
+ * Compute exact 5th & 99.5th percentile dB range over the visible frequency band of a tile.
+ * Clamped cleanly so maxDb >= minDb + 15.
+ */
+export function computeAutoDbRange(
+  tile: SpectrogramTile,
+  freqMinNorm = 0,
+  freqMaxNorm = 1,
+): { minDb: number; maxDb: number } {
+  if (!tile || tile.rows === 0 || tile.cols === 0 || tile.data.length === 0) {
+    return { minDb: -92, maxDb: -22 };
+  }
+  const fMinN = Math.max(0, Math.min(0.999, freqMinNorm));
+  const fMaxN = Math.max(fMinN + 0.001, Math.min(1, freqMaxNorm));
+  const r0 = Math.max(0, Math.min(tile.rows - 1, Math.floor(fMinN * (tile.rows - 1))));
+  const r1 = Math.max(r0, Math.min(tile.rows - 1, Math.ceil(fMaxN * (tile.rows - 1))));
+  const visibleCount = (r1 - r0 + 1) * tile.cols;
+  const buf = new Float32Array(visibleCount);
+  let count = 0;
+  for (let r = r0; r <= r1; r++) {
+    const rowOff = r * tile.cols;
+    for (let c = 0; c < tile.cols; c++) {
+      const v = tile.data[rowOff + c];
+      if (Number.isFinite(v) && v > -220) {
+        buf[count++] = v;
+      }
+    }
+  }
+  if (count < 4) {
+    return { minDb: -92, maxDb: -22 };
+  }
+  const valid = buf.subarray(0, count);
+  valid.sort();
+  const p05Idx = Math.max(0, Math.min(count - 1, Math.floor(0.05 * (count - 1))));
+  const p995Idx = Math.max(p05Idx, Math.min(count - 1, Math.floor(0.995 * (count - 1))));
+  const rawMin = Math.round(valid[p05Idx]);
+  const rawMax = Math.round(valid[p995Idx]);
+  const minDb = Math.max(-140, Math.min(145, rawMin));
+  const maxDb = Math.max(minDb + 15, Math.min(160, rawMax));
+  return { minDb, maxDb };
 }
 
 interface SonicletPerfCounters {
@@ -210,14 +279,38 @@ function getSonicletPerf(): SonicletPerfCounters | null {
   return w.__sonicletPerf;
 }
 
+interface CachedUniformLocations {
+  u_tex: WebGLUniformLocation | null;
+  u_underlayTex: WebGLUniformLocation | null;
+  u_hasUnderlay: WebGLUniformLocation | null;
+  u_minDb: WebGLUniformLocation | null;
+  u_maxDb: WebGLUniformLocation | null;
+  u_brightness: WebGLUniformLocation | null;
+  u_contrast: WebGLUniformLocation | null;
+  u_colormap: WebGLUniformLocation | null;
+  u_logFreq: WebGLUniformLocation | null;
+  u_fMin: WebGLUniformLocation | null;
+  u_fMax: WebGLUniformLocation | null;
+  u_freqMinNorm: WebGLUniformLocation | null;
+  u_freqMaxNorm: WebGLUniformLocation | null;
+  u_uvOffset: WebGLUniformLocation | null;
+  u_uvScale: WebGLUniformLocation | null;
+  u_underlayUvOffset: WebGLUniformLocation | null;
+  u_underlayUvScale: WebGLUniformLocation | null;
+}
+
 export class SpectrogramWebGL {
   private canvas: HTMLCanvasElement;
   private gl: WebGL2RenderingContext | null = null;
   private program: WebGLProgram | null = null;
+  private uniformsLoc: CachedUniformLocations | null = null;
   private texture: WebGLTexture | null = null;
+  private underlayTexture: WebGLTexture | null = null;
   private vao: WebGLVertexArrayObject | null = null;
   private tile: SpectrogramTile | null = null;
   private lastUploadedTile: SpectrogramTile | null = null;
+  private underlayTile: SpectrogramTile | null = null;
+  private lastUploadedUnderlay: SpectrogramTile | null = null;
   private hasFloatLinear = false;
 
   constructor(canvas: HTMLCanvasElement) {
@@ -252,6 +345,25 @@ export class SpectrogramWebGL {
       return;
     }
     this.program = prog;
+    this.uniformsLoc = {
+      u_tex: gl.getUniformLocation(prog, 'u_tex'),
+      u_underlayTex: gl.getUniformLocation(prog, 'u_underlayTex'),
+      u_hasUnderlay: gl.getUniformLocation(prog, 'u_hasUnderlay'),
+      u_minDb: gl.getUniformLocation(prog, 'u_minDb'),
+      u_maxDb: gl.getUniformLocation(prog, 'u_maxDb'),
+      u_brightness: gl.getUniformLocation(prog, 'u_brightness'),
+      u_contrast: gl.getUniformLocation(prog, 'u_contrast'),
+      u_colormap: gl.getUniformLocation(prog, 'u_colormap'),
+      u_logFreq: gl.getUniformLocation(prog, 'u_logFreq'),
+      u_fMin: gl.getUniformLocation(prog, 'u_fMin'),
+      u_fMax: gl.getUniformLocation(prog, 'u_fMax'),
+      u_freqMinNorm: gl.getUniformLocation(prog, 'u_freqMinNorm'),
+      u_freqMaxNorm: gl.getUniformLocation(prog, 'u_freqMaxNorm'),
+      u_uvOffset: gl.getUniformLocation(prog, 'u_uvOffset'),
+      u_uvScale: gl.getUniformLocation(prog, 'u_uvScale'),
+      u_underlayUvOffset: gl.getUniformLocation(prog, 'u_underlayUvOffset'),
+      u_underlayUvScale: gl.getUniformLocation(prog, 'u_underlayUvScale'),
+    };
 
     const vao = gl.createVertexArray();
     gl.bindVertexArray(vao);
@@ -264,14 +376,23 @@ export class SpectrogramWebGL {
     gl.bindVertexArray(null);
     this.vao = vao;
 
+    const filterMode = this.hasFloatLinear ? gl.LINEAR : gl.NEAREST;
+
     const tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    const filterMode = this.hasFloatLinear ? gl.LINEAR : gl.NEAREST;
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filterMode);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filterMode);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     this.texture = tex;
+
+    const uTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, uTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filterMode);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filterMode);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    this.underlayTexture = uTex;
   }
 
   private compile(gl: WebGL2RenderingContext, type: number, src: string): WebGLShader | null {
@@ -299,6 +420,17 @@ export class SpectrogramWebGL {
     if (perf) perf.texUploadCount++;
   }
 
+  public uploadUnderlayTile(tile: SpectrogramTile | null): void {
+    if (this.lastUploadedUnderlay === tile) return;
+    this.underlayTile = tile;
+    this.lastUploadedUnderlay = tile;
+    if (!tile || !this.gl || !this.underlayTexture) return;
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, this.underlayTexture);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, tile.cols, tile.rows, 0, gl.RED, gl.FLOAT, tile.data);
+  }
+
   public render(uniforms: SpectrogramRenderUniforms): void {
     if (!this.tile) return;
     const perf = getSonicletPerf();
@@ -313,24 +445,39 @@ export class SpectrogramWebGL {
 
     const uvOffset = uniforms.uvOffset ?? [0, 0];
     const uvScale = uniforms.uvScale ?? [1, 1];
+    const underlayUvOffset = uniforms.underlayUvOffset ?? [0, 0];
+    const underlayUvScale = uniforms.underlayUvScale ?? [1, 1];
+    const freqMinNorm = Math.max(0, Math.min(0.999, uniforms.freqMinNorm ?? 0));
+    const freqMaxNorm = Math.max(freqMinNorm + 0.001, Math.min(1, uniforms.freqMaxNorm ?? 1));
 
-    if (this.gl && this.program && this.texture && this.vao) {
+    if (this.gl && this.program && this.uniformsLoc && this.texture && this.vao) {
       const gl = this.gl;
+      const loc = this.uniformsLoc;
       gl.viewport(0, 0, w, h);
       gl.useProgram(this.program);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.texture);
-      gl.uniform1i(gl.getUniformLocation(this.program, 'u_tex'), 0);
-      gl.uniform1f(gl.getUniformLocation(this.program, 'u_minDb'), uniforms.minDb);
-      gl.uniform1f(gl.getUniformLocation(this.program, 'u_maxDb'), uniforms.maxDb);
-      gl.uniform1f(gl.getUniformLocation(this.program, 'u_brightness'), uniforms.brightness);
-      gl.uniform1f(gl.getUniformLocation(this.program, 'u_contrast'), uniforms.contrast);
-      gl.uniform1i(gl.getUniformLocation(this.program, 'u_colormap'), COLORMAP_INDEX[uniforms.colormap]);
-      gl.uniform1i(gl.getUniformLocation(this.program, 'u_logFreq'), uniforms.logFreq ? 1 : 0);
-      gl.uniform1f(gl.getUniformLocation(this.program, 'u_fMin'), this.tile.fMin);
-      gl.uniform1f(gl.getUniformLocation(this.program, 'u_fMax'), this.tile.fMax);
-      gl.uniform2f(gl.getUniformLocation(this.program, 'u_uvOffset'), uvOffset[0], uvOffset[1]);
-      gl.uniform2f(gl.getUniformLocation(this.program, 'u_uvScale'), uvScale[0], uvScale[1]);
+      gl.uniform1i(loc.u_tex, 0);
+
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.underlayTexture ?? this.texture);
+      gl.uniform1i(loc.u_underlayTex, 1);
+      gl.uniform1i(loc.u_hasUnderlay, this.underlayTile && this.underlayTexture ? 1 : 0);
+
+      gl.uniform1f(loc.u_minDb, uniforms.minDb);
+      gl.uniform1f(loc.u_maxDb, uniforms.maxDb);
+      gl.uniform1f(loc.u_brightness, uniforms.brightness);
+      gl.uniform1f(loc.u_contrast, uniforms.contrast);
+      gl.uniform1i(loc.u_colormap, COLORMAP_INDEX[uniforms.colormap]);
+      gl.uniform1i(loc.u_logFreq, uniforms.logFreq ? 1 : 0);
+      gl.uniform1f(loc.u_fMin, this.tile.fMin);
+      gl.uniform1f(loc.u_fMax, this.tile.fMax);
+      gl.uniform1f(loc.u_freqMinNorm, freqMinNorm);
+      gl.uniform1f(loc.u_freqMaxNorm, freqMaxNorm);
+      gl.uniform2f(loc.u_uvOffset, uvOffset[0], uvOffset[1]);
+      gl.uniform2f(loc.u_uvScale, uvScale[0], uvScale[1]);
+      gl.uniform2f(loc.u_underlayUvOffset, underlayUvOffset[0], underlayUvOffset[1]);
+      gl.uniform2f(loc.u_underlayUvScale, underlayUvScale[0], underlayUvScale[1]);
       gl.bindVertexArray(this.vao);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       gl.bindVertexArray(null);
@@ -341,10 +488,14 @@ export class SpectrogramWebGL {
     const ctx2d = this.canvas.getContext('2d');
     if (!ctx2d) return;
     const { cols, rows, data } = this.tile;
-    const img = ctx2d.createImageData(cols, rows);
+    const r0 = Math.max(0, Math.min(rows - 1, Math.floor(freqMinNorm * (rows - 1))));
+    const r1 = Math.max(r0, Math.min(rows - 1, Math.ceil(freqMaxNorm * (rows - 1))));
+    const visRows = Math.max(1, r1 - r0 + 1);
+    const img = ctx2d.createImageData(cols, visRows);
     const span = Math.max(1, uniforms.maxDb - uniforms.minDb);
-    for (let r = 0; r < rows; r++) {
-      const dstRow = rows - 1 - r;
+    for (let i = 0; i < visRows; i++) {
+      const r = r0 + i;
+      const dstRow = visRows - 1 - i;
       for (let c = 0; c < cols; c++) {
         let norm = (data[r * cols + c] - uniforms.minDb) / span;
         norm = (norm - 0.5) * uniforms.contrast + 0.5 + uniforms.brightness;
@@ -358,7 +509,7 @@ export class SpectrogramWebGL {
     }
     const tmp = document.createElement('canvas');
     tmp.width = cols;
-    tmp.height = rows;
+    tmp.height = visRows;
     tmp.getContext('2d')?.putImageData(img, 0, 0);
     ctx2d.imageSmoothingEnabled = true;
     ctx2d.drawImage(tmp, 0, 0, w, h);
@@ -367,6 +518,7 @@ export class SpectrogramWebGL {
   public dispose(): void {
     if (!this.gl) return;
     if (this.texture) this.gl.deleteTexture(this.texture);
+    if (this.underlayTexture) this.gl.deleteTexture(this.underlayTexture);
     if (this.program) this.gl.deleteProgram(this.program);
     if (this.vao) this.gl.deleteVertexArray(this.vao);
     this.gl = null;

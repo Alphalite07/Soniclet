@@ -808,18 +808,51 @@ pub fn estimate_multipath_range(
             estimated_depth_m: 0.0,
             peak_prominence: 0.0,
             confidence: 0.0,
-            note: "Silent audio window".into(),
+            note: "No valid multipath echo peak found above noise floor".into(),
+        };
+    }
+
+    // Anti-hallucination guardrail #1: Reject continuous non-impulsive tones (pure sine crest ~ 1.414)
+    let rms = (energy / n_use as f64).sqrt();
+    let peak_abs = x.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    let crest_factor = if rms > 1e-15 { peak_abs / rms } else { 0.0 };
+    if crest_factor < 2.2 {
+        return MultipathRangeResult {
+            direct_surface_lag_ms: 0.0,
+            slant_range_m: 0.0,
+            estimated_depth_m: 0.0,
+            peak_prominence: 0.0,
+            confidence: 0.0,
+            note: "No valid multipath echo peak found above noise floor".into(),
         };
     }
 
     // 1. Normalized autocorrelation magnitude |R(lag)| (surface reflection is phase-inverted!)
     let mut acf_mag = vec![0.0_f64; max_lag + 1];
+    let mut high_acf_lags = 0usize;
     for lag in min_lag..=max_lag {
         let mut dot = 0.0_f64;
         for i in 0..(n_use - lag) {
             dot += x[i] * x[i + lag];
         }
-        acf_mag[lag] = (dot / energy).abs();
+        let r_abs = (dot / energy).abs();
+        acf_mag[lag] = r_abs;
+        if r_abs > 0.45 {
+            high_acf_lags += 1;
+        }
+    }
+
+    // Anti-hallucination guardrail #2: Reject periodic narrowband tones whose ACF stays high everywhere
+    let search_len = (max_lag - min_lag + 1).max(1);
+    if (high_acf_lags as f64 / search_len as f64) > 0.15 {
+        return MultipathRangeResult {
+            direct_surface_lag_ms: 0.0,
+            slant_range_m: 0.0,
+            estimated_depth_m: 0.0,
+            peak_prominence: 0.0,
+            confidence: 0.0,
+            note: "No valid multipath echo peak found above noise floor".into(),
+        };
     }
 
     // 2. Real power cepstrum via soniclet_dsp
@@ -840,17 +873,45 @@ pub fn estimate_multipath_range(
         }
     }
 
-    // Combined echo score = normalized autocorrelation + normalized cepstrum
-    let mut scores = Vec::with_capacity(max_lag - min_lag + 1);
+    // Anti-hallucination guardrail #3: Measure ACF noise floor (median/MAD) before combining
+    let mut acf_sorted: Vec<f64> = acf_mag[min_lag..=max_lag].to_vec();
+    acf_sorted.sort_by(|a, b| a.total_cmp(b));
+    let acf_med = acf_sorted[acf_sorted.len() / 2];
+    let mut acf_dev: Vec<f64> = acf_sorted.iter().map(|&v| (v - acf_med).abs()).collect();
+    acf_dev.sort_by(|a, b| a.total_cmp(b));
+    let acf_mad = (acf_dev[acf_dev.len() / 2] * 1.4826).max(1e-6);
+
+    // Combined echo score weighted primarily by true ACF echo strength + cepstral support
+    let mut scores = Vec::with_capacity(search_len);
     let mut best_lag = min_lag;
     let mut best_score = -1.0_f64;
     for lag in min_lag..=max_lag {
-        let s = acf_mag[lag] + 0.5 * (cep_vals[lag] / cep_max);
+        // Gate cepstrum contribution by ACF magnitude so pure-noise cepstrum spikes cannot dominate
+        let cep_term = if acf_mag[lag] >= 0.08 {
+            0.35 * (cep_vals[lag] / cep_max)
+        } else {
+            0.0
+        };
+        let s = acf_mag[lag] + cep_term;
         scores.push(s);
         if s > best_score {
             best_score = s;
             best_lag = lag;
         }
+    }
+
+    let best_acf = acf_mag[best_lag];
+    let acf_z = (best_acf - acf_med) / acf_mad;
+    let acf_prom = best_acf / acf_med.max(1e-4);
+    if best_acf < 0.12 || acf_z < 5.0 || acf_prom < 3.5 {
+        return MultipathRangeResult {
+            direct_surface_lag_ms: 0.0,
+            slant_range_m: 0.0,
+            estimated_depth_m: 0.0,
+            peak_prominence: sanitize_f64(acf_prom.min(100.0)),
+            confidence: 0.0,
+            note: "No valid multipath echo peak found above noise floor".into(),
+        };
     }
 
     // Parabolic refinement on lag
@@ -869,9 +930,9 @@ pub fn estimate_multipath_range(
     };
 
     scores.sort_by(|a, b| a.total_cmp(b));
-    let med_score = scores[scores.len() / 2].max(1e-9);
+    let med_score = scores[scores.len() / 2].max(1e-6);
     let peak_prominence = (best_score / med_score).clamp(0.0, 100.0);
-    let confidence = ((peak_prominence - 1.5) / 6.0).clamp(0.0, 0.99);
+    let confidence = ((peak_prominence - 2.0) / 6.0).clamp(0.0, 0.99);
 
     let dt_sr_sec = lag_refined / sr;
     let dt_sr_ms = dt_sr_sec * 1000.0;
@@ -1144,6 +1205,14 @@ mod tests {
             "Expected beamformer peak near 60 deg, got {:.1} deg",
             best_deg
         );
+        // Cross-check: stereo TDOA bearing on (ch0, ch1) MUST agree with beamformer sign convention!
+        let brg = crate::pamguard::estimate_tdoa_bearing(&chs[0], &chs[1], sr, 0.5, c).unwrap();
+        assert!(
+            (brg.bearing_deg - true_deg).abs() <= 2.0,
+            "Bearing ({:.2} deg) and Beamformer ({:.2} deg) must agree on +x 60 deg plane wave!",
+            brg.bearing_deg,
+            best_deg
+        );
     }
 
     #[test]
@@ -1253,6 +1322,42 @@ mod tests {
         );
         assert!(res.slant_range_m > 0.0);
         assert!(res.peak_prominence > 2.0);
+    }
+
+    #[test]
+    fn multipath_range_never_hallucinates_on_stationary_noise_or_pure_sine() {
+        let sr = 48_000.0;
+        let n = 8192;
+
+        // 1. Stationary white noise
+        let mut rng: u64 = 1234567;
+        let noise: Vec<f64> = (0..n)
+            .map(|_| {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (((rng >> 33) as f64) / (u32::MAX as f64) - 0.5) * 0.05
+            })
+            .collect();
+        let r_noise = estimate_multipath_range(&noise, sr, 50.0, 200.0, 1500.0);
+        assert_eq!(r_noise.confidence, 0.0);
+        assert_eq!(r_noise.slant_range_m, 0.0);
+        assert_eq!(r_noise.estimated_depth_m, 0.0);
+        assert_eq!(
+            r_noise.note,
+            "No valid multipath echo peak found above noise floor"
+        );
+
+        // 2. Pure continuous 1 kHz sinusoid (no impulsive echo)
+        let sine: Vec<f64> = (0..n)
+            .map(|i| 0.5 * (2.0 * PI * 1000.0 * i as f64 / sr).sin())
+            .collect();
+        let r_sine = estimate_multipath_range(&sine, sr, 50.0, 200.0, 1500.0);
+        assert_eq!(r_sine.confidence, 0.0);
+        assert_eq!(r_sine.slant_range_m, 0.0);
+        assert_eq!(r_sine.estimated_depth_m, 0.0);
+        assert_eq!(
+            r_sine.note,
+            "No valid multipath echo peak found above noise floor"
+        );
     }
 
     #[test]

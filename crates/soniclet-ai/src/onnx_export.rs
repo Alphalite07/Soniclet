@@ -37,7 +37,7 @@ fn write_str(buf: &mut Vec<u8>, field_num: u32, s: &str) {
     write_bytes(buf, field_num, s.as_bytes());
 }
 
-fn encode_tensor_f32(name: &str, dims: &[i64], data: &[f32]) -> Vec<u8> {
+pub(crate) fn encode_tensor_f32(name: &str, dims: &[i64], data: &[f32]) -> Vec<u8> {
     let mut b = Vec::new();
     // field 1: repeated int64 dims
     for &d in dims {
@@ -56,7 +56,7 @@ fn encode_tensor_f32(name: &str, dims: &[i64], data: &[f32]) -> Vec<u8> {
     b
 }
 
-fn encode_value_info_f32(name: &str, dims: &[i64]) -> Vec<u8> {
+pub(crate) fn encode_value_info_f32(name: &str, dims: &[i64]) -> Vec<u8> {
     // TensorShapeProto: repeated Dimension dim = 1 { int64 dim_value = 1 }
     let mut shape = Vec::new();
     for &d in dims {
@@ -86,7 +86,7 @@ fn encode_attr_int(name: &str, val: i64) -> Vec<u8> {
     a
 }
 
-fn encode_attr_ints(name: &str, vals: &[i64]) -> Vec<u8> {
+pub(crate) fn encode_attr_ints(name: &str, vals: &[i64]) -> Vec<u8> {
     let mut a = Vec::new();
     write_str(&mut a, 1, name);
     for &v in vals {
@@ -96,7 +96,7 @@ fn encode_attr_ints(name: &str, vals: &[i64]) -> Vec<u8> {
     a
 }
 
-fn encode_node(
+pub(crate) fn encode_node(
     name: &str,
     op_type: &str,
     inputs: &[&str],
@@ -118,7 +118,7 @@ fn encode_node(
     n
 }
 
-fn wrap_model_proto(
+pub(crate) fn wrap_model_proto(
     graph_name: &str,
     nodes: &[Vec<u8>],
     initializers: &[Vec<u8>],

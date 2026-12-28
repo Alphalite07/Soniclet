@@ -1,5 +1,6 @@
 import { DEMO_CLIPS } from '../data/presets';
 import type {
+  AiTrainOptions,
   AiTrainResult,
   AudioSummary,
   BearingTrackPoint,
@@ -16,12 +17,14 @@ import type {
   Localize3dTdoaResult,
   Localization2DInfo,
   MultipathRangeResult,
+  PgdfImportResult,
   PitchContourResult,
   PresenceBoutsResult,
   ProgressEventPayload,
   ReefSnapEcology,
   ReferenceItem,
   RustFlowGraph,
+  SegmentationScanResult,
   SelectionRow,
   SelfTestReport,
   SonarRangeRequest,
@@ -331,7 +334,27 @@ interface RustAiTrainResponse {
     accuracy: number;
     macro_f1: number;
     confusion_matrix: number[][];
+    macro_pr_auc?: number;
+    macroPrAuc?: number;
+    optimal_threshold?: number;
+    optimalThreshold?: number;
+    pr_curve?: [number, number][];
+    prCurve?: [number, number][];
+    threshold_curve?: [number, number, number, number][];
+    thresholdCurve?: [number, number, number, number][];
+    per_class_pr_auc?: Record<string, number> | Array<{ label?: string; class?: string; pr_auc?: number; prAuc?: number }>;
+    perClassPrAuc?: Record<string, number>;
+    per_class?: Array<{ label?: string; pr_auc?: number; prAuc?: number }>;
   };
+  macro_pr_auc?: number;
+  macroPrAuc?: number;
+  optimal_threshold?: number;
+  optimalThreshold?: number;
+  pr_curve?: [number, number][];
+  prCurve?: [number, number][];
+  threshold_curve?: [number, number, number, number][];
+  thresholdCurve?: [number, number, number, number][];
+  per_class_pr_auc?: Record<string, number> | Array<{ label?: string; pr_auc?: number; prAuc?: number }>;
   cluster_pts: Array<{
     id: number;
     label: string;
@@ -440,6 +463,7 @@ interface WasmEngineHandle {
     selections_json: string,
     channel: number,
     epochs: number,
+    opts_json?: string | null,
   ) => string;
   build_similarity_and_pca: (selections_json: string, channel: number, k: number) => string;
   search_similar: (start_sec: number, end_sec: number, channel: number, top_k: number) => string;
@@ -533,6 +557,19 @@ interface WasmEngineHandle {
     bin_sec: number,
     max_bout_gap_sec: number,
   ) => string;
+  set_pcen_params?: (
+    time_constant_sec: number,
+    gain: number,
+    bias: number,
+    power: number,
+  ) => string;
+  run_segmentation_scan?: (
+    channel: number,
+    start_sec: number,
+    span_sec: number,
+    threshold: number,
+  ) => string;
+  import_pgdf_bytes?: (bytes: Uint8Array, fallback_sr?: number) => string;
 }
 
 function mapReefEcology(r: RustReefSnapEcology): ReefSnapEcology {
@@ -965,7 +1002,7 @@ export class SonicBackend {
     tStart: number,
     tEnd: number,
     params: DspParams,
-    mode: 'stft' | 'wavelet' | 'cepstrogram' | 'ltsa' | 'mel' = 'stft',
+    mode: 'stft' | 'wavelet' | 'cepstrogram' | 'ltsa' | 'mel' | 'pcen' = 'stft',
     interactive = false,
   ): Promise<SpectrogramTile> {
     if (typeof window !== 'undefined') {
@@ -1735,20 +1772,70 @@ export class SonicBackend {
     selections: SelectionRow[],
     channel: number,
     epochs: number,
+    opts?: AiTrainOptions,
   ): Promise<AiTrainResult> {
     const selectionsJson = JSON.stringify(
       toRustSelectionRecords(selections, this.summary?.name ?? 'session'),
     );
+    const optsJson = opts ? JSON.stringify(opts) : null;
     try {
-      const raw = this.isTauri
-        ? await this.invokeTauri<string>('train_ai_model', {
-            arch,
-            selectionsJson,
-            channel,
-            epochs,
-          })
-        : this.requireWasm().train_ai_model(arch, selectionsJson, channel, epochs);
+      let raw: string;
+      if (this.isTauri) {
+        raw = await this.invokeTauri<string>('train_ai_model', {
+          arch,
+          selectionsJson,
+          channel,
+          epochs,
+          optsJson,
+        });
+      } else {
+        const w = this.requireWasm();
+        raw = w.train_ai_model(arch, selectionsJson, channel, epochs, optsJson);
+      }
       const r = JSON.parse(raw) as RustAiTrainResponse;
+
+      const macroPrAucRaw =
+        r.report?.macro_pr_auc ??
+        r.report?.macroPrAuc ??
+        r.macro_pr_auc ??
+        r.macroPrAuc;
+      const optimalThresholdRaw =
+        r.report?.optimal_threshold ??
+        r.report?.optimalThreshold ??
+        r.optimal_threshold ??
+        r.optimalThreshold;
+      const prCurveRaw =
+        r.report?.pr_curve ?? r.report?.prCurve ?? r.pr_curve ?? r.prCurve;
+      const thresholdCurveRaw =
+        r.report?.threshold_curve ??
+        r.report?.thresholdCurve ??
+        r.threshold_curve ??
+        r.thresholdCurve;
+
+      let perClassPrAuc: Record<string, number> | undefined;
+      const pcRaw =
+        r.report?.per_class_pr_auc ??
+        r.report?.perClassPrAuc ??
+        r.per_class_pr_auc ??
+        r.report?.per_class;
+      if (Array.isArray(pcRaw)) {
+        const map: Record<string, number> = {};
+        for (const item of pcRaw) {
+          const lbl = item.label ?? (item as { class?: string }).class;
+          const val = item.pr_auc ?? item.prAuc;
+          if (lbl && typeof val === 'number' && Number.isFinite(val)) {
+            map[lbl] = val;
+          }
+        }
+        if (Object.keys(map).length > 0) perClassPrAuc = map;
+      } else if (pcRaw && typeof pcRaw === 'object') {
+        const map: Record<string, number> = {};
+        for (const [k, v] of Object.entries(pcRaw)) {
+          if (typeof v === 'number' && Number.isFinite(v)) map[k] = v;
+        }
+        if (Object.keys(map).length > 0) perClassPrAuc = map;
+      }
+
       return {
         modelType: arch,
         epochs: r.history.map((h) => h.epoch),
@@ -1782,6 +1869,17 @@ export class SonicBackend {
         }),
         heldOutMatches: [],
         computeMs: r.compute_ms ?? 0,
+        macroPrAuc:
+          typeof macroPrAucRaw === 'number' && Number.isFinite(macroPrAucRaw)
+            ? macroPrAucRaw
+            : undefined,
+        optimalThreshold:
+          typeof optimalThresholdRaw === 'number' && Number.isFinite(optimalThresholdRaw)
+            ? optimalThresholdRaw
+            : undefined,
+        prCurve: Array.isArray(prCurveRaw) ? prCurveRaw : undefined,
+        thresholdCurve: Array.isArray(thresholdCurveRaw) ? thresholdCurveRaw : undefined,
+        perClassPrAuc,
       };
     } catch (err) {
       throw this.reportError('AiTrain', err);
@@ -2839,6 +2937,198 @@ export class SonicBackend {
       };
     } catch (err) {
       throw this.reportError('PresenceBouts', err);
+    }
+  }
+
+  public async setPcenParams(
+    timeConstantSec: number,
+    gain: number,
+    bias: number,
+    power: number,
+  ): Promise<void> {
+    try {
+      await this.init();
+      if (this.isTauri) {
+        await this.invokeTauri<string>('set_pcen_params', {
+          timeConstantSec,
+          gain,
+          bias,
+          power,
+        });
+      } else {
+        const w = this.requireWasm();
+        if (w.set_pcen_params) {
+          w.set_pcen_params(timeConstantSec, gain, bias, power);
+        }
+      }
+    } catch (err) {
+      throw this.reportError('PcenParams', err);
+    }
+  }
+
+  public async runSegmentationScan(
+    channel: number,
+    startSec: number,
+    spanSec: number,
+    threshold: number,
+  ): Promise<SegmentationScanResult> {
+    try {
+      await this.init();
+      let raw: string | Record<string, unknown>;
+      if (this.isTauri) {
+        raw = await this.invokeTauri<string | Record<string, unknown>>('run_segmentation_scan', {
+          channel,
+          startSec,
+          spanSec,
+          threshold,
+        });
+      } else {
+        const w = this.requireWasm();
+        if (!w.run_segmentation_scan) {
+          throw new Error('run_segmentation_scan is not available in this WASM build');
+        }
+        raw = w.run_segmentation_scan(channel, startSec, spanSec, threshold);
+      }
+      const parsed = (typeof raw === 'string' ? JSON.parse(raw) : raw) as {
+        mask_cols?: number;
+        mask_rows?: number;
+        t_start?: number;
+        t_end?: number;
+        f_min?: number;
+        f_max?: number;
+        mask_probs?: number[];
+        detections?: Array<Record<string, unknown>>;
+        diagnostic_note?: string | null;
+      };
+      const detections: DetectorHit[] = (parsed.detections ?? []).map((d, idx) => {
+        const tStart = Number(d.start_sec ?? d.tStart ?? startSec);
+        const tEnd = Number(d.end_sec ?? d.tEnd ?? tStart + 0.1);
+        const fLow = Number(d.low_freq_hz ?? d.fLow ?? 1000);
+        const fHigh = Number(d.high_freq_hz ?? d.fHigh ?? 12000);
+        const peak = Number(d.peak_freq_hz ?? d.peakFreqHz ?? (fLow + fHigh) * 0.5);
+        const snr = Number(d.snr_db ?? d.snrDb ?? 0);
+        const score = Number(d.confidence ?? d.score ?? 0.85);
+        return {
+          id: String(d.id ?? `yawn-${Date.now()}-${idx}`),
+          detector: String(d.detector ?? 'YAWN-2D-Mask'),
+          tStart: Number.isFinite(tStart) ? tStart : startSec,
+          tEnd: Number.isFinite(tEnd) ? Math.max(tStart + 0.01, tEnd) : startSec + 0.1,
+          fLow: Number.isFinite(fLow) ? fLow : 1000,
+          fHigh: Number.isFinite(fHigh) ? Math.max(fLow + 10, fHigh) : 12000,
+          peakFreqHz: Number.isFinite(peak) ? Math.round(peak) : Math.round((fLow + fHigh) * 0.5),
+          snrDb: Number.isFinite(snr) ? Number(snr.toFixed(1)) : 0,
+          score: Number.isFinite(score) ? Number(score.toFixed(2)) : 0.85,
+          label: String(d.label ?? 'Whistle Contour'),
+          notes: String(d.notes ?? ''),
+        };
+      });
+      return {
+        mask_cols: Number(parsed.mask_cols ?? 0),
+        mask_rows: Number(parsed.mask_rows ?? 0),
+        t_start: Number(parsed.t_start ?? startSec),
+        t_end: Number(parsed.t_end ?? startSec + spanSec),
+        f_min: Number(parsed.f_min ?? 0),
+        f_max: Number(parsed.f_max ?? (this.summary?.sampleRateHz ?? 48000) * 0.5),
+        mask_probs: Array.isArray(parsed.mask_probs) ? parsed.mask_probs : [],
+        detections,
+        diagnostic_note: parsed.diagnostic_note ?? undefined,
+      };
+    } catch (err) {
+      throw this.reportError('SegmentationScan', err);
+    }
+  }
+
+  public async importPgdfBytes(
+    bytes: Uint8Array,
+    fallbackSr?: number,
+  ): Promise<PgdfImportResult> {
+    try {
+      await this.init();
+      const safeSr =
+        typeof fallbackSr === 'number' && Number.isFinite(fallbackSr) && fallbackSr > 0
+          ? Math.round(fallbackSr)
+          : undefined;
+      let raw: string | Record<string, unknown>;
+      if (this.isTauri) {
+        raw = await this.invokeTauri<string | Record<string, unknown>>('import_pgdf_bytes', {
+          bytes: Array.from(bytes),
+          fallbackSr: safeSr ?? null,
+        });
+      } else {
+        const w = this.requireWasm();
+        if (!w.import_pgdf_bytes) {
+          throw new Error('import_pgdf_bytes is not available in this WASM build');
+        }
+        raw = w.import_pgdf_bytes(bytes, safeSr);
+      }
+      const parsed = (typeof raw === 'string' ? JSON.parse(raw) : raw) as {
+        header?: {
+          module_type?: string;
+          module_name?: string;
+          stream_name?: string;
+          header_format?: number;
+        };
+        module_type?: string;
+        module_name?: string;
+        stream_name?: string;
+        file_format?: string | number;
+        detections?: Array<Record<string, unknown>>;
+      };
+      const moduleType = String(parsed.header?.module_type ?? parsed.module_type ?? 'Unknown');
+      const moduleName = String(parsed.header?.module_name ?? parsed.module_name ?? 'PAMGuard');
+      const streamName = String(parsed.header?.stream_name ?? parsed.stream_name ?? '');
+      const fileFormat = String(
+        parsed.file_format ??
+          (parsed.header?.header_format !== undefined
+            ? `PGDF v${parsed.header.header_format}`
+            : 'PGDF'),
+      );
+      const modLabel = moduleName || moduleType || 'PAMGuard PGDF';
+      const detections: SelectionRow[] = (parsed.detections ?? []).map((r, i) => {
+        const b = Number(r.begin_time_sec ?? r.beginTimeSec ?? r.start_sec ?? 0);
+        const eRaw = Number(r.end_time_sec ?? r.endTimeSec ?? r.end_sec ?? b + 0.05);
+        const e = Math.max(b + 0.001, Number.isFinite(eRaw) ? eRaw : b + 0.05);
+        const lo = Number(r.low_freq_hz ?? r.lowFreqHz ?? 100);
+        const hiRaw = Number(r.high_freq_hz ?? r.highFreqHz ?? Math.max(lo + 100, 8000));
+        const hi = Math.max(lo + 10, Number.isFinite(hiRaw) ? hiRaw : lo + 1000);
+        const peak = Number(r.peak_freq_hz ?? r.peakFreqHz ?? Math.round((lo + hi) * 0.5));
+        const snr = Number(r.snr_db ?? r.snrDb ?? r.spl_rms_db ?? 0);
+        const conf = Number(r.confidence ?? 0.9);
+        const lbl = String(r.label ?? modLabel);
+        const sp = String(r.species ?? lbl);
+        const rawStatus = String(r.review_status ?? r.status ?? 'unreviewed').toLowerCase();
+        const status: SelectionRow['status'] =
+          rawStatus === 'accepted' ? 'accepted' : rawStatus === 'rejected' ? 'rejected' : 'unreviewed';
+        const chRaw = Number(r.channel ?? 0);
+        const channel = Number.isFinite(chRaw) ? Math.max(0, chRaw > 0 ? chRaw - 1 : chRaw) : 0;
+        return {
+          id: `pgdf-${Date.now()}-${i}`,
+          beginTimeSec: Number.isFinite(b) ? Number(b.toFixed(4)) : 0,
+          endTimeSec: Number.isFinite(e) ? Number(e.toFixed(4)) : 0.05,
+          lowFreqHz: Math.round(Number.isFinite(lo) ? lo : 100),
+          highFreqHz: Math.round(Number.isFinite(hi) ? hi : 8000),
+          peakFreqHz: Math.round(Number.isFinite(peak) ? peak : (lo + hi) * 0.5),
+          deltaTimeMs: Math.max(1, Math.round((e - b) * 1000)),
+          deltaFreqHz: Math.max(1, Math.round(hi - lo)),
+          snrDb: Number.isFinite(snr) ? Number(snr.toFixed(1)) : 0,
+          label: lbl,
+          species: sp,
+          status,
+          confidence: Number.isFinite(conf) ? Number(conf.toFixed(2)) : 0.9,
+          source: 'detector',
+          channel,
+          notes: String(r.notes ?? `PGDF: ${streamName || modLabel}`),
+        };
+      });
+      return {
+        module_type: moduleType,
+        module_name: moduleName,
+        stream_name: streamName,
+        file_format: fileFormat,
+        detections,
+      };
+    } catch (err) {
+      throw this.reportError('ImportPGDF', err);
     }
   }
 

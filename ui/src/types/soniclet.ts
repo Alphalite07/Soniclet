@@ -24,7 +24,17 @@ export type SubModeId =
   | 'welch'
   | 'triton'
   | 'raven'
-  | 'compare';
+  | 'compare'
+  | 'pcen';
+
+export type WorkspaceTool = 'select' | 'pan' | 'zoom' | 'trace';
+
+export interface PcenParams {
+  timeConstantSec: number;
+  gain: number;
+  bias: number;
+  power: number;
+}
 
 export type HpssMode = 'off' | 'harmonic' | 'percussive';
 
@@ -376,6 +386,13 @@ export interface SoundscapeResult {
   computeMs: number;
 }
 
+export interface AiTrainOptions {
+  use_pcen?: boolean;
+  neg_mining?: 'off' | 'uniform' | 'hard';
+  neg_ratio?: number;
+  time_jitter_pct?: number;
+}
+
 export interface AiTrainResult {
   modelType: 'agile_mlp' | 'spec_cnn' | 'rocca_rf';
   epochs: number[];
@@ -388,6 +405,31 @@ export interface AiTrainResult {
   pcaPoints: { x: number; y: number; label: string; id: string; tSec: number; cluster: number }[];
   heldOutMatches: { id: string; tSec: number; similarity: number; predicted: string; fPeakHz: number }[];
   computeMs: number;
+  macroPrAuc?: number;
+  optimalThreshold?: number;
+  prCurve?: [number, number][];
+  thresholdCurve?: [number, number, number, number][];
+  perClassPrAuc?: Record<string, number>;
+}
+
+export interface SegmentationScanResult {
+  mask_cols: number;
+  mask_rows: number;
+  t_start: number;
+  t_end: number;
+  f_min: number;
+  f_max: number;
+  mask_probs: number[];
+  detections: DetectorHit[];
+  diagnostic_note?: string;
+}
+
+export interface PgdfImportResult {
+  module_type: string;
+  module_name: string;
+  stream_name: string;
+  file_format: string;
+  detections: SelectionRow[];
 }
 
 export interface ReferenceItem {

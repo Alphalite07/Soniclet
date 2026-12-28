@@ -256,9 +256,10 @@ impl SonicletWasmEngine {
         selections_json: String,
         channel: usize,
         epochs: usize,
+        opts_json: Option<String>,
     ) -> Result<String, JsValue> {
         self.inner
-            .train_ai_model(arch, selections_json, channel, epochs)
+            .train_ai_model(arch, selections_json, channel, epochs, opts_json)
             .map_err(|e| JsValue::from_str(&e))
     }
 
@@ -514,6 +515,40 @@ impl SonicletWasmEngine {
     pub fn set_hpss_mode(&mut self, mode: String) -> Result<String, JsValue> {
         self.inner
             .set_hpss_mode(mode)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn set_pcen_params(
+        &mut self,
+        time_constant_sec: f64,
+        gain: f64,
+        bias: f64,
+        power: f64,
+    ) -> Result<String, JsValue> {
+        self.inner
+            .set_pcen_params(time_constant_sec, gain, bias, power)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn run_segmentation_scan(
+        &mut self,
+        channel: Option<usize>,
+        start_sec: f64,
+        span_sec: f64,
+        threshold: f64,
+    ) -> Result<String, JsValue> {
+        self.inner
+            .run_segmentation_scan(channel, start_sec, span_sec, threshold)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn import_pgdf_bytes(
+        &self,
+        bytes: Vec<u8>,
+        fallback_sr: Option<u32>,
+    ) -> Result<String, JsValue> {
+        self.inner
+            .import_pgdf_bytes(bytes, fallback_sr)
             .map_err(|e| JsValue::from_str(&e))
     }
 

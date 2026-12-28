@@ -1010,8 +1010,8 @@ mod flowchart_tests {
                 let t_ms = d as f64 / 100.0;
                 let env = (-0.5 * (t_ms / 0.14).powi(2)).exp();
                 let val = 1500.0 * env * (2.0 * PI * (36.0 * t_ms + 10.0 * t_ms * t_ms)).cos();
-                ch0[(c + d) as usize] = val;
-                ch1[(c + d + 50) as usize] = val; // 60 deg bearing!
+                ch0[(c + d + 50) as usize] = val;
+                ch1[(c + d) as usize] = val; // +x 60 deg bearing (ch1 leads ch0 by 0.5 ms)!
             }
         }
         let g = FlowGraph::preset_beaked_whale_bearing();

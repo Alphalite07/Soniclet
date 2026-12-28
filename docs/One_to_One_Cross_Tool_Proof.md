@@ -57,7 +57,7 @@ Executed via [`scripts/run_matlab_triton_reference.m`](../scripts/run_matlab_tri
 
 ## 5. Continuous Streaming Playback & Multi-GB Constant-RAM Verification
 - **Continuous Multi-Hour Disk Streaming (`cpal` + Web Audio):** Verified streaming **`65+` continuous seconds** of a 345 MB / 96 kHz / 30-minute coastal SoundTrap WAV through a bounded **`1.0 MiB` (`262,144` `f32`) ring buffer** with locked constant gain (zero volume pumping), `±0.15 s` overlap-halo zero-phase filtering (zero chunk-boundary clicks), and `0` dropouts (`cargo test -p soniclet-desktop`).
-- **True `O(1)` Streaming CLI & 64-Bit RF64:** `soniclet-cli ltsa` computes full 30-minute 345 MB LTSA in `1.53 s`, and 64-bit RF64 `> 4.5 GB` offset arithmetic passes without `u32` truncation (`139/139` workspace tests).
+- **True `O(1)` Streaming CLI & 64-Bit RF64:** `soniclet-cli ltsa` computes full 30-minute 345 MB LTSA in `1.53 s`, and 64-bit RF64 `> 4.5 GB` offset arithmetic passes without `u32` truncation (**`159/159`** workspace tests).
 
 ---
 
@@ -103,7 +103,7 @@ All **24** detector pipelines were audited end-to-end across four independent ve
 
 To eliminate any residual false positives under extreme field conditions, every single one of the **24** UI detector modes was independently audited 1-to-1 against **LIVE MATLAB R2026b Triton / `Bm-Bcall-Detector`**, **Upstream PAMGuard**, and **Raven Pro / SciPy / Lillis (2017) / WebRTC** references, AND stressed against **3 adversarial false-positive traps** plus a **Chunk-Seam Zero-Glitch check** and **Pro Settings / Cache / Session / 2-Step Factory Reset / Recent Files Playwright E2E**:
 
-- **Direct 1-to-1 External Reference (`24/24 PASS`):** Verified on calibrated targets and real DCLDE 2011 recordings (`0` blocking defects; `139/139` passing Rust workspace tests).
+- **Direct 1-to-1 External Reference (`25/25 PASS`):** Verified on calibrated targets and real NOAA DCLDE 2011/2013/2027, SanctSound `PM01_01`/`PM01_02`, BirdNET, and `scikit-maad` recordings (`0` blocking defects; **`159/159`** passing Rust workspace tests; full per-detector external URLs, TP/FP/FN/F1, and portable CLI commands in [`docs/Verification_Dossier.md`](Verification_Dossier.md)).
 - **Trap 1 (`-70 dBFS` Stationary Gaussian Noise):** **`24/24 PASS` (`0` FP)** — every detector respects the `-62.0 dBFS RMS / -48.0 dBFS peak` noise floor (or Nyquist guard) and emits an actionable `diagnostic_note`.
 - **Trap 2 (Real 96 kHz Coastal SoundTrap Reef Recording — Snapping Shrimp):** **`8/8 PASS` (`0` FP)** across all 8 non-shrimp cetacean & low-frequency detectors (`beaked`, `nbhf`, `airgun`, `fin_whale`, `ship`, `sperm_ipi`, `right_whale`, `xcorr_blue_bcall`). Broadband impulsive click/reef/energy modes respond as expected to real reef activity.
 - **Trap 3 (Out-of-Band Tone / Wrong-Species / Below-Nyquist / Mono / Digital Silence):** **`24/24 PASS` (`0` FP)** — every mode rejects out-of-band energy, non-periodic transients, pure sines, below-Nyquist sample rates, and mono inputs cleanly.
@@ -133,7 +133,7 @@ To eliminate any residual false positives under extreme field conditions, every 
 | 19 | `xcorr_blue_bcall` | LIVE MATLAB R2026b `Bm-Bcall-Detector` (`2/2`, `F1=1.000`, MAE `128 ms`) | `0` FP | **`0` FP (must=0)** | `0` FP (500 Hz tone) | **PASS** |
 | 20 | `xcorr_fish` | Triton Fish-Detector Template ZNCC (`4/4`, `F1=1.000`, MAE `119 ms`) | `0` FP | `0` events | `0` FP (5 kHz tone) | **PASS** |
 | 21 | `bearing` | GCC-PHAT SciPy / PAMGuard Stereo TDOA (`0.500 vs 0.500 ms`, `60.0°`, MAE `0.0°`) | `0` FP | `0` (mono guard) | `0` FP (mono guard) | **PASS** |
-| 22 | `beamformer` | Delay-and-Sum 4-ch ULA Beamformer (`120.0°`, MAE `0.0°`) | `0` FP | `0` (mono guard) | `0` FP (mono guard) | **PASS** |
+| 22 | `beamformer` | Delay-and-Sum 4-ch ULA Beamformer (unified `+x = 0°` convention: `60.0°`, MAE `0.0°`) | `0` FP | `0` (mono guard) | `0` FP (mono guard) | **PASS** |
 | 23 | `reef_snap` | Lillis et al. (2017) / SciPy Reef Snap Rate (`10.0 vs 10.0 snaps/s`, MAE `0.0/s`) | `0` FP | `10` reef bouts | `0` FP (500 Hz sine) | **PASS** |
 | 24 | `vad` | WebRTC / SciPy Short-Time Energy VAD (`3/3`, `F1=1.000`, MAE `2.5 ms`) | `0` FP | `2` active segs | `0` FP (digital silence) | **PASS** |
 | 25 | `nonlinear_nlp` | Wilden et al. (1998) / Fitch et al. (2002) / Tyson et al. (2007) / Sun (2002) SHR, Biphonation `f₀+g₀`, `|Δf₀|` Jumps, Chaos, Burst-Pulses, Jitter % & Shimmer dB | `0` FP | Reef impulse-gated | `0` FP (pure sine) | **PASS** |
@@ -145,10 +145,16 @@ To eliminate any residual false positives under extreme field conditions, every 
 - **100% Full-File Detection Coverage (A1) on Anonymized `96 kHz Coastal SoundTrap Reef Recording (30 min, 345 MB)`:**
   - Verified **6/6 five-minute time bins** (`0–5`, `5–10`, `10–15`, `15–20`, `20–25`, `25–30 min`) with **`153,884` SPICE clicks** and **`57,185` classified clicks** spanning the full `0–30 min` recording without early-cap truncation.
   - Combines a **500-bin full-timeline `density_histogram`**, a **progressive uniform temporal-stratified UI display cap (`20,000` boxes)**, and **lossless scientific TPWS export (`500,000` engine / `1,000,000` CLI)**.
-- **60–120 FPS Zero-Lag Spectrogram & Minimap Performance:**
-  - GPU UV pan/zoom preview (`u_uvOffset`, `u_uvScale`) with **1-in-flight latest-wins coalescer + `55 ms` interactive dispatch cooldown** (`11` IPCs across 40 rapid drags).
-  - **32-entry LRU tile cache**: `0.5–0.8 ms` cache hit, `15.5 ms` cold 96 kHz / 30 s tile with zero `15.625 s` truncation.
-  - **`0` IPC calls & `0` `texImage2D` uploads** during Brightness, Contrast, Min/Max dB, and Colormap drags, plus lock-free `RwLock` waveform/telemetry.
-- **Advanced Localization & Pro Bioacoustics Toolkit:**
-  - **3D Volumetric TDOA `(x, y, z)` + GDOP:** `< 0.1 m` synthetic 3D localization error; **Moving-Boat TMA** with L/R ambiguity & Kalman-RTS track smoothing; **Single-Hydrophone Multipath Echo Ranging** (Thode 2004; Nosal & Frazer 2006).
-  - **HPSS (`Off | Harmonic | Percussive`, FitzGerald 2010):** `≥ 8 dB` harmonic/percussive separation gain; **Live `f₀` / HNR Overlay**; **Manual Point-Click Whistle Contour Tracer** (50 ROCCA + NLP metrics); **Francois-Garrison Passive Sonar Detection-Range Calculator** (Francois & Garrison 1982); **Acoustic Presence & Call-Bout Matrix + CSV**; Side-by-Side **`Compare A | B`** (`12` Workspace submodes, `24` Flowchart node types, `77` verified references).
+- **120 FPS Zero-Lag Spectrogram, LTSA Underlay, `2×` Buffered Panning & Human-First Ergonomics:**
+  - GPU UV pan/zoom preview (`u_uvOffset`, `u_uvScale`) + **LTSA underlay & `2×` buffered panning** with 1-in-flight latest-wins coalescer + `55 ms` interactive dispatch cooldown (`11` IPCs across 40 rapid drags) and **32-entry LRU tile cache** (`0.5–0.8 ms` hit, `15.5 ms` cold 96 kHz / 30 s tile with zero `15.625 s` truncation).
+  - **`dTileIPC = 0` & `dTexUpload = 0`** during Brightness, Contrast, Min/Max dB, Colormap drags, and GPU **`Alt+Scroll` / Y-ruler / Quick Band** frequency zoom (`7/7` Playwright E2E PASS across `6/6` theme × viewport cells, `0` console/page/404 errors).
+  - Wave 1–2 Human-First Ergonomics: 4-Tool Pill (`Select (S) / Pan (P) / Zoom (Z) / Trace (C)`), `Shift+Scroll` horizontal pan, `Auto-dB (A)`, `Ctrl+G` Go To Time, and collapsible Everyday-First Inspector accordions.
+- **5 YAWN Bioacoustic Upgrades Cross-Tool Parity (`5/5 PASS`):**
+  - **PCEN Spectrogram Submode (#13)** (Lostanlen et al. 2019): **`0.000e+00`** max abs error vs. Python `librosa.pcen`.
+  - **Interactive `PR-AUC` & Threshold-vs-F1 Slider:** **`2.853e-08`** abs error vs. `sklearn.metrics.average_precision_score` (`0.67873013` vs. `0.67873016`).
+  - **Zero-Leakage Hard-Negative Mining + `±25%` Time-Shift Jitter:** Verified end-to-end in AI Studio UI audit.
+  - **2D Segmentation-Mask ONNX (`YAWN`, Palmer 2023):** **`1.192e-07`** max abs error vs. Python `onnxruntime.InferenceSession`.
+  - **Direct PAMGuard `.pgdf` Big-Endian Binary Importer:** Valid whistle (`2` contours) & click (`3` clicks) parsing + zero-panic corrupt-byte safety.
+- **5 Analytical Localizers (`5/5 PASS`) & Pro Bioacoustics Toolkit:**
+  - **Stereo TDOA** (`60.00°`, `0.00°` err + `20` DCLDE 2027 bearings), **2D Beamformer + Gauss-Newton** (`60.0°`, `0.0°` err, unified `+x = 0°` sign convention), **3D Volumetric TDOA + GDOP** (`0.0 m` err), **Moving-Boat TMA (Kalman-RTS)** (`0.0 m` / `0.0°` err), and **Single-Hydrophone Multipath Echo Ranging** (`4.00 ms` / `0.0 ms` err, `175.0 m` slant range, `0` FP on noise/sine; Thode 2004; Nosal & Frazer 2006).
+  - **HPSS (`Off | Harmonic | Percussive`, FitzGerald 2010):** `≥ 8 dB` harmonic/percussive separation gain; **Live `f₀` / HNR Overlay**; **Manual Point-Click Whistle Contour Tracer** (50 ROCCA + NLP metrics); **Francois-Garrison Passive Sonar Detection-Range Calculator** (Francois & Garrison 1982); **Acoustic Presence & Call-Bout Matrix + CSV**; Side-by-Side **`Compare A | B`** (**`13`** Workspace submodes, **`24`** Flowchart node types, **`79`** live-verified references).

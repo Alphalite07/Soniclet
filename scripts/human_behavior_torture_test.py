@@ -225,16 +225,25 @@ def run_part_b_smoothness(page: Page, base_url: str) -> dict[str, Any]:
     page.wait_for_timeout(1500)
 
     # Ensure Inspector Drawer is open (if sliders aren't visible, click Inspector toggle)
-    if page.locator("label:has-text('Colormap') select").count() == 0:
+    cmap_sel_loc = page.locator("#insp-colormap, label:has-text('Colormap') select").first
+    if cmap_sel_loc.count() == 0:
         insp_btn = page.locator("button[title*='Inspector']").first
         if insp_btn.count() > 0:
             insp_btn.click()
             page.wait_for_timeout(300)
 
+    # Expand Fine Display accordion if Brightness/Contrast are tucked inside a <details>
+    fine_summary = page.locator("summary:has-text('Brightness'), summary:has-text('Fine Display'), summary:has-text('Display')").first
+    if fine_summary.count() > 0:
+        is_open = fine_summary.evaluate("el => Boolean(el.closest('details')?.open)")
+        if not is_open:
+            fine_summary.click()
+            page.wait_for_timeout(150)
+
     # 1. Display Sliders & Colormap -> zero IPC, zero texture upload, renderCount > 0
     perf_before_sliders = _get_perf(page)
 
-    cmap_select = page.locator("label:has-text('Colormap') select").first
+    cmap_select = page.locator("#insp-colormap, label:has-text('Colormap') select").first
     assert cmap_select.count() == 1, "Colormap select not found"
     cmap_options = cmap_select.evaluate("el => Array.from(el.options).map(o => o.value)")
     target_cmap = "magma" if "magma" in cmap_options else cmap_options[-1]

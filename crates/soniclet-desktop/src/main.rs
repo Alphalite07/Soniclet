@@ -541,9 +541,10 @@ async fn train_ai_model(
     selections_json: String,
     channel: usize,
     epochs: usize,
+    opts_json: Option<String>,
 ) -> Result<String, String> {
     run_engine_blocking(&state, move |eng| {
-        eng.train_ai_model(arch, selections_json, channel, epochs)
+        eng.train_ai_model(arch, selections_json, channel, epochs, opts_json)
     })
     .await
 }
@@ -652,6 +653,43 @@ fn set_hpss_mode(state: State<'_, AppState>, mode: String) -> Result<String, Str
     let res = eng.set_hpss_mode(mode);
     sync_fast_snapshots(&eng, &state.fast_mipmap, &state.fast_telemetry);
     res
+}
+
+#[tauri::command]
+fn set_pcen_params(
+    state: State<'_, AppState>,
+    time_constant_sec: f64,
+    gain: f64,
+    bias: f64,
+    power: f64,
+) -> Result<String, String> {
+    let mut eng = lock_engine(&state)?;
+    let res = eng.set_pcen_params(time_constant_sec, gain, bias, power);
+    sync_fast_snapshots(&eng, &state.fast_mipmap, &state.fast_telemetry);
+    res
+}
+
+#[tauri::command]
+async fn run_segmentation_scan(
+    state: State<'_, AppState>,
+    channel: Option<usize>,
+    start_sec: f64,
+    span_sec: f64,
+    threshold: f64,
+) -> Result<String, String> {
+    run_engine_blocking(&state, move |eng| {
+        eng.run_segmentation_scan(channel, start_sec, span_sec, threshold)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn import_pgdf_bytes(
+    state: State<'_, AppState>,
+    bytes: Vec<u8>,
+    fallback_sr: Option<u32>,
+) -> Result<String, String> {
+    run_engine_blocking(&state, move |eng| eng.import_pgdf_bytes(bytes, fallback_sr)).await
 }
 
 #[tauri::command]
@@ -1379,6 +1417,9 @@ fn main() {
             set_memory_budget,
             clear_caches,
             set_hpss_mode,
+            set_pcen_params,
+            run_segmentation_scan,
+            import_pgdf_bytes,
             compute_pitch_contour,
             analyze_traced_contour,
             localize_3d_tdoa,

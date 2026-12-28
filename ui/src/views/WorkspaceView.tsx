@@ -5,19 +5,25 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Download,
   Eraser,
   Eye,
   EyeOff,
   FolderOpen,
+  Hand,
   Loader2,
   Maximize2,
+  MousePointer2,
   PenTool,
   Play,
+  RotateCcw,
+  ScanSearch,
   SkipBack,
   SkipForward,
   Sliders,
   Sparkles,
+  SunMedium,
   Trash2,
   X,
   ZoomIn,
@@ -35,13 +41,16 @@ import type {
   DetectorHit,
   DetectorScope,
   DspParams,
+  PcenParams,
   PitchContourResult,
   ProgressEventPayload,
+  SegmentationScanResult,
   SelectionRow,
   SpectrogramTile,
   SubModeId,
   TracedContourResult,
   WaveformData,
+  WorkspaceTool,
 } from '../types/soniclet';
 
 function formatMMSS(sec: number): string {
@@ -62,15 +71,20 @@ interface WorkspaceViewProps {
   ltsaTile: SpectrogramTile | null;
   waveform: WaveformData | null;
   params: DspParams;
+  pcenParams: PcenParams;
   calibration: CalibrationState;
   channel: number;
   viewStartSec: number;
   viewEndSec: number;
+  freqMinHz: number;
+  freqMaxHz: number;
+  activeTool: WorkspaceTool;
   playheadSec: number;
   selections: SelectionRow[];
   selectedRowId: string | null;
   hits: DetectorHit[];
   densityHistogram?: number[];
+  segmentationMask?: SegmentationScanResult | null;
   globalWaveformPeak?: number;
   defaultScope?: DetectorScope;
   detectorBusy: boolean;
@@ -79,7 +93,13 @@ interface WorkspaceViewProps {
   replaceDetections: boolean;
   onChangeSubmode: (m: SubModeId) => void;
   onChangeParams: (patch: Partial<DspParams>) => void;
+  onChangePcenParams: (patch: Partial<PcenParams>) => void;
   onChangeViewRange: (s: number, e: number) => void;
+  onChangeFreqRange: (fMin: number, fMax: number) => void;
+  onChangeTool: (tool: WorkspaceTool) => void;
+  onAutoDb: () => void;
+  onOpenGoToTime?: () => void;
+  onClearSegmentationMask?: () => void;
   onScrubbingChange?: (scrubbing: boolean) => void;
   onSeek: (sec: number) => void;
   onAddSelection: (sel: Omit<SelectionRow, 'id'>) => void;
@@ -88,6 +108,7 @@ interface WorkspaceViewProps {
   onDeleteSelection: (id: string) => void;
   onUpdateSelection: (id: string, patch: Partial<SelectionRow>) => void;
   onPlaySelection: (sel: SelectionRow) => void;
+  onPlaySelectionLoop?: (sel: SelectionRow) => void;
   onToggleShowOverlays: () => void;
   onToggleReplaceDetections: () => void;
   onClearHits: () => void;
@@ -117,6 +138,7 @@ const SUBMODES: { id: SubModeId; label: string }[] = [
   { id: 'ltsa', label: 'LTSA' },
   { id: 'multiline', label: 'Multi-Line' },
   { id: 'mel', label: 'Mel' },
+  { id: 'pcen', label: 'PCEN' },
   { id: 'wavelet', label: 'Wavelet' },
   { id: 'cepstrogram', label: 'Cepstrogram' },
   { id: 'surface3d', label: '3D Surface' },
@@ -169,15 +191,20 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   ltsaTile,
   waveform,
   params,
+  pcenParams,
   calibration,
   channel,
   viewStartSec,
   viewEndSec,
+  freqMinHz,
+  freqMaxHz,
+  activeTool,
   playheadSec,
   selections,
   selectedRowId,
   hits,
   densityHistogram,
+  segmentationMask = null,
   globalWaveformPeak,
   defaultScope,
   detectorBusy,
@@ -186,7 +213,13 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   replaceDetections,
   onChangeSubmode,
   onChangeParams,
+  onChangePcenParams,
   onChangeViewRange,
+  onChangeFreqRange,
+  onChangeTool,
+  onAutoDb,
+  onOpenGoToTime,
+  onClearSegmentationMask,
   onScrubbingChange,
   onSeek,
   onAddSelection,
@@ -194,6 +227,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   onTriageSelection,
   onDeleteSelection,
   onPlaySelection,
+  onPlaySelectionLoop,
   onToggleShowOverlays,
   onToggleReplaceDetections,
   onClearHits,
@@ -224,11 +258,23 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   const [pitchBusy, setPitchBusy] = useState(false);
   const [pitchContour, setPitchContour] = useState<PitchContourResult | null>(null);
 
-  // Wave 3: Manual point-click whistle contour tracer
-  const [traceMode, setTraceMode] = useState(false);
+  // Manual point-click whistle contour tracer (synced with activeTool === 'trace')
+  const traceMode = activeTool === 'trace';
   const [tracedPoints, setTracedPoints] = useState<[number, number][]>([]);
   const [traceBusy, setTraceBusy] = useState(false);
   const [traceResult, setTraceResult] = useState<TracedContourResult | null>(null);
+
+  const isFreqZoomed = freqMinHz > 1 || freqMaxHz < nyqHz - 1;
+  const bandChips = useMemo(() => {
+    const candidates: { id: string; label: string; lo: number; hi: number; visible: boolean }[] = [
+      { id: 'full', label: 'Full', lo: 0, hi: nyqHz, visible: true },
+      { id: '0-1k', label: '0–1k', lo: 0, hi: 1000, visible: nyqHz >= 1000 },
+      { id: '0-5k', label: '0–5k', lo: 0, hi: 5000, visible: nyqHz >= 5000 },
+      { id: '0-20k', label: '0–20k', lo: 0, hi: 20000, visible: nyqHz >= 20000 },
+      { id: '10k-nyq', label: '10k–Nyq', lo: 10000, hi: nyqHz, visible: nyqHz > 10500 },
+    ];
+    return candidates.filter((c) => c.visible);
+  }, [nyqHz]);
 
   // Wave 3: Compare A | B secondary tile
   const [compareChannelB, setCompareChannelB] = useState(1);
@@ -664,20 +710,119 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             f₀ / HNR
           </button>
 
-          {/* Wave 3: Manual Point-Click Whistle Contour Tracer Toggle */}
+          {/* 4-Tool Mode Switcher Pill: Select (S) | Pan (P) | Zoom (Z) | Trace (C) */}
+          <div
+            className="inline-flex items-center p-0.5 rounded-sm bg-[var(--bg-app)] border border-[var(--border)] text-[10.5px]"
+            role="group"
+            aria-label="Workspace Tool Mode"
+          >
+            {(
+              [
+                ['select', 'Select', 'Select Box Tool (S)', MousePointer2],
+                ['pan', 'Pan', '120 FPS Pan Time & Freq Tool (P)', Hand],
+                ['zoom', 'Zoom', '2D Time & Freq Zoom Box Tool (Z)', ScanSearch],
+                ['trace', 'Trace', 'Manual Point-Click Whistle Contour Tracer (C)', PenTool],
+              ] as const
+            ).map(([id, label, tip, Icon]) => {
+              const active = activeTool === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => onChangeTool(id === 'trace' && active ? 'select' : id)}
+                  title={tip}
+                  className={`px-1.5 py-0.5 rounded-xs font-medium flex items-center gap-1 whitespace-nowrap transition-colors ${
+                    active
+                      ? id === 'trace'
+                        ? 'bg-[var(--warn-soft)] text-[var(--warn)] font-semibold'
+                        : 'bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <Icon className="w-3 h-3" />
+                  <span>{label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
+      {/* Ergonomics Bar: Quick Frequency Band Chips + Auto-dB (A) + Go To Time (Ctrl+G) + Mask Badge */}
+      <div className="min-h-[30px] shrink-0 px-2.5 py-0.5 border-b border-[var(--border)] bg-[var(--bg-app)] flex flex-wrap items-center justify-between gap-1.5 text-[10.5px]">
+        <div className="flex flex-wrap items-center gap-1 min-w-0">
+          <span className="text-[10px] font-mono-num uppercase text-[var(--text-muted)] mr-0.5">
+            Band
+          </span>
+          {bandChips.map((chip) => {
+            const active =
+              Math.abs(freqMinHz - chip.lo) < 5 && Math.abs(freqMaxHz - chip.hi) < 5;
+            return (
+              <button
+                key={chip.id}
+                type="button"
+                onClick={() => onChangeFreqRange(chip.lo, chip.hi)}
+                className={`px-1.5 py-0.5 rounded-xs border font-mono-num text-[10px] transition-colors ${
+                  active
+                    ? 'border-[var(--accent)]/60 bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+                    : 'border-[var(--border)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)]'
+                }`}
+                title={`Zoom frequency axis to ${chip.lo}–${Math.round(chip.hi)} Hz (Alt+Scroll or drag Y-axis)`}
+              >
+                {chip.label}
+              </button>
+            );
+          })}
+          {isFreqZoomed && (
+            <button
+              type="button"
+              onClick={() => onChangeFreqRange(0, nyqHz)}
+              className="px-1.5 py-0.5 rounded-xs border border-[var(--accent)]/50 bg-[var(--accent-soft)] text-[var(--accent)] font-mono-num text-[10px] flex items-center gap-1"
+              title="Reset Frequency Band to Full Nyquist"
+            >
+              <RotateCcw className="w-2.5 h-2.5" />
+              Reset Freq ({(freqMinHz / 1000).toFixed(1)}–{(freqMaxHz / 1000).toFixed(1)}k)
+            </button>
+          )}
+          {segmentationMask && (
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-xs border border-[#10b981]/50 bg-[#10b981]/15 text-[#10b981] font-mono-num text-[10px]">
+              YAWN Mask ({segmentationMask.detections.length} contours)
+              {onClearSegmentationMask && (
+                <button
+                  type="button"
+                  onClick={onClearSegmentationMask}
+                  aria-label="Clear segmentation mask"
+                  className="hover:opacity-75"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
-            onClick={() => setTraceMode((v) => !v)}
-            className={`px-1.5 py-0.5 rounded-sm border text-[10.5px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap ${
-              traceMode
-                ? 'border-[var(--warn)] bg-[var(--warn-soft)] text-[var(--warn)] font-semibold'
-                : 'border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--accent)]'
-            }`}
-            title="Manual Point-Click Whistle Contour Tracer (ROCCA + NLP analysis)"
+            onClick={onAutoDb}
+            disabled={!tile}
+            title="Auto-Contrast Visible Window (5th–99.5th pct) [A]"
+            className="px-1.5 py-0.5 rounded-xs border border-[var(--border)] bg-[var(--bg-surface)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-40 text-[10px] font-medium text-[var(--text-secondary)] flex items-center gap-1"
           >
-            <PenTool className="w-3 h-3" />
-            Trace
+            <SunMedium className="w-3 h-3 text-[var(--accent)]" />
+            Auto-dB
           </button>
+          {onOpenGoToTime && (
+            <button
+              type="button"
+              onClick={onOpenGoToTime}
+              title="Go To Time (Ctrl+G)"
+              className="px-1.5 py-0.5 rounded-xs border border-[var(--border)] bg-[var(--bg-surface)] hover:border-[var(--accent)] hover:text-[var(--accent)] text-[10px] font-mono-num text-[var(--text-secondary)] flex items-center gap-1"
+            >
+              <Clock className="w-3 h-3 text-[var(--accent)]" />
+              Go To
+            </button>
+          )}
         </div>
       </div>
 
@@ -1041,9 +1186,85 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         </div>
       )}
 
+      {/* Submode #13: Inline PCEN Parameters Strip */}
+      {submode === 'pcen' && (
+        <div className="shrink-0 px-3 py-1.5 border-b border-[var(--border)] bg-[var(--bg-elevated)] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <div className="flex items-center gap-2">
+            <span className="font-semibold text-[var(--accent)]">
+              PCEN (Per-Channel Energy Normalization)
+            </span>
+            <span className="text-[10px] text-[var(--text-muted)] hidden md:inline">
+              Adaptive AGC background whitening (Wang et al. 2017 / Lostanlen et al. 2019)
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 font-mono-num text-[10.5px]">
+            <label className="flex items-center gap-1 text-[var(--text-secondary)]" title="AGC Time Constant T (seconds)">
+              T(s)
+              <input
+                type="number"
+                step={0.05}
+                min={0.02}
+                max={5.0}
+                value={pcenParams.timeConstantSec}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (Number.isFinite(v) && v >= 0.01) onChangePcenParams({ timeConstantSec: v });
+                }}
+                className="w-14 bg-[var(--bg-app)] border border-[var(--border)] rounded-xs px-1 py-0.5 text-[var(--text-primary)]"
+              />
+            </label>
+            <label className="flex items-center gap-1 text-[var(--text-secondary)]" title="Gain α (0.0–1.0)">
+              α
+              <input
+                type="number"
+                step={0.05}
+                min={0.0}
+                max={1.0}
+                value={pcenParams.gain}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (Number.isFinite(v) && v >= 0) onChangePcenParams({ gain: Math.min(1.0, v) });
+                }}
+                className="w-14 bg-[var(--bg-app)] border border-[var(--border)] rounded-xs px-1 py-0.5 text-[var(--text-primary)]"
+              />
+            </label>
+            <label className="flex items-center gap-1 text-[var(--text-secondary)]" title="Bias δ (stabilizer)">
+              δ
+              <input
+                type="number"
+                step={0.5}
+                min={0.1}
+                max={20.0}
+                value={pcenParams.bias}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (Number.isFinite(v) && v > 0) onChangePcenParams({ bias: v });
+                }}
+                className="w-14 bg-[var(--bg-app)] border border-[var(--border)] rounded-xs px-1 py-0.5 text-[var(--text-primary)]"
+              />
+            </label>
+            <label className="flex items-center gap-1 text-[var(--text-secondary)]" title="Root Compression Power r">
+              r
+              <input
+                type="number"
+                step={0.05}
+                min={0.05}
+                max={1.0}
+                value={pcenParams.power}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (Number.isFinite(v) && v > 0) onChangePcenParams({ power: Math.min(1.0, v) });
+                }}
+                className="w-14 bg-[var(--bg-app)] border border-[var(--border)] rounded-xs px-1 py-0.5 text-[var(--text-primary)]"
+              />
+            </label>
+          </div>
+        </div>
+      )}
+
       {/* Mode Content */}
       <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-        {(submode === 'studio' || submode === 'ltsa' || submode === 'mel') && (
+        {(submode === 'studio' || submode === 'ltsa' || submode === 'mel' || submode === 'pcen') && (
           <>
             <WaveformStrip
               waveform={waveform}
@@ -1055,15 +1276,20 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             <div className="flex-1 min-h-0">
               <SpectrogramCanvas
                 tile={submode === 'ltsa' ? (ltsaTile ?? tile) : tile}
+                underlayTile={submode === 'ltsa' ? null : ltsaTile}
                 params={params}
                 totalDurationSec={totalDur}
                 viewStartSec={submode === 'ltsa' ? 0 : viewStartSec}
                 viewEndSec={submode === 'ltsa' ? totalDur : viewEndSec}
+                freqMinHz={freqMinHz}
+                freqMaxHz={freqMaxHz}
+                activeTool={activeTool}
                 playheadSec={playheadSec}
                 selections={selections}
                 selectedRowId={selectedRowId}
                 hits={hits}
                 densityHistogram={densityHistogram}
+                segmentationMask={segmentationMask}
                 showOverlays={showOverlays}
                 activeProgress={activeProgress}
                 pitchContour={pitchEnabled ? pitchContour : null}
@@ -1074,6 +1300,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 title={`${title}${submode !== 'studio' ? ` (${submode.toUpperCase()})` : ''}`}
                 onChangeParams={onChangeParams}
                 onChangeViewRange={onChangeViewRange}
+                onChangeFreqRange={onChangeFreqRange}
+                onAutoDb={onAutoDb}
                 onScrubbingChange={onScrubbingChange}
                 onSeek={onSeek}
                 onAddSelection={onAddSelection}
@@ -1081,6 +1309,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 onTriageSelection={onTriageSelection}
                 onDeleteSelection={onDeleteSelection}
                 onPlaySelection={onPlaySelection}
+                onPlaySelectionLoop={onPlaySelectionLoop}
                 onRunQuickDetector={triggerDetectorRun}
               />
             </div>
@@ -1277,14 +1506,19 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               <div className="flex-1 min-h-0">
                 <SpectrogramCanvas
                   tile={tile}
+                  underlayTile={ltsaTile}
                   params={params}
                   totalDurationSec={totalDur}
                   viewStartSec={viewStartSec}
                   viewEndSec={viewEndSec}
+                  freqMinHz={freqMinHz}
+                  freqMaxHz={freqMaxHz}
+                  activeTool={activeTool}
                   playheadSec={playheadSec}
                   selections={selections}
                   selectedRowId={selectedRowId}
                   hits={hits}
+                  segmentationMask={segmentationMask}
                   showOverlays={showOverlays}
                   activeProgress={activeProgress}
                   title={`${title} (Triton Detail)`}
@@ -1292,6 +1526,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   compact
                   onChangeParams={onChangeParams}
                   onChangeViewRange={onChangeViewRange}
+                  onChangeFreqRange={onChangeFreqRange}
+                  onAutoDb={onAutoDb}
                   onScrubbingChange={onScrubbingChange}
                   onSeek={(sec) => {
                     onSeek(sec);
@@ -1338,6 +1574,9 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   totalDurationSec={totalDur}
                   viewStartSec={slice.tStart}
                   viewEndSec={slice.tEnd}
+                  freqMinHz={freqMinHz}
+                  freqMaxHz={freqMaxHz}
+                  activeTool={activeTool}
                   playheadSec={playheadSec}
                   selections={selections}
                   selectedRowId={selectedRowId}
@@ -1350,6 +1589,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   compact
                   onChangeParams={onChangeParams}
                   onChangeViewRange={onChangeViewRange}
+                  onChangeFreqRange={onChangeFreqRange}
+                  onAutoDb={onAutoDb}
                   onSeek={onSeek}
                   onAddSelection={onAddSelection}
                 />
@@ -1371,20 +1612,27 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               <div className="flex-1 min-h-0">
                 <SpectrogramCanvas
                   tile={tile}
+                  underlayTile={ltsaTile}
                   params={params}
                   totalDurationSec={totalDur}
                   viewStartSec={viewStartSec}
                   viewEndSec={viewEndSec}
+                  freqMinHz={freqMinHz}
+                  freqMaxHz={freqMaxHz}
+                  activeTool={activeTool}
                   playheadSec={playheadSec}
                   selections={selections}
                   selectedRowId={selectedRowId}
                   hits={hits}
                   densityHistogram={densityHistogram}
+                  segmentationMask={segmentationMask}
                   showOverlays={showOverlays}
                   activeProgress={activeProgress}
                   title={`${title} (Raven Pro)`}
                   onChangeParams={onChangeParams}
                   onChangeViewRange={onChangeViewRange}
+                  onChangeFreqRange={onChangeFreqRange}
+                  onAutoDb={onAutoDb}
                   onScrubbingChange={onScrubbingChange}
                   onSeek={onSeek}
                   onAddSelection={onAddSelection}
@@ -1392,6 +1640,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   onTriageSelection={onTriageSelection}
                   onDeleteSelection={onDeleteSelection}
                   onPlaySelection={onPlaySelection}
+                  onPlaySelectionLoop={onPlaySelectionLoop}
                 />
               </div>
             </div>
@@ -1502,10 +1751,14 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             <div className="flex-1 min-h-0">
               <SpectrogramCanvas
                 tile={tile}
+                underlayTile={ltsaTile}
                 params={params}
                 totalDurationSec={totalDur}
                 viewStartSec={viewStartSec}
                 viewEndSec={viewEndSec}
+                freqMinHz={freqMinHz}
+                freqMaxHz={freqMaxHz}
+                activeTool={activeTool}
                 playheadSec={playheadSec}
                 selections={selections}
                 selectedRowId={selectedRowId}
@@ -1515,6 +1768,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 title={`${title} (Wavelet)`}
                 onChangeParams={onChangeParams}
                 onChangeViewRange={onChangeViewRange}
+                onChangeFreqRange={onChangeFreqRange}
+                onAutoDb={onAutoDb}
                 onSeek={onSeek}
                 onAddSelection={onAddSelection}
               />
@@ -1601,14 +1856,19 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 <div className="flex-1 min-h-0">
                   <SpectrogramCanvas
                     tile={tile}
+                    underlayTile={ltsaTile}
                     params={params}
                     totalDurationSec={totalDur}
                     viewStartSec={viewStartSec}
                     viewEndSec={viewEndSec}
+                    freqMinHz={freqMinHz}
+                    freqMaxHz={freqMaxHz}
+                    activeTool={activeTool}
                     playheadSec={playheadSec}
                     selections={selections}
                     selectedRowId={selectedRowId}
                     hits={hits}
+                    segmentationMask={segmentationMask}
                     showOverlays={showOverlays}
                     pitchContour={pitchEnabled ? pitchContour : null}
                     traceMode={traceMode}
@@ -1620,6 +1880,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                     compact
                     onChangeParams={onChangeParams}
                     onChangeViewRange={onChangeViewRange}
+                    onChangeFreqRange={onChangeFreqRange}
+                    onAutoDb={onAutoDb}
                     onScrubbingChange={onScrubbingChange}
                     onSeek={onSeek}
                     onAddSelection={onAddSelection}
@@ -1642,10 +1904,14 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 <div className="flex-1 min-h-0">
                   <SpectrogramCanvas
                     tile={compareTileB ?? tile}
+                    underlayTile={ltsaTile}
                     params={params}
                     totalDurationSec={totalDur}
                     viewStartSec={viewStartSec}
                     viewEndSec={viewEndSec}
+                    freqMinHz={freqMinHz}
+                    freqMaxHz={freqMaxHz}
+                    activeTool={activeTool}
                     playheadSec={playheadSec}
                     selections={selections}
                     selectedRowId={selectedRowId}
@@ -1656,6 +1922,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                     compact
                     onChangeParams={onChangeParams}
                     onChangeViewRange={onChangeViewRange}
+                    onChangeFreqRange={onChangeFreqRange}
+                    onAutoDb={onAutoDb}
                     onScrubbingChange={onScrubbingChange}
                     onSeek={onSeek}
                     onAddSelection={onAddSelection}

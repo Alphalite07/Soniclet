@@ -11,6 +11,8 @@ pub struct ClassMetrics {
     pub recall: f32,
     pub f1: f32,
     pub roc_auc: f32,
+    #[serde(default)]
+    pub pr_auc: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,11 +20,78 @@ pub struct ClassificationReport {
     pub labels: Vec<String>,
     pub accuracy: f32,
     pub macro_f1: f32,
+    #[serde(default)]
+    pub macro_pr_auc: f32,
+    #[serde(default)]
+    pub optimal_threshold: f32,
+    /// Precision-Recall curve points `[recall, precision]`.
+    #[serde(default)]
+    pub pr_curve: Vec<[f32; 2]>,
+    /// Threshold calibration curve points `[threshold, precision, recall, f1]`.
+    #[serde(default)]
+    pub threshold_curve: Vec<[f32; 4]>,
     pub confusion_matrix: Vec<Vec<usize>>,
     pub per_class: Vec<ClassMetrics>,
 }
 
-/// Compute Confusion Matrix, Per-Class Precision/Recall/F1, Macro F1, Accuracy, and One-vs-Rest ROC-AUC.
+/// Compute exact step-wise Average Precision (`PR-AUC`) matching
+/// `sklearn.metrics.average_precision_score` (descending score sort with exact tie grouping)
+/// and return `(ap, pr_curve)` where `pr_curve` contains `[recall, precision]` points.
+pub fn compute_binary_average_precision(
+    y_true: &[bool],
+    scores: &[f32],
+) -> (f32, Vec<[f32; 2]>) {
+    let n = y_true.len().min(scores.len());
+    if n == 0 {
+        return (0.0, Vec::new());
+    }
+    let mut pairs: Vec<(f64, bool)> = (0..n)
+        .map(|i| {
+            let s = scores[i] as f64;
+            (if s.is_finite() { s } else { f64::NEG_INFINITY }, y_true[i])
+        })
+        .collect();
+    let n_pos = pairs.iter().filter(|&&(_, is_pos)| is_pos).count();
+    if n_pos == 0 {
+        return (0.0, vec![[0.0, 1.0]]);
+    }
+
+    // Sort descending by score
+    pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let mut tp = 0usize;
+    let mut fp = 0usize;
+    let mut prev_recall = 0.0_f64;
+    let mut ap = 0.0_f64;
+    let mut curve: Vec<[f32; 2]> = Vec::new();
+    curve.push([0.0, 1.0]);
+
+    let mut i = 0usize;
+    while i < pairs.len() {
+        let mut j = i + 1;
+        while j < pairs.len() && pairs[j].0 == pairs[i].0 {
+            j += 1;
+        }
+        for &(_, is_pos) in &pairs[i..j] {
+            if is_pos {
+                tp += 1;
+            } else {
+                fp += 1;
+            }
+        }
+        let recall = tp as f64 / n_pos as f64;
+        let precision = tp as f64 / (tp + fp).max(1) as f64;
+        ap += (recall - prev_recall) * precision;
+        prev_recall = recall;
+        curve.push([recall as f32, precision as f32]);
+        i = j;
+    }
+
+    (ap.clamp(0.0, 1.0) as f32, curve)
+}
+
+/// Compute Confusion Matrix, Per-Class Precision/Recall/F1, Macro F1, Accuracy, One-vs-Rest ROC-AUC,
+/// One-vs-Rest PR-AUC (`sklearn.metrics.average_precision_score`), PR Curve, and Threshold-vs-F1 Calibration.
 pub fn evaluate_predictions(
     y_true: &[usize],
     y_probs: &[Vec<f32>],
@@ -58,6 +127,8 @@ pub fn evaluate_predictions(
 
     let mut per_class = Vec::with_capacity(nc);
     let mut f1_sum = 0.0f32;
+    let mut pr_auc_sum = 0.0f32;
+    let mut pr_auc_count = 0usize;
 
     for c in 0..nc {
         let tp = cm[c][c] as f32;
@@ -80,6 +151,11 @@ pub fn evaluate_predictions(
         };
         f1_sum += f1;
         let roc_auc = compute_ovr_roc_auc(y_true, y_probs, c);
+        let (pr_auc, _) = compute_ovr_pr_auc(y_true, y_probs, c);
+        if support > 0 {
+            pr_auc_sum += pr_auc;
+            pr_auc_count += 1;
+        }
         per_class.push(ClassMetrics {
             label: labels[c].clone(),
             support,
@@ -87,7 +163,85 @@ pub fn evaluate_predictions(
             recall,
             f1,
             roc_auc,
+            pr_auc,
         });
+    }
+
+    let macro_pr_auc = if pr_auc_count > 0 {
+        pr_auc_sum / pr_auc_count as f32
+    } else {
+        0.0
+    };
+
+    // Select foreground classes for PR curve & threshold-vs-F1 calibration (exclude Background if present)
+    let fg_classes: Vec<usize> = {
+        let non_bg: Vec<usize> = (0..nc)
+            .filter(|&c| !labels[c].eq_ignore_ascii_case("background"))
+            .collect();
+        if non_bg.is_empty() {
+            (0..nc).collect()
+        } else {
+            non_bg
+        }
+    };
+
+    let mut flat_true: Vec<bool> = Vec::with_capacity(n_pairs * fg_classes.len());
+    let mut flat_scores: Vec<f32> = Vec::with_capacity(n_pairs * fg_classes.len());
+    for i in 0..n_pairs {
+        let yt = y_true[i];
+        let probs = &y_probs[i];
+        for &c in &fg_classes {
+            let s = probs.get(c).copied().unwrap_or(0.0);
+            flat_true.push(yt == c);
+            flat_scores.push(if s.is_finite() { s } else { 0.0 });
+        }
+    }
+
+    let (_, pr_curve) = compute_binary_average_precision(&flat_true, &flat_scores);
+
+    // Threshold-vs-F1 calibration curve over 0.05..=0.95 (step 0.05)
+    let mut threshold_curve: Vec<[f32; 4]> = Vec::with_capacity(19);
+    let mut optimal_threshold = 0.5_f32;
+    let mut best_f1 = -1.0_f32;
+    for step in 1..=19 {
+        let th = (step as f32) * 0.05;
+        let mut tp = 0usize;
+        let mut fp = 0usize;
+        let mut fn_cnt = 0usize;
+        for (&is_pos, &sc) in flat_true.iter().zip(flat_scores.iter()) {
+            let pred = sc >= th;
+            match (is_pos, pred) {
+                (true, true) => tp += 1,
+                (false, true) => fp += 1,
+                (true, false) => fn_cnt += 1,
+                (false, false) => {}
+            }
+        }
+        let prec = if tp + fp > 0 {
+            tp as f32 / (tp + fp) as f32
+        } else {
+            0.0
+        };
+        let rec = if tp + fn_cnt > 0 {
+            tp as f32 / (tp + fn_cnt) as f32
+        } else {
+            0.0
+        };
+        let f1 = if prec + rec > 0.0 {
+            2.0 * prec * rec / (prec + rec)
+        } else {
+            0.0
+        };
+        threshold_curve.push([th, prec, rec, f1]);
+        if f1 > best_f1
+            || ((f1 - best_f1).abs() < 1e-6 && (th - 0.5).abs() < (optimal_threshold - 0.5).abs())
+        {
+            best_f1 = f1;
+            optimal_threshold = th;
+        }
+    }
+    if best_f1 <= 0.0 {
+        optimal_threshold = 0.5;
     }
 
     ClassificationReport {
@@ -98,9 +252,29 @@ pub fn evaluate_predictions(
             correct as f32 / n_pairs as f32
         },
         macro_f1: if nc > 0 { f1_sum / nc as f32 } else { 0.0 },
+        macro_pr_auc,
+        optimal_threshold,
+        pr_curve,
+        threshold_curve,
         confusion_matrix: cm,
         per_class,
     }
+}
+
+fn compute_ovr_pr_auc(
+    y_true: &[usize],
+    y_probs: &[Vec<f32>],
+    target_class: usize,
+) -> (f32, Vec<[f32; 2]>) {
+    let n = y_true.len().min(y_probs.len());
+    let mut yt_bin = Vec::with_capacity(n);
+    let mut sc = Vec::with_capacity(n);
+    for i in 0..n {
+        yt_bin.push(y_true[i] == target_class);
+        let s = y_probs[i].get(target_class).copied().unwrap_or(0.0);
+        sc.push(if s.is_finite() { s } else { f32::NEG_INFINITY });
+    }
+    compute_binary_average_precision(&yt_bin, &sc)
 }
 
 fn compute_ovr_roc_auc(y_true: &[usize], y_probs: &[Vec<f32>], target_class: usize) -> f32 {
@@ -505,6 +679,26 @@ mod eval_metric_tests {
             &["a".into(), "b".into()],
         );
         assert!((r1.per_class[0].roc_auc - 0.5).abs() < 1e-6);
+    }
+    #[test]
+    fn pr_auc_matches_sklearn_average_precision_with_ties() {
+        // Verified against sklearn.metrics.average_precision_score: 0.7095238095238094
+        let y_bin = [true, false, true, true, false, true, false, false];
+        let scores = [0.9f32, 0.8, 0.8, 0.6, 0.6, 0.4, 0.4, 0.1];
+        let (ap, curve) = compute_binary_average_precision(&y_bin, &scores);
+        assert!(
+            (ap - 0.709_523_8_f32).abs() < 1e-6,
+            "PR-AUC mismatch vs sklearn: got {ap}"
+        );
+        assert!(!curve.is_empty());
+
+        let y_cls: Vec<usize> = y_bin.iter().map(|&b| if b { 1 } else { 0 }).collect();
+        let probs: Vec<Vec<f32>> = scores.iter().map(|&s| vec![1.0 - s, s]).collect();
+        let rep = evaluate_predictions(&y_cls, &probs, &["Background".into(), "Whistle".into()]);
+        assert!((rep.per_class[1].pr_auc - 0.709_523_8_f32).abs() < 1e-6);
+        assert!(rep.macro_pr_auc > 0.5);
+        assert_eq!(rep.threshold_curve.len(), 19);
+        assert!((0.05..=0.95).contains(&rep.optimal_threshold));
     }
     #[test]
     fn pytorch_bundle_writes_compilable_python() {

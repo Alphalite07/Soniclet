@@ -324,6 +324,18 @@ pub fn run_spice_batch_detector(
     }
 
     let nyq = sample_rate * 0.5;
+    // Ultrasonic band exceeding file Nyquist -> never clamp down into low-SR baleen band!
+    if cfg.bp_low_hz >= nyq * 0.98 || (cfg.bp_low_hz >= 5_000.0 && nyq < 10_000.0) {
+        return Ok(SpiceBatchOutput {
+            clicks: Vec::new(),
+            f_khz: Vec::new(),
+            noise_msp: Vec::new(),
+            lr_candidate_regions: 0,
+            hr_pre_prune_clicks: 0,
+            clipped_rejected: 0,
+            postproc_removed: 0,
+        });
+    }
     let hi = cfg.bp_high_hz.min(nyq * 0.99);
     let lo = cfg.bp_low_hz.clamp(0.0, (hi - 1.0).max(0.0));
     let ord = cfg.filter_order.clamp(1, 12);
@@ -367,12 +379,13 @@ pub fn run_spice_batch_detector(
     }
     let bin_hz = sample_rate / fft_size as f64;
     let half_bins = fft_size / 2;
+    let max_k_lo = half_bins.saturating_sub(2).max(1);
     let k_lo = ((lo / sample_rate) * fft_size as f64)
         .round()
-        .clamp(1.0, (half_bins - 1) as f64) as usize;
-    let k_hi = ((hi.min(nyq) / sample_rate) * fft_size as f64)
-        .round()
-        .clamp((k_lo + 1) as f64, (half_bins - 1) as f64) as usize;
+        .clamp(1.0, max_k_lo as f64) as usize;
+    let k_hi = (((hi.min(nyq) / sample_rate) * fft_size as f64).round() as usize)
+        .max(k_lo + 1)
+        .min(half_bins.saturating_sub(1).max(k_lo));
 
     let f_khz: Vec<f64> = (k_lo..=k_hi).map(|k| (k as f64 * bin_hz) / 1000.0).collect();
     // Compute per-bin transfer function offset (dB re 1 uPa/count) matching `sp_fn_interp_tf.m`
@@ -1273,5 +1286,43 @@ mod spice_batch_tests {
             "Pure 2 kHz sine must produce 0 clicks (no edge ringing), got {}",
             clicks.len()
         );
+    }
+
+    #[test]
+    fn spice_batch_never_panics_on_2khz_low_sr_baleen_audio() {
+        let fs = 2_000.0;
+        let n = 4_000;
+        let sig: Vec<f64> = (0..n)
+            .map(|i| 0.3 * (2.0 * PI * 150.0 * i as f64 / fs).sin())
+            .collect();
+        // Default ultrasonic config (10-90 kHz) on 2 kHz audio -> 0 panics, 0 clicks
+        let out_default = run_spice_batch_detector(
+            &sig,
+            fs,
+            &CalibrationMode::Uncalibrated,
+            SampleRepresentation::NormalizedFullScale,
+            &SpiceBatchConfig::default(),
+        )
+        .expect("default ultrasonic spice on 2 kHz must not error or panic");
+        assert!(out_default.clicks.is_empty());
+
+        // Even with an explicit low-SR band right up against Nyquist (900-990 Hz @ 2 kHz)
+        // where fft_size=16 and half_bins=8, k_lo/k_hi clamp MUST NOT panic!
+        let cfg_edge = SpiceBatchConfig {
+            bp_low_hz: 900.0,
+            bp_high_hz: 990.0,
+            threshold_mode: SpiceThresholdMode::SnrDb,
+            snr_threshold_db: 12.0,
+            ..SpiceBatchConfig::default()
+        };
+        let out_edge = run_spice_batch_detector(
+            &sig,
+            fs,
+            &CalibrationMode::Uncalibrated,
+            SampleRepresentation::NormalizedFullScale,
+            &cfg_edge,
+        )
+        .expect("edge Nyquist spice on 2 kHz must not panic");
+        assert!(out_edge.clicks.is_empty());
     }
 }

@@ -27,8 +27,8 @@ use soniclet_dsp::{
 };
 use soniclet_io::ltsa::Ltsa64Header;
 use soniclet_io::{
-    sniff_file, ContainerKind, Ltsa64File, LtsaDirectoryEntry, LtsaFile, LtsaHeader,
-    UniversalAudioSource,
+    parse_pgdf_file, sniff_file, ContainerKind, Ltsa64File, LtsaDirectoryEntry, LtsaFile,
+    LtsaHeader, UniversalAudioSource,
 };
 use soniclet_store::{
     export_audacity_labels, export_csv, export_detection_clips, export_excel_xlsx,
@@ -274,6 +274,21 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+
+    /// Import a PAMGuard binary `.pgdf` file (Whistle & Moan or Click Detector) to table or JSON.
+    ImportPgdf {
+        /// Path to `.pgdf` binary file.
+        path: PathBuf,
+        /// Fallback audio sample rate in Hz (used to convert sample offsets to seconds).
+        #[arg(long, default_value_t = 96_000)]
+        sr: u32,
+        /// Emit machine-readable JSON instead of human-readable summary table.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+
+    /// Emit deterministic PCEN, PR-AUC, and 2D ONNX segmentation-mask benchmark JSON for cross-language parity checks.
+    PcenCheck,
 }
 
 fn main() -> ExitCode {
@@ -418,6 +433,8 @@ fn main() -> ExitCode {
             &log,
         ),
         Commands::Presets { id, json } => cmd_presets(id.as_deref(), json),
+        Commands::ImportPgdf { path, sr, json } => cmd_import_pgdf(&path, sr, json),
+        Commands::PcenCheck => cmd_pcen_check(),
     };
 
     // Always print Diagnostics Console warnings/errors transparently (zero silent failures!)
@@ -1070,9 +1087,9 @@ fn cli_detector_defaults(mode_lc: &str) -> Result<(f64, f64, f64), String> {
         "bled" => Ok((500.0, 4000.0, 6.0)),
         "spice" | "spice_batch" | "spice_click" | "click" => Ok((10_000.0, 90_000.0, 12.0)),
         "click_classifier" | "pamguard_click" | "click_template" | "cti" | "click_train"
-        | "chinese_whispers" | "cw_cluster" => Ok((10_000.0, 90_000.0, 6.0)),
-        "beaked" => Ok((25_000.0, 80_000.0, 6.0)),
-        "nbhf" => Ok((110_000.0, 150_000.0, 6.0)),
+        | "chinese_whispers" | "cw_cluster" => Ok((10_000.0, 90_000.0, 14.0)),
+        "beaked" => Ok((25_000.0, 80_000.0, 14.0)),
+        "nbhf" => Ok((110_000.0, 150_000.0, 14.0)),
         "whistle" | "whistle_moan" | "rocca" => Ok((2000.0, 20_000.0, 6.0)),
         "gpl" => Ok((100.0, 4000.0, 4.0)),
         "airgun" => Ok((10.0, 500.0, 6.0)),
@@ -1119,6 +1136,25 @@ fn build_cli_zero_diagnostic(
             nyq / 1000.0,
             sr
         );
+    }
+    if matches!(
+        m.as_str(),
+        "spice"
+            | "spice_batch"
+            | "spice_click"
+            | "click"
+            | "click_classifier"
+            | "pamguard_click"
+            | "click_template"
+            | "cti"
+            | "click_train"
+            | "chinese_whispers"
+            | "cw_cluster"
+    ) && lo >= 5_000.0
+        && nyq < 10_000.0
+    {
+        return "Ultrasonic click band exceeds file Nyquist frequency; no valid results found."
+            .to_string();
     }
     if matches!(
         m.as_str(),
@@ -1274,6 +1310,21 @@ fn cmd_detect(
 
     let lo = low_hz.clamp(1.0, (nyq * 0.95).max(2.0));
     let hi = high_hz.clamp(lo + 1.0, (nyq * 0.99).max(lo + 1.0));
+    let ultrasonic_blocked = matches!(
+        mode_lc.as_str(),
+        "spice"
+            | "spice_batch"
+            | "spice_click"
+            | "click"
+            | "click_classifier"
+            | "pamguard_click"
+            | "click_template"
+            | "cti"
+            | "click_train"
+            | "chinese_whispers"
+            | "cw_cluster"
+    ) && low_hz >= 5_000.0
+        && nyq < 10_000.0;
     let max_chunk_sec = (CLI_CHUNK_FRAMES as f64 / fs).clamp(5.0, 60.0);
     let overlap_sec = 0.5_f64.min(max_chunk_sec * 0.15);
     let overlap_frames = ((overlap_sec * fs).round() as u64).min(CLI_CHUNK_FRAMES / 4);
@@ -1309,6 +1360,145 @@ fn cmd_detect(
     let mut max_peak_db = f64::NEG_INFINITY;
     let mut max_rms_db = f64::NEG_INFINITY;
     let mut last_chunk_end_sec = scan_start;
+
+    // Multi-minute O(1)-RAM full-span LTSA accumulation for Ship/Vessel detector:
+    // avoids 31s chunk fragmentation and uses an authentic multi-minute ambient baseline!
+    if matches!(mode_lc.as_str(), "ship" | "vessel") && end_frame_global > start_frame_global {
+        let total_span = (end_frame_global - start_frame_global) as f64 / fs;
+        let tave_sec = if total_span >= 180.0 {
+            5.0
+        } else {
+            (total_span / 40.0).clamp(0.5, 5.0)
+        };
+        let slice_frames = ((tave_sec * fs).round() as usize).clamp(256, CLI_CHUNK_FRAMES as usize);
+        let dec_factor = if fs > 8_000.0 {
+            ((fs / 8_000.0).floor() as usize).clamp(2, 32)
+        } else {
+            1
+        };
+        let eff_sr = fs / dec_factor as f64;
+        let lf_nfft = if eff_sr >= 4_000.0 { 2048usize } else { 1024usize };
+        let w_cfg = SpectrogramConfig {
+            nfft: lf_nfft,
+            overlap_pct: 50.0,
+            window: WindowKind::TritonHanning,
+            detrend_mean: true,
+            window_len: None,
+        };
+        let mut ltsa_freqs: Vec<f64> = Vec::new();
+        let mut ltsa_times: Vec<f64> = Vec::new();
+        let mut ltsa_data: Vec<f32> = Vec::new();
+        let mut s_cur = start_frame_global;
+        while s_cur < end_frame_global {
+            let take = (end_frame_global - s_cur).min(slice_frames as u64) as usize;
+            if take < 256 {
+                break;
+            }
+            let t_off = s_cur as f64 / fs;
+            let raw = pager
+                .read_cached_window(ch, s_cur, take)
+                .map_err(|e| e.to_string())?;
+            let mut pk = 0.0_f64;
+            let mut sq = 0.0_f64;
+            for &s in &raw {
+                let a = s.abs();
+                if a > pk {
+                    pk = a;
+                }
+                sq += s * s;
+            }
+            let rms = (sq / raw.len().max(1) as f64).sqrt();
+            let pk_db = 20.0 * (pk / fs_scale).max(1e-12).log10();
+            let rm_db = 20.0 * (rms / fs_scale).max(1e-12).log10();
+            if pk_db > max_peak_db {
+                max_peak_db = pk_db;
+            }
+            if rm_db > max_rms_db {
+                max_rms_db = rm_db;
+            }
+
+            let (lf_slice, lf_sr) = if dec_factor > 1 {
+                match decimate_signal(&raw, fs, dec_factor) {
+                    Ok((dec, nsr)) if dec.len() >= 256 => (dec, nsr),
+                    _ => (raw, fs),
+                }
+            } else {
+                (raw, fs)
+            };
+            let nfft_use = lf_nfft.min(lf_slice.len()).max(64);
+            let nfft_use = if nfft_use.is_multiple_of(2) {
+                nfft_use
+            } else {
+                nfft_use.saturating_sub(1).max(64)
+            };
+            let cur_cfg = SpectrogramConfig {
+                nfft: nfft_use,
+                ..w_cfg
+            };
+            if let Ok(w) = compute_welch_psd_with_mode(
+                &lf_slice,
+                lf_sr,
+                &cur_cfg,
+                &cal,
+                repr,
+                WelchAveraging::Mean,
+            ) {
+                if ltsa_freqs.is_empty() {
+                    ltsa_freqs = w.freqs_hz.clone();
+                }
+                if w.psd_db.len() == ltsa_freqs.len() {
+                    ltsa_times.push(t_off + 0.5 * (take as f64 / fs));
+                    for &db in &w.psd_db {
+                        ltsa_data.push(if db.is_finite() { db as f32 } else { -120.0 });
+                    }
+                }
+            }
+            chunks_run += 1;
+            last_chunk_end_sec = (s_cur + take as u64) as f64 / fs;
+            s_cur = s_cur.saturating_add(take as u64);
+        }
+
+        if ltsa_times.len() >= 3 && !ltsa_freqs.is_empty() {
+            let nfreq = ltsa_freqs.len();
+            let ntime = ltsa_times.len();
+            let full_ltsa = soniclet_dsp::LtsaResult {
+                freqs_hz: ltsa_freqs,
+                times_sec: ltsa_times,
+                nfreq,
+                ntime,
+                data_db_f32: ltsa_data,
+                data_db_i8: Vec::new(),
+            };
+            let default_min_dur = if total_span >= 180.0 { 60.0 } else { 10.0 };
+            let min_dur = min_duration_sec
+                .unwrap_or_else(|| p_f64("min_duration_sec", default_min_dur))
+                .max(2.0);
+            let bg_win = background_window_sec
+                .unwrap_or_else(|| (total_span * 2.0).clamp(60.0, 3600.0));
+            let ship_events = run_ship_detector(
+                &full_ltsa,
+                &ShipDetectorConfig {
+                    low_freq_hz: lo.min(400.0),
+                    high_freq_hz: hi.min(eff_sr * 0.45).max(lo.min(400.0) + 50.0),
+                    snr_threshold_db: snr_db.max(1.0),
+                    min_duration_sec: min_dur,
+                    background_window_sec: bg_win,
+                    ..ShipDetectorConfig::default()
+                },
+            );
+            for ev in ship_events {
+                total_detections_found += 1;
+                let bin = ((ev.start_sec / duration_sec.max(1e-6))
+                    * CLI_DENSITY_HISTOGRAM_BINS as f64)
+                    .floor()
+                    .clamp(0.0, (CLI_DENSITY_HISTOGRAM_BINS - 1) as f64)
+                    as usize;
+                density_histogram[bin] = density_histogram[bin].saturating_add(1);
+                events.push(ev);
+            }
+        }
+        cursor = end_frame_global;
+    }
 
     while cursor < end_frame_global {
         let take = (end_frame_global - cursor).min(CLI_CHUNK_FRAMES) as usize;
@@ -1417,38 +1607,41 @@ fn cmd_detect(
                 );
             }
             "spice" | "spice_batch" | "spice_click" | "click" => {
-                let thresh_mode = match p_str("threshold_mode") {
-                    Some("db_pp") | Some("dbpp") => SpiceThresholdMode::DbPp,
-                    _ => SpiceThresholdMode::SnrDb,
-                };
-                let scfg = SpiceBatchConfig {
-                    threshold_mode: thresh_mode,
-                    db_pp_threshold: p_f64("db_pp_threshold", 118.0),
-                    snr_threshold_db: p_f64("snr_threshold_db", snr_db.max(4.0)),
-                    bp_low_hz: lo,
-                    bp_high_hz: hi,
-                    min_dur_us: p_f64("min_dur_us", 30.0).max(5.0),
-                    max_dur_us: p_f64("max_dur_us", 1_200.0).max(50.0),
-                    cut_peak_below_khz: p_f64("cut_peak_below_khz", (lo / 1000.0).max(1.0)),
-                    cut_peak_above_khz: p_f64("cut_peak_above_khz", (hi / 1000.0).min(nyq / 1000.0)),
-                    d_ev_min: p_f64("d_ev_min", -0.5),
-                    d_ev_max: p_f64("d_ev_max", 0.9),
-                    clip_threshold: p_f64("clip_threshold", 0.98),
-                    rm_loner_clicks: p_bool("rm_loner_clicks", false),
-                    max_neighbor_sec: p_f64("max_neighbor_sec", 10.0).max(0.05),
-                    rm_echos: p_bool("rm_echos", false),
-                    lock_out_sec: p_f64("lock_out_sec", 0.001).max(0.0),
-                    filter_order: p_usize("filter_order", 5).clamp(1, 10),
-                    ts_win_samples: p_usize("ts_win_samples", 200).clamp(32, 1024),
-                    ..SpiceBatchConfig::default()
-                };
-                let bout = run_spice_batch_detector(&samples, fs, &cal, repr, &scfg)
-                    .map_err(|e| e.to_string())?;
-                chunk_events = bout.clicks.into_iter().map(|c| c.event).collect();
+                if !ultrasonic_blocked {
+                    let thresh_mode = match p_str("threshold_mode") {
+                        Some("db_pp") | Some("dbpp") => SpiceThresholdMode::DbPp,
+                        _ => SpiceThresholdMode::SnrDb,
+                    };
+                    let scfg = SpiceBatchConfig {
+                        threshold_mode: thresh_mode,
+                        db_pp_threshold: p_f64("db_pp_threshold", 118.0),
+                        snr_threshold_db: p_f64("snr_threshold_db", snr_db.max(4.0)),
+                        bp_low_hz: lo,
+                        bp_high_hz: hi,
+                        min_dur_us: p_f64("min_dur_us", 30.0).max(5.0),
+                        max_dur_us: p_f64("max_dur_us", 1_200.0).max(50.0),
+                        cut_peak_below_khz: p_f64("cut_peak_below_khz", (lo / 1000.0).max(1.0)),
+                        cut_peak_above_khz: p_f64("cut_peak_above_khz", (hi / 1000.0).min(nyq / 1000.0)),
+                        d_ev_min: p_f64("d_ev_min", -0.5),
+                        d_ev_max: p_f64("d_ev_max", 0.9),
+                        clip_threshold: p_f64("clip_threshold", 0.98),
+                        rm_loner_clicks: p_bool("rm_loner_clicks", false),
+                        max_neighbor_sec: p_f64("max_neighbor_sec", 10.0).max(0.05),
+                        rm_echos: p_bool("rm_echos", false),
+                        lock_out_sec: p_f64("lock_out_sec", 0.001).max(0.0),
+                        filter_order: p_usize("filter_order", 5).clamp(1, 10),
+                        ts_win_samples: p_usize("ts_win_samples", 200).clamp(32, 1024),
+                        ..SpiceBatchConfig::default()
+                    };
+                    let bout = run_spice_batch_detector(&samples, fs, &cal, repr, &scfg)
+                        .map_err(|e| e.to_string())?;
+                    chunk_events = bout.clicks.into_iter().map(|c| c.event).collect();
+                }
             }
             "click_classifier" | "pamguard_click" | "nbhf" | "beaked" => {
-                let nyq_ok = !((mode_lc == "nbhf" && nyq < 110_000.0)
-                    || (mode_lc == "beaked" && nyq < 25_000.0));
+                let nyq_ok = !ultrasonic_blocked
+                    && !((mode_lc == "nbhf" && nyq < 110_000.0)
+                        || (mode_lc == "beaked" && nyq < 25_000.0));
                 if nyq_ok {
                     let preset = if mode_lc == "nbhf" {
                         PamGuardClickPreset::NbhfPorpoiseKogia
@@ -1494,141 +1687,170 @@ fn cmd_detect(
                 }
             }
             "click_template" => {
-                let clicks = run_spice_click_detector(
-                    &samples,
-                    fs,
-                    &SpiceClickConfig {
-                        low_freq_hz: lo,
-                        high_freq_hz: hi,
-                        tkeo_mad_multiplier: snr_db.max(4.0),
-                        ..SpiceClickConfig::default()
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-                let cls = classify_clicks_pamguard(
-                    &samples,
-                    fs,
-                    &clicks,
-                    PamGuardClickPreset::Delphinid,
-                );
-                if let Some(best) = cls
-                    .iter()
-                    .max_by(|a, b| a.click.event.snr_db.total_cmp(&b.click.event.snr_db))
-                {
-                    let tpl: Vec<f64> = best.waveform_snippet.iter().map(|&v| v as f64).collect();
-                    let min_corr = (snr_db / 12.0).clamp(0.45, 0.92);
-                    for cc in &cls {
-                        let wf: Vec<f64> = cc.waveform_snippet.iter().map(|&v| v as f64).collect();
-                        let corr = match_click_waveform_template(&wf, &tpl);
-                        if corr >= min_corr {
-                            chunk_events.push(DetectionEvent {
-                                start_sec: (cc.click.peak_time_sec - 0.002).max(0.0),
-                                end_sec: cc.click.peak_time_sec + 0.002,
-                                low_freq_hz: lo,
-                                high_freq_hz: hi,
-                                peak_freq_hz: Some(cc.click.peak_freq_hz),
-                                snr_db: cc.click.event.snr_db,
-                                confidence: corr.clamp(0.0, 1.0),
-                                label: "Matched_Template_Click".into(),
-                                detector: "PAMGuard_TemplateClick".into(),
-                                notes: format!("Waveform NCC={:.3} (thresh {:.2})", corr, min_corr),
-                            });
+                if !ultrasonic_blocked {
+                    let clicks = run_spice_click_detector(
+                        &samples,
+                        fs,
+                        &SpiceClickConfig {
+                            low_freq_hz: lo,
+                            high_freq_hz: hi,
+                            tkeo_mad_multiplier: snr_db.max(4.0),
+                            ..SpiceClickConfig::default()
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let cls = classify_clicks_pamguard(
+                        &samples,
+                        fs,
+                        &clicks,
+                        PamGuardClickPreset::Delphinid,
+                    );
+                    if cls.len() >= 2 {
+                        if let Some(best) = cls
+                            .iter()
+                            .max_by(|a, b| a.click.event.snr_db.total_cmp(&b.click.event.snr_db))
+                        {
+                            let tpl: Vec<f64> =
+                                best.waveform_snippet.iter().map(|&v| v as f64).collect();
+                            let min_corr = (snr_db / 12.0).clamp(0.55, 0.78);
+                            let mut matched = Vec::new();
+                            for cc in &cls {
+                                let wf: Vec<f64> =
+                                    cc.waveform_snippet.iter().map(|&v| v as f64).collect();
+                                let corr = match_click_waveform_template(&wf, &tpl);
+                                if corr >= min_corr {
+                                    matched.push(DetectionEvent {
+                                        start_sec: (cc.click.peak_time_sec - 0.002).max(0.0),
+                                        end_sec: cc.click.peak_time_sec + 0.002,
+                                        low_freq_hz: lo,
+                                        high_freq_hz: hi,
+                                        peak_freq_hz: Some(cc.click.peak_freq_hz),
+                                        snr_db: cc.click.event.snr_db,
+                                        confidence: corr.clamp(0.0, 1.0),
+                                        label: "Matched_Template_Click".into(),
+                                        detector: "PAMGuard_TemplateClick".into(),
+                                        notes: format!(
+                                            "Waveform NCC={:.3} (thresh {:.2})",
+                                            corr, min_corr
+                                        ),
+                                    });
+                                }
+                            }
+                            // Never emit a single isolated self-matched noise spike
+                            if matched.len() >= 2 {
+                                chunk_events = matched;
+                            }
                         }
                     }
                 }
             }
             "cti" | "click_train" => {
-                let clicks = run_spice_click_detector(
-                    &samples,
-                    fs,
-                    &SpiceClickConfig {
-                        low_freq_hz: lo,
-                        high_freq_hz: hi,
-                        tkeo_mad_multiplier: snr_db.max(4.0),
-                        ..SpiceClickConfig::default()
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-                let mut cls = classify_clicks_pamguard(
-                    &samples,
-                    fs,
-                    &clicks,
-                    PamGuardClickPreset::Delphinid,
-                );
-                let n_trains = identify_click_trains(&mut cls, 250.0, 0.35, 3);
-                for tid in 1..=n_trains {
-                    let members: Vec<&ClassifiedClick> =
-                        cls.iter().filter(|c| c.train_id == Some(tid)).collect();
-                    if let (Some(first), Some(last)) = (members.first(), members.last()) {
-                        let mean_f = members.iter().map(|c| c.click.peak_freq_hz).sum::<f64>()
-                            / members.len() as f64;
-                        chunk_events.push(DetectionEvent {
-                            start_sec: first.click.peak_time_sec,
-                            end_sec: (last.click.peak_time_sec + 0.01)
-                                .max(first.click.peak_time_sec + 0.02),
+                if !ultrasonic_blocked {
+                    let clicks = run_spice_click_detector(
+                        &samples,
+                        fs,
+                        &SpiceClickConfig {
                             low_freq_hz: lo,
                             high_freq_hz: hi,
-                            peak_freq_hz: Some(mean_f),
-                            snr_db: members
-                                .iter()
-                                .map(|c| c.click.event.snr_db)
-                                .fold(0.0, f64::max),
-                            confidence: 0.9,
-                            label: format!("ClickTrain_#{tid}"),
-                            detector: "PAMGuard_CTI".into(),
-                            notes: format!("{} clicks", members.len()),
-                        });
+                            tkeo_mad_multiplier: snr_db.max(4.0),
+                            ..SpiceClickConfig::default()
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let mut cls = classify_clicks_pamguard(
+                        &samples,
+                        fs,
+                        &clicks,
+                        PamGuardClickPreset::Delphinid,
+                    );
+                    let n_trains = identify_click_trains(&mut cls, 250.0, 0.35, 3);
+                    for tid in 1..=n_trains {
+                        let members: Vec<&ClassifiedClick> =
+                            cls.iter().filter(|c| c.train_id == Some(tid)).collect();
+                        if let (Some(first), Some(last)) = (members.first(), members.last()) {
+                            let mean_f = members.iter().map(|c| c.click.peak_freq_hz).sum::<f64>()
+                                / members.len() as f64;
+                            chunk_events.push(DetectionEvent {
+                                start_sec: first.click.peak_time_sec,
+                                end_sec: (last.click.peak_time_sec + 0.01)
+                                    .max(first.click.peak_time_sec + 0.02),
+                                low_freq_hz: lo,
+                                high_freq_hz: hi,
+                                peak_freq_hz: Some(mean_f),
+                                snr_db: members
+                                    .iter()
+                                    .map(|c| c.click.event.snr_db)
+                                    .fold(0.0, f64::max),
+                                confidence: 0.9,
+                                label: format!("ClickTrain_#{tid}"),
+                                detector: "PAMGuard_CTI".into(),
+                                notes: format!("{} clicks", members.len()),
+                            });
+                        }
                     }
                 }
             }
             "chinese_whispers" | "cw_cluster" => {
-                let clicks = run_spice_click_detector(
-                    &samples,
-                    fs,
-                    &SpiceClickConfig {
-                        low_freq_hz: lo,
-                        high_freq_hz: hi,
-                        tkeo_mad_multiplier: snr_db.max(4.0),
-                        ..SpiceClickConfig::default()
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-                let mut cls = classify_clicks_pamguard(
-                    &samples,
-                    fs,
-                    &clicks,
-                    PamGuardClickPreset::Delphinid,
-                );
-                let cap = cls.len().min(300);
-                let n_clusters = chinese_whispers_cluster_clicks(&mut cls[..cap], 0.75, 12);
-                for cid in 0..n_clusters {
-                    let members: Vec<&ClassifiedClick> = cls[..cap]
-                        .iter()
-                        .filter(|c| c.cluster_id == Some(cid))
-                        .collect();
-                    if let (Some(first), Some(last)) = (members.first(), members.last()) {
-                        let mean_f = members.iter().map(|c| c.click.peak_freq_hz).sum::<f64>()
-                            / members.len() as f64;
-                        chunk_events.push(DetectionEvent {
-                            start_sec: first.click.peak_time_sec,
-                            end_sec: (last.click.peak_time_sec + 0.01)
-                                .max(first.click.peak_time_sec + 0.02),
+                if !ultrasonic_blocked {
+                    let clicks = run_spice_click_detector(
+                        &samples,
+                        fs,
+                        &SpiceClickConfig {
                             low_freq_hz: lo,
                             high_freq_hz: hi,
-                            peak_freq_hz: Some(mean_f),
-                            snr_db: members
-                                .iter()
-                                .map(|c| c.click.event.snr_db)
-                                .fold(0.0, f64::max),
-                            confidence: 0.85,
-                            label: format!("CW_Cluster_{}", cid + 1),
-                            detector: "ChineseWhispers".into(),
-                            notes: format!(
-                                "{} clicks, mean peak {:.1} kHz",
-                                members.len(),
-                                mean_f / 1000.0
-                            ),
+                            tkeo_mad_multiplier: snr_db.max(4.0),
+                            ..SpiceClickConfig::default()
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let mut cls = classify_clicks_pamguard(
+                        &samples,
+                        fs,
+                        &clicks,
+                        PamGuardClickPreset::Delphinid,
+                    );
+                    if cls.len() > 300 {
+                        cls.sort_by(|a, b| b.click.event.snr_db.total_cmp(&a.click.event.snr_db));
+                        cls.truncate(300);
+                        cls.sort_by(|a, b| {
+                            a.click.peak_time_sec.total_cmp(&b.click.peak_time_sec)
                         });
+                    }
+                    let cap = cls.len();
+                    let n_clusters = chinese_whispers_cluster_clicks(&mut cls[..cap], 0.75, 12);
+                    for cid in 0..n_clusters {
+                        let members: Vec<&ClassifiedClick> = cls[..cap]
+                            .iter()
+                            .filter(|c| c.cluster_id == Some(cid))
+                            .collect();
+                        // Require >= 3 clicks for a valid odontocete click cluster (reject singletons/noise)
+                        if members.len() < 3 {
+                            continue;
+                        }
+                        if let (Some(first), Some(last)) = (members.first(), members.last()) {
+                            let mean_f = members.iter().map(|c| c.click.peak_freq_hz).sum::<f64>()
+                                / members.len() as f64;
+                            chunk_events.push(DetectionEvent {
+                                start_sec: first.click.peak_time_sec,
+                                end_sec: (last.click.peak_time_sec + 0.01)
+                                    .max(first.click.peak_time_sec + 0.02),
+                                low_freq_hz: lo,
+                                high_freq_hz: hi,
+                                peak_freq_hz: Some(mean_f),
+                                snr_db: members
+                                    .iter()
+                                    .map(|c| c.click.event.snr_db)
+                                    .fold(0.0, f64::max),
+                                confidence: 0.85,
+                                label: format!("CW_Cluster_{}", cid + 1),
+                                detector: "ChineseWhispers".into(),
+                                notes: format!(
+                                    "{} clicks, mean peak {:.1} kHz",
+                                    members.len(),
+                                    mean_f / 1000.0
+                                ),
+                            });
+                        }
                     }
                 }
             }
@@ -2224,8 +2446,8 @@ fn cmd_detect(
     let diagnostic_note = if events.is_empty() {
         Some(build_cli_zero_diagnostic(
             &mode_lc,
-            lo,
-            hi,
+            low_hz,
+            high_hz,
             snr_db,
             &pval,
             fs,
@@ -2914,5 +3136,115 @@ fn cmd_presets(id: Option<&str>, as_json: bool) -> Result<(), String> {
             );
         }
     }
+    Ok(())
+}
+
+fn cmd_import_pgdf(path: &Path, sr: u32, as_json: bool) -> Result<(), String> {
+    let parsed = parse_pgdf_file(path, Some(sr)).map_err(|e| format!("{e}"))?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&parsed).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!(
+        "PAMGuard .pgdf (format v{}, PAMGuard {} {})",
+        parsed.header.header_format, parsed.header.pamguard_version, parsed.header.pamguard_branch
+    );
+    println!(
+        "Module: {} / {} / {} (moduleVersion={})",
+        parsed.header.module_type,
+        parsed.header.module_name,
+        parsed.header.stream_name,
+        parsed.module_version
+    );
+    println!(
+        "Detections: {} (skipped: {}, footer: {}, SR: {} Hz)",
+        parsed.detections.len(),
+        parsed.skipped_records,
+        parsed.has_file_footer,
+        parsed.sample_rate_used
+    );
+    for d in parsed.detections.iter().take(25) {
+        println!(
+            "  UID {:<10} {:>7.3}-{:<7.3}s  {:>7.0}-{:<7.0} Hz  {:>6.1} dB  {} ({})",
+            d.uid, d.start_sec, d.end_sec, d.low_freq_hz, d.high_freq_hz, d.amplitude_db, d.label, d.detector
+        );
+    }
+    if parsed.detections.len() > 25 {
+        println!("  ... and {} more detections (use --json for full dump)", parsed.detections.len() - 25);
+    }
+    Ok(())
+}
+
+fn cmd_pcen_check() -> Result<(), String> {
+    // 1. Deterministic 4x8 magnitude matrix for exact librosa.pcen comparison
+    let nfreq = 4usize;
+    let ntime = 8usize;
+    let mut mag_col_major = vec![0.0_f64; ntime * nfreq];
+    for t in 0..ntime {
+        for f in 0..nfreq {
+            mag_col_major[t * nfreq + f] =
+                ((t * 17 + f * 31 + 5) as f64).powi(2) * 10.0 + if t == 4 && f == 2 { 50_000.0 } else { 0.0 };
+        }
+    }
+    let pcen_cfg = soniclet_dsp::PcenConfig::default();
+    let pcen_out = soniclet_dsp::compute_pcen_matrix(
+        &mag_col_major,
+        ntime,
+        nfreq,
+        22_050.0,
+        512,
+        &pcen_cfg,
+    );
+
+    // 2. Deterministic binary labels & tied scores for exact sklearn average_precision_score comparison
+    let pr_y = [true, false, true, true, false, true, false, false, true, false];
+    let pr_s = [0.95f32, 0.85, 0.85, 0.72, 0.72, 0.55, 0.55, 0.30, 0.25, 0.05];
+    let (pr_auc, _) = soniclet_ai::compute_binary_average_precision(&pr_y, &pr_s);
+
+    // 3. Deterministic 2D ONNX Conv+Sigmoid segmentation mask for tract-onnx vs onnxruntime comparison
+    let h = 6usize;
+    let w = 8usize;
+    let kernel: [f32; 9] = [-0.25, 0.5, -0.25, 0.5, 1.5, 0.5, -0.25, 0.5, -0.25];
+    let bias = -0.35_f32;
+    let onnx_bytes = soniclet_ai::encode_conv2d_sigmoid_mask_onnx(&kernel, bias, h, w);
+    let sess = soniclet_ai::OnnxSession::load_from_bytes(&onnx_bytes, Some(&[1, 1, h, w]))
+        .map_err(|e| format!("{e}"))?;
+    let patch: Vec<f32> = (0..(h * w))
+        .map(|i| ((i as f32 * 0.37).sin()) * 1.5)
+        .collect();
+    let mask = soniclet_ai::run_segmentation_mask_2d(&sess, &patch, h, w, false)
+        .map_err(|e| format!("{e}"))?;
+
+    let payload = serde_json::json!({
+        "pcen": {
+            "nfreq": nfreq,
+            "ntime": ntime,
+            "sr": 22050.0,
+            "hop": 512,
+            "mag_col_major": mag_col_major,
+            "pcen_col_major": pcen_out,
+        },
+        "pr_auc": {
+            "y_true": pr_y,
+            "scores": pr_s,
+            "ap": pr_auc,
+        },
+        "seg_onnx": {
+            "height": h,
+            "width": w,
+            "kernel": kernel,
+            "bias": bias,
+            "patch": patch,
+            "mask_tract": mask,
+            "onnx_bytes": onnx_bytes,
+        }
+    });
+    println!(
+        "{}",
+        serde_json::to_string(&payload).map_err(|e| e.to_string())?
+    );
     Ok(())
 }

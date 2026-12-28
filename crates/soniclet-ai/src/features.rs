@@ -1,5 +1,8 @@
 use soniclet_core::{CalibrationMode, SampleRepresentation};
-use soniclet_dsp::{compute_mel_spectrogram, compute_spectrogram, SpectrogramConfig, WindowKind};
+use soniclet_dsp::{
+    compute_mel_spectrogram, compute_pcen_spectrogram, compute_spectrogram, PcenConfig,
+    SpectrogramConfig, WindowKind,
+};
 
 /// Dimension of Soniclet's built-in zero-download multi-scale acoustic embedding.
 pub const BUILTIN_EMBEDDING_DIM: usize = 128;
@@ -148,6 +151,139 @@ pub fn extract_mel_patch_2d(
     }
 
     // Per-patch Z-score standardization (makes CNN invariant to recording gain!)
+    let n = patch.len() as f64;
+    let mean = patch.iter().map(|&v| v as f64).sum::<f64>() / n;
+    let var = patch
+        .iter()
+        .map(|&v| {
+            let d = v as f64 - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / n;
+    let inv_std = 1.0 / var.sqrt().max(1e-5);
+    for v in &mut patch {
+        *v = (((*v as f64) - mean) * inv_std).clamp(-6.0, 6.0) as f32;
+    }
+    patch
+}
+
+/// Extract a Z-score normalized 2D Mel Spectrogram patch `[n_mels * target_width]` with optional
+/// Per-Channel Energy Normalization (`use_pcen = true`, Lostanlen et al. 2018) for robust
+/// background-noise-invariant 2D CNN training and inference.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_mel_patch_2d_with_pcen(
+    samples: &[f64],
+    sample_rate: f64,
+    nfft: usize,
+    n_mels: usize,
+    f_min_hz: f64,
+    f_max_hz: f64,
+    target_width: usize,
+    use_pcen: bool,
+    pcen_cfg: Option<&PcenConfig>,
+) -> Vec<f32> {
+    if !use_pcen {
+        return extract_mel_patch_2d(
+            samples,
+            sample_rate,
+            nfft,
+            n_mels,
+            f_min_hz,
+            f_max_hz,
+            target_width,
+        );
+    }
+    if !sample_rate.is_finite()
+        || sample_rate <= 0.0
+        || !f_min_hz.is_finite()
+        || !f_max_hz.is_finite()
+        || f_min_hz < 0.0
+        || f_max_hz <= f_min_hz
+        || samples.iter().any(|v| !v.is_finite())
+    {
+        return vec![0.0; n_mels.max(4) * target_width.max(4)];
+    }
+    let n_mels = n_mels.max(4);
+    let target_width = target_width.max(4);
+    let effective_nfft = nfft.min(samples.len().next_power_of_two()).clamp(32, 4096);
+    if samples.len() < effective_nfft {
+        return vec![0.0; n_mels * target_width];
+    }
+
+    let default_cfg = PcenConfig::default();
+    let cfg = pcen_cfg.unwrap_or(&default_cfg);
+    let pcen_spec = match compute_pcen_spectrogram(samples, sample_rate, effective_nfft, 50.0, cfg) {
+        Ok(s) => s,
+        Err(_) => return vec![0.0; n_mels * target_width],
+    };
+
+    // Project column-major PCEN `[t * nfreq + k]` onto `n_mels` triangular Mel bands
+    let hz_to_mel = |f: f64| 2595.0 * (1.0 + f.max(0.0) / 700.0).log10();
+    let mel_to_hz = |m: f64| 700.0 * (10.0_f64.powf(m / 2595.0) - 1.0);
+    let f_lo = f_min_hz.max(1.0);
+    let f_hi = f_max_hz.min(sample_rate * 0.5).max(f_lo + 1.0);
+    let m_lo = hz_to_mel(f_lo);
+    let m_hi = hz_to_mel(f_hi);
+    let mel_pts: Vec<f64> = (0..=(n_mels + 1))
+        .map(|i| mel_to_hz(m_lo + (m_hi - m_lo) * (i as f64) / ((n_mels + 1) as f64)))
+        .collect();
+
+    let ntime = pcen_spec.ntime.max(1);
+    let nfreq = pcen_spec.nfreq;
+    let mut mel_col_major = vec![0.0_f32; ntime * n_mels];
+
+    for m in 0..n_mels {
+        let f_left = mel_pts[m];
+        let f_center = mel_pts[m + 1];
+        let f_right = mel_pts[m + 2];
+        let mut weights: Vec<(usize, f64)> = Vec::new();
+        let mut w_sum = 0.0_f64;
+        for (k, &fk) in pcen_spec.freqs_hz.iter().enumerate() {
+            let w = if fk >= f_left && fk <= f_center && f_center > f_left {
+                (fk - f_left) / (f_center - f_left)
+            } else if fk > f_center && fk <= f_right && f_right > f_center {
+                (f_right - fk) / (f_right - f_center)
+            } else {
+                0.0
+            };
+            if w > 0.0 {
+                weights.push((k, w));
+                w_sum += w;
+            }
+        }
+        // Fallback to nearest bin if narrow mel band falls strictly between FFT bins
+        if weights.is_empty() && nfreq > 0 {
+            let nearest = ((f_center / (sample_rate / effective_nfft as f64)).round() as usize)
+                .min(nfreq - 1);
+            weights.push((nearest, 1.0));
+            w_sum = 1.0;
+        }
+        let inv_w = 1.0 / w_sum.max(1e-12);
+        for t in 0..ntime {
+            let base = t * nfreq;
+            let mut acc = 0.0_f64;
+            for &(k, w) in &weights {
+                acc += pcen_spec.pcen_raw[base + k] * w;
+            }
+            mel_col_major[t * n_mels + m] = (acc * inv_w) as f32;
+        }
+    }
+
+    let mut patch = vec![0.0_f32; n_mels * target_width];
+    for m in 0..n_mels {
+        for tx in 0..target_width {
+            let src_t = (tx as f64 / target_width.saturating_sub(1).max(1) as f64)
+                * (ntime.saturating_sub(1) as f64);
+            let t0 = src_t.floor() as usize;
+            let t1 = (t0 + 1).min(ntime - 1);
+            let frac = (src_t - t0 as f64) as f32;
+            let v0 = mel_col_major[t0 * n_mels + m];
+            let v1 = mel_col_major[t1 * n_mels + m];
+            patch[m * target_width + tx] = v0 + (v1 - v0) * frac;
+        }
+    }
+
     let n = patch.len() as f64;
     let mean = patch.iter().map(|&v| v as f64).sum::<f64>() / n;
     let var = patch

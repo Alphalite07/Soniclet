@@ -818,7 +818,9 @@ pub struct BearingEstimate {
 }
 
 /// PAMGuard Stereo / Hydrophone-Pair TDOA Cross-Correlation Bearing Estimator.
-/// Computes sub-sample parabolic lag `dt` and solves `theta = arccos(c * dt / d)`.
+/// Uses the standard `+x` array-axis convention matching `delay_and_sum_beamform` (`0°` = `+x`
+/// endfire where sensor 1 at `x = +d` leads sensor 0 at `x = 0`, `90°` = broadside, `180°` = `-x`
+/// endfire): computes sub-sample parabolic lag `dt = t1 - t0` and solves `theta = arccos(-c * dt / d)`.
 pub fn estimate_tdoa_bearing(
     ch0: &[f64],
     ch1: &[f64],
@@ -876,7 +878,7 @@ pub fn estimate_tdoa_bearing(
 
     let best_lag = (-max_lag as f64) + (best_idx as f64) + refined_offset;
     let tdoa_sec = best_lag / sample_rate;
-    let cos_theta = ((sound_speed_mps * tdoa_sec) / hydrophone_spacing_m).clamp(-1.0, 1.0);
+    let cos_theta = ((-sound_speed_mps * tdoa_sec) / hydrophone_spacing_m).clamp(-1.0, 1.0);
     let bearing_deg = cos_theta.acos().to_degrees();
 
     Some(BearingEstimate {
@@ -1295,15 +1297,15 @@ mod pamguard_and_triton_remora_tests {
 
         // 2. Stereo TDOA Bearing Localizer exact physics check!
         // Sound speed c = 1500 m/s, spacing d = 1.5 m => max delay = 1.0 ms.
-        // For bearing 60 deg => cos(60) = 0.5 => true TDOA = 0.5 ms = 50 samples @ 100 kHz!
+        // For plane wave from +x 60 deg => cos(60) = 0.5 => ch1 leads ch0 by 0.5 ms (-50 samples @ 100 kHz)!
         let fs_b = 100_000.0;
         let mut ch0 = vec![0.0f64; 2000];
         let mut ch1 = vec![0.0f64; 2000];
         for i in 500..600 {
             let env = (-0.5 * ((i as f64 - 550.0) / 10.0).powi(2)).exp();
             let val = env * (2.0 * PI * 15_000.0 * (i as f64) / fs_b).sin();
-            ch0[i] = val;
-            ch1[i + 50] = val; // delayed by exactly 0.5 ms!
+            ch0[i + 50] = val; // arrives at ch0 0.5 ms AFTER ch1
+            ch1[i] = val;      // arrives at ch1 (x = +1.5 m) first!
         }
         let bearing = estimate_tdoa_bearing(&ch0, &ch1, fs_b, 1.5, 1500.0).unwrap();
         assert!(

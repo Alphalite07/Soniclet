@@ -473,23 +473,38 @@ pub fn run_nonlinear_detector(samples: &[f64], sr: f64, cfg: &NlpConfig) -> NlpA
     // =========================================================================
     // 2. BIPHONATION (Two independent non-harmonic f0, g0 + sideband |f0±g0| / |2f0-g0|)
     // =========================================================================
+    // Local neighborhood spectral floor helper (immune to 1/f ocean red-noise tilt!)
+    let local_floor = |lin: &[f64], bin: usize| -> f64 {
+        let w_lo = bin.saturating_sub(14).max(b_lo);
+        let w_hi = (bin + 14).min(b_hi);
+        let mut neigh = Vec::with_capacity(28);
+        for (k, &v) in lin.iter().enumerate().take(w_hi + 1).skip(w_lo) {
+            if k.abs_diff(bin) > 2 {
+                neigh.push(v);
+            }
+        }
+        median_f64(&neigh).max(1e-24)
+    };
     let mut biph_flags = vec![false; ntime];
     let mut biph_f0 = vec![0.0_f64; ntime];
     let mut biph_g0 = vec![0.0_f64; ntime];
     for t in 0..ntime {
-        if !active_frame[t] {
+        if !active_frame[t] || frame_hnr[t] < 4.0 {
             continue;
         }
         let lin = &frame_lin[t];
         let band = &lin[b_lo..=b_hi];
         let med_p = median_f64(band).max(1e-24);
-        // Find prominent local spectral peaks >= 12 dB above local spectral median
-        let peak_thresh = med_p * 16.0;
+        // Find narrow tonal peaks >= 12 dB (16x) above BOTH local spectral floor and global median
+        let global_thresh = med_p * 16.0;
         let mut peaks: Vec<(f64, f64)> = Vec::new(); // (freq_hz, power)
         for b in (b_lo + 1)..b_hi {
             let p = lin[b];
-            if p >= peak_thresh && p >= lin[b - 1] && p >= lin[b + 1] {
-                peaks.push((b as f64 * df_hz, p));
+            if p >= global_thresh && p >= lin[b - 1] && p >= lin[b + 1] {
+                let lf = local_floor(lin, b);
+                if p >= lf * 16.0 {
+                    peaks.push((b as f64 * df_hz, p));
+                }
             }
         }
         if peaks.len() < 3 {
@@ -514,15 +529,23 @@ pub fn run_nonlinear_detector(samples: &[f64], sr: f64, cfg: &NlpConfig) -> NlpA
         }
         if let Some((g0, _)) = found_g0 {
             let (fa, fb) = if f1 < g0 { (f1, g0) } else { (g0, f1) };
-            // Check for at least one intermodulation sideband above spectral floor
+            // Check for at least one intermodulation sideband >= 12 dB above its local spectral floor
             let sidebands = [fa + fb, (fb - fa).abs(), (2.0 * fa - fb).abs(), (2.0 * fb - fa).abs()];
-            let sideband_thresh = med_p * 8.0;
             let has_sideband = sidebands.iter().any(|&sb| {
-                sb > lo_hz
-                    && sb < hi_hz
-                    && (sb - fa).abs() > 2.5 * df_hz
-                    && (sb - fb).abs() > 2.5 * df_hz
-                    && sample_bin_peak(lin, sb) >= sideband_thresh
+                if sb <= lo_hz
+                    || sb >= hi_hz
+                    || (sb - fa).abs() <= 2.5 * df_hz
+                    || (sb - fb).abs() <= 2.5 * df_hz
+                {
+                    return false;
+                }
+                let sb_bin = (sb / df_hz).round() as usize;
+                if sb_bin <= b_lo || sb_bin >= b_hi {
+                    return false;
+                }
+                let sb_p = sample_bin_peak(lin, sb);
+                let sb_lf = local_floor(lin, sb_bin);
+                sb_p >= sb_lf * 16.0 && sb_p >= med_p * 8.0
             });
             if has_sideband {
                 biph_flags[t] = true;
@@ -531,10 +554,31 @@ pub fn run_nonlinear_detector(samples: &[f64], sr: f64, cfg: &NlpConfig) -> NlpA
             }
         }
     }
-    collect_contiguous_runs(&biph_flags, min_dur_sec, dt_sec, |i0, i1| {
-        let f0_m = median_f64(&biph_f0[i0..=i1]);
-        let g0_m = median_f64(&biph_g0[i0..=i1]);
+    let biph_min_dur = min_dur_sec.max(4.0 * dt_sec);
+    collect_contiguous_runs(&biph_flags, biph_min_dur, dt_sec, |i0, i1| {
+        if i1 - i0 + 1 < 4 {
+            return;
+        }
+        let f0_slice: Vec<f64> = (i0..=i1).filter(|&k| biph_flags[k]).map(|k| biph_f0[k]).collect();
+        let g0_slice: Vec<f64> = (i0..=i1).filter(|&k| biph_flags[k]).map(|k| biph_g0[k]).collect();
+        if f0_slice.len() < 4 {
+            return;
+        }
+        let f0_m = median_f64(&f0_slice);
+        let g0_m = median_f64(&g0_slice);
+        if is_near_harmonic_ratio(f0_m, g0_m) {
+            return;
+        }
         let hnr_mean = frame_hnr[i0..=i1].iter().sum::<f64>() / (i1 - i0 + 1) as f64;
+        if hnr_mean < 5.0 {
+            return;
+        }
+        // Require coherent sustained f0 & g0 tracks (not hopping random noise peaks)
+        let f0_mad = median_f64(&f0_slice.iter().map(|&v| (v - f0_m).abs()).collect::<Vec<_>>());
+        let g0_mad = median_f64(&g0_slice.iter().map(|&v| (v - g0_m).abs()).collect::<Vec<_>>());
+        if f0_mad / f0_m.max(1.0) > 0.12 || g0_mad / g0_m.max(1.0) > 0.12 {
+            return;
+        }
         let ent_mean = frame_entropy_bits[i0..=i1].iter().sum::<f64>() / (i1 - i0 + 1) as f64;
         let snr_max = frame_snr_db[i0..=i1]
             .iter()
@@ -678,9 +722,9 @@ pub fn run_nonlinear_detector(samples: &[f64], sr: f64, cfg: &NlpConfig) -> NlpA
     });
 
     // =========================================================================
-    // 5. SOCIAL BURST-PULSES (ICI in [1.0 ms, 6.67 ms], >= 5 pulses, CV(ICI) < 0.35)
+    // 5. SOCIAL BURST-PULSES (ICI in [1.0 ms, 6.67 ms], >= 8 pulses, CV(ICI) <= 0.18, dur >= min_dur)
     // =========================================================================
-    detect_burst_pulses(samples, sr, lo_hz, hi_hz, cfg.snr_db, &mut events);
+    detect_burst_pulses(samples, sr, lo_hz, hi_hz, cfg.snr_db, min_dur_sec, &mut events);
 
     events.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
     let detections: Vec<DetectionEvent> = events.iter().map(NlpEvent::to_detection_event).collect();
@@ -737,13 +781,15 @@ fn collect_contiguous_runs<F: FnMut(usize, usize)>(
 }
 
 /// Detect rapid social burst-pulse trains (150-1000+ Hz pulse rate, ICI 1.0..=6.67 ms,
-/// >= 5 consecutive pulses, CV(ICI) < 0.35) using smoothed amplitude envelope peak detection.
+/// at least 8 consecutive pulses, CV(ICI) <= 0.18, consistent pulse amplitude, dur >= min_dur_sec)
+/// using smoothed amplitude envelope peak detection.
 fn detect_burst_pulses(
     samples: &[f64],
     sr: f64,
     lo_hz: f64,
     hi_hz: f64,
     snr_db: f64,
+    min_dur_sec: f64,
     out_events: &mut Vec<NlpEvent>,
 ) {
     let n = samples.len();
@@ -807,7 +853,7 @@ fn detect_burst_pulses(
         }
     }
 
-    if peak_times.len() < 5 {
+    if peak_times.len() < 8 {
         return;
     }
 
@@ -816,7 +862,7 @@ fn detect_burst_pulses(
     let max_ici = 0.00675_f64; // ~6.67 ms (148 Hz)
 
     let mut run_start = 0usize;
-    while run_start + 4 < peak_times.len() {
+    while run_start + 7 < peak_times.len() {
         let mut run_end = run_start;
         while run_end + 1 < peak_times.len() {
             let ici = peak_times[run_end + 1].0 - peak_times[run_end].0;
@@ -827,7 +873,7 @@ fn detect_burst_pulses(
             }
         }
         let count = run_end - run_start + 1;
-        if count >= 5 {
+        if count >= 8 {
             let icis: Vec<f64> = (run_start..run_end)
                 .map(|k| peak_times[k + 1].0 - peak_times[k].0)
                 .collect();
@@ -843,7 +889,28 @@ fn detect_burst_pulses(
             } else {
                 1.0
             };
-            if cv < 0.35 && (0.00095..=0.00675).contains(&mean_ici) {
+            let amps: Vec<f64> = peak_times[run_start..=run_end]
+                .iter()
+                .map(|p| p.1)
+                .collect();
+            let mean_amp = amps.iter().sum::<f64>() / amps.len() as f64;
+            let std_amp = (amps
+                .iter()
+                .map(|&a| (a - mean_amp).powi(2))
+                .sum::<f64>()
+                / amps.len() as f64)
+                .sqrt();
+            let amp_cv = if mean_amp > 1e-12 {
+                std_amp / mean_amp
+            } else {
+                1.0
+            };
+            let train_dur = peak_times[run_end].0 - peak_times[run_start].0 + mean_ici;
+            if cv <= 0.18
+                && amp_cv <= 0.45
+                && train_dur >= min_dur_sec.max(0.035)
+                && (0.00095..=0.00675).contains(&mean_ici)
+            {
                 let pulse_rate = 1.0 / mean_ici;
                 let pk_amp = peak_times[run_start..=run_end]
                     .iter()
@@ -1063,6 +1130,40 @@ mod tests {
                 .iter()
                 .any(|e| e.kind == NlpKind::BurstPulse && (e.pulse_rate_hz - 333.3).abs() < 25.0),
             "Expected BurstPulse detection near 333 Hz, got {:?}",
+            res.events
+        );
+    }
+
+    #[test]
+    fn zero_false_positives_on_red_ocean_noise_and_poisson_shrimp() {
+        let sr = 24_000.0;
+        let n = (sr * 2.0) as usize;
+        let mut seed = 0x55aa_1234_9876_fedcu64;
+        // 1/f red ocean noise + random Poisson broadband snapping-shrimp pops
+        let mut sig = vec![0.0_f64; n];
+        let mut red = 0.0_f64;
+        for s in &mut sig {
+            let g = pseudo_gaussian(&mut seed);
+            red = 0.96 * red + 0.04 * g;
+            *s = 0.08 * red + 0.003 * g;
+        }
+        // Inject 30 irregular Poisson shrimp cavitation snaps
+        let mut t_s = 0.05;
+        for _ in 0..30 {
+            let dt_rand = 0.002 + (pseudo_gaussian(&mut seed).abs() * 0.04);
+            t_s += dt_rand;
+            let idx = (t_s * sr) as usize;
+            if idx + 16 < n {
+                for d in 0..12 {
+                    let env = (-(d as f64) / 2.5).exp();
+                    sig[idx + d] += 0.35 * env * pseudo_gaussian(&mut seed);
+                }
+            }
+        }
+        let res = run_nonlinear_detector(&sig, sr, &NlpConfig::default());
+        assert!(
+            res.events.is_empty(),
+            "Red ocean noise + Poisson shrimp must yield 0 NLP FPs, got {:?}",
             res.events
         );
     }
