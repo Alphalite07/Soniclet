@@ -38,6 +38,7 @@ interface SpectrogramCanvasProps {
   totalDurationSec: number;
   viewStartSec: number;
   viewEndSec: number;
+  detailViewportRange?: [number, number];
   freqMinHz?: number;
   freqMaxHz?: number;
   activeTool?: WorkspaceTool;
@@ -81,6 +82,7 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
   totalDurationSec,
   viewStartSec,
   viewEndSec,
+  detailViewportRange,
   freqMinHz,
   freqMaxHz,
   activeTool = 'select',
@@ -372,9 +374,12 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
       return;
     }
     if (!tile) return;
-    const { minDb, maxDb } = computeAutoDbRange(tile, freqMinNorm, freqMaxNorm);
+    const tSpan = Math.max(1e-6, tile.tEnd - tile.tStart);
+    const tMinN = Math.max(0, Math.min(0.999, (viewStartSec - tile.tStart) / tSpan));
+    const tMaxN = Math.max(tMinN + 0.001, Math.min(1, (viewEndSec - tile.tStart) / tSpan));
+    const { minDb, maxDb } = computeAutoDbRange(tile, freqMinNorm, freqMaxNorm, tMinN, tMaxN);
     onChangeParams({ minDb, maxDb });
-  }, [onAutoDb, tile, freqMinNorm, freqMaxNorm, onChangeParams]);
+  }, [onAutoDb, tile, freqMinNorm, freqMaxNorm, viewStartSec, viewEndSec, onChangeParams]);
 
   const measureBoxFromTile = (t0: number, t1: number, fLo: number, fHi: number) => {
     if (!tile || tile.cols === 0 || tile.rows === 0) {
@@ -418,19 +423,28 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
     const t = viewStartSec + xNorm * (viewEndSec - viewStartSec);
     const f = yNormToFreq(yNormBottom);
     let db = params.minDb;
-    if (tile) {
+    const useUnderlay =
+      Boolean(underlayTile) &&
+      (!tile || t < tile.tStart || t > tile.tEnd);
+    const sampleTile = useUnderlay ? underlayTile : tile;
+    if (sampleTile && sampleTile.cols > 0 && sampleTile.rows > 0) {
       const col = Math.min(
-        tile.cols - 1,
+        sampleTile.cols - 1,
         Math.max(
           0,
-          Math.floor(((t - tile.tStart) / Math.max(1e-6, tile.tEnd - tile.tStart)) * tile.cols),
+          Math.floor(
+            ((t - sampleTile.tStart) / Math.max(1e-6, sampleTile.tEnd - sampleTile.tStart)) *
+              sampleTile.cols,
+          ),
         ),
       );
+      const sFMin = sampleTile.fMin;
+      const sFMax = sampleTile.fMax;
       const row = Math.min(
-        tile.rows - 1,
-        Math.max(0, Math.floor(((f - fullFMin) / Math.max(1, fullFMax - fullFMin)) * tile.rows)),
+        sampleTile.rows - 1,
+        Math.max(0, Math.floor(((f - sFMin) / Math.max(1, sFMax - sFMin)) * sampleTile.rows)),
       );
-      db = tile.data[row * tile.cols + col] ?? params.minDb;
+      db = sampleTile.data[row * sampleTile.cols + col] ?? params.minDb;
     }
     setHover({ x, y, t, f, db });
     if (dragBox) {
@@ -472,6 +486,42 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
     if (!ctx) return;
     ctx.clearRect(0, 0, w, h);
 
+    const spanT = Math.max(1e-6, viewEndSec - viewStartSec);
+
+    // Triton Panel 1 LTSA Detail Viewport Bracket (always visible regardless of detection overlays toggle)
+    if (detailViewportRange) {
+      const [dStart, dEnd] = detailViewportRange;
+      if (dEnd >= viewStartSec && dStart <= viewEndSec) {
+        const x0 = Math.max(0, ((dStart - viewStartSec) / spanT) * w);
+        const x1 = Math.min(w, ((dEnd - viewStartSec) / spanT) * w);
+        const bw = Math.max(3 * dpr, x1 - x0);
+        const cap = Math.min(8 * dpr, bw * 0.45);
+        ctx.save();
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
+        ctx.fillRect(x0, 0, bw, h);
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1.5 * dpr;
+        ctx.beginPath();
+        // Left & right vertical edges
+        ctx.moveTo(x0, 0);
+        ctx.lineTo(x0, h);
+        ctx.moveTo(x0 + bw, 0);
+        ctx.lineTo(x0 + bw, h);
+        // Top tick caps
+        ctx.moveTo(x0, 1 * dpr);
+        ctx.lineTo(x0 + cap, 1 * dpr);
+        ctx.moveTo(x0 + bw - cap, 1 * dpr);
+        ctx.lineTo(x0 + bw, 1 * dpr);
+        // Bottom tick caps
+        ctx.moveTo(x0, h - 1 * dpr);
+        ctx.lineTo(x0 + cap, h - 1 * dpr);
+        ctx.moveTo(x0 + bw - cap, h - 1 * dpr);
+        ctx.lineTo(x0 + bw, h - 1 * dpr);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
     if (!showOverlays) return;
 
     const cs = getComputedStyle(document.documentElement);
@@ -480,7 +530,6 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
     const colErr = cs.getPropertyValue('--err').trim() || '#ef4444';
     const colWarn = cs.getPropertyValue('--warn').trim() || '#f59e0b';
     const colSurface = cs.getPropertyValue('--bg-surface').trim() || '#0f172a';
-    const spanT = Math.max(1e-6, viewEndSec - viewStartSec);
 
     // Draw YAWN 2D Segmentation Mask Overlay (emerald probability heatmap)
     if (
@@ -650,6 +699,8 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
     selectedRowId,
     viewStartSec,
     viewEndSec,
+    detailViewportRange?.[0],
+    detailViewportRange?.[1],
     freqToYNormFromTop,
     tile?.cols,
     tile?.rows,
@@ -772,6 +823,28 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
           return;
         }
 
+        if (yAxisUnit === 'ms') {
+          const validHiHz = freqMaxHz && freqMaxHz > 50 ? Math.round(freqMaxHz) : 4000;
+          const validLoHz = freqMaxHz && freqMaxHz > 50 ? 0 : 100;
+          onAddSelection({
+            beginTimeSec: Number(t0.toFixed(3)),
+            endTimeSec: Number(t1.toFixed(3)),
+            lowFreqHz: validLoHz,
+            highFreqHz: validHiHz,
+            peakFreqHz: Math.round((validLoHz + validHiHz) * 0.5),
+            deltaTimeMs: Math.max(1, Math.round((t1 - t0) * 1000)),
+            deltaFreqHz: Math.max(1, validHiHz - validLoHz),
+            snrDb: 0,
+            label: 'Manual Selection',
+            species: 'Unassigned',
+            status: 'unreviewed',
+            confidence: 1.0,
+            source: 'manual',
+            notes: `Quefrency ${fLo.toFixed(2)}–${fHi.toFixed(2)} ms`,
+          });
+          return;
+        }
+
         const measured = measureBoxFromTile(t0, t1, fLo, fHi);
         onAddSelection({
           beginTimeSec: Number(t0.toFixed(3)),
@@ -796,6 +869,7 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
       totalDurationSec,
       fullFMin,
       fullFMax,
+      freqMaxHz,
       yAxisUnit,
       yNormToFreq,
       onSeek,
@@ -1720,7 +1794,12 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
             className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] flex items-center gap-2 text-[var(--text-primary)]"
             onClick={() => {
               if (canvasRef.current && tile) {
-                exportPublicationFigure(canvasRef.current, tile, params, title, 'png');
+                exportPublicationFigure(canvasRef.current, tile, params, title, 'png', {
+                  viewStartSec,
+                  viewEndSec,
+                  freqMinHz: activeFMin,
+                  freqMaxHz: activeFMax,
+                });
               }
               setCtxMenu(null);
             }}
@@ -1733,7 +1812,12 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
             className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] flex items-center gap-2 text-[var(--text-primary)]"
             onClick={() => {
               if (canvasRef.current && tile) {
-                exportPublicationFigure(canvasRef.current, tile, params, title, 'svg');
+                exportPublicationFigure(canvasRef.current, tile, params, title, 'svg', {
+                  viewStartSec,
+                  viewEndSec,
+                  freqMinHz: activeFMin,
+                  freqMaxHz: activeFMax,
+                });
               }
               setCtxMenu(null);
             }}

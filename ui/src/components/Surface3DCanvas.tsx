@@ -6,6 +6,10 @@ import { type Surface3DMode, Surface3DWebGL } from '../webgl/Surface3DWebGL';
 interface Surface3DCanvasProps {
   tile: SpectrogramTile | null;
   params: DspParams;
+  viewStartSec?: number;
+  viewEndSec?: number;
+  freqMinHz?: number;
+  freqMaxHz?: number;
 }
 
 function getThemeClearRgb(): [number, number, number] {
@@ -23,10 +27,19 @@ function getThemeClearRgb(): [number, number, number] {
   return [0.03, 0.045, 0.068];
 }
 
-export const Surface3DCanvas: React.FC<Surface3DCanvasProps> = ({ tile, params }) => {
+export const Surface3DCanvas: React.FC<Surface3DCanvasProps> = ({
+  tile,
+  params,
+  viewStartSec,
+  viewEndSec,
+  freqMinHz,
+  freqMaxHz,
+}) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<Surface3DWebGL | null>(null);
   const [mode, setMode] = useState<Surface3DMode>('solid');
+  const modeRef = useRef<Surface3DMode>(mode);
+  modeRef.current = mode;
   const dragRef = useRef<{ active: boolean; x: number; y: number; shift: boolean }>({
     active: false,
     x: 0,
@@ -54,9 +67,46 @@ export const Surface3DCanvas: React.FC<Surface3DCanvasProps> = ({ tile, params }
 
   useEffect(() => {
     if (!tile || !rendererRef.current) return;
-    rendererRef.current.updateSurface(tile, params.minDb, params.maxDb, params.colormap);
+    rendererRef.current.updateSurface(tile, params.minDb, params.maxDb, params.colormap, {
+      viewStartSec,
+      viewEndSec,
+      freqMinHz,
+      freqMaxHz,
+      brightness: params.brightness,
+      contrast: params.contrast,
+    });
     renderNow(mode);
-  }, [tile, params.minDb, params.maxDb, params.colormap, mode, renderNow]);
+  }, [
+    tile,
+    params.minDb,
+    params.maxDb,
+    params.colormap,
+    params.brightness,
+    params.contrast,
+    viewStartSec,
+    viewEndSec,
+    freqMinHz,
+    freqMaxHz,
+    mode,
+    renderNow,
+  ]);
+
+  // Non-passive native wheel listener for smooth camera zoom (zero passive-listener console errors)
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!rendererRef.current) return;
+      e.preventDefault();
+      rendererRef.current.distance = Math.max(
+        1.6,
+        Math.min(6.0, rendererRef.current.distance + e.deltaY * 0.002),
+      );
+      renderNow(modeRef.current);
+    };
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    return () => canvas.removeEventListener('wheel', onWheel);
+  }, [renderNow]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -95,15 +145,6 @@ export const Surface3DCanvas: React.FC<Surface3DCanvasProps> = ({ tile, params }
     dragRef.current.active = false;
   };
 
-  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    if (!rendererRef.current) return;
-    rendererRef.current.distance = Math.max(
-      1.6,
-      Math.min(6.0, rendererRef.current.distance + e.deltaY * 0.002),
-    );
-    renderNow(mode);
-  };
-
   const resetCamera = () => {
     if (!rendererRef.current) return;
     rendererRef.current.yaw = -0.62;
@@ -114,6 +155,11 @@ export const Surface3DCanvas: React.FC<Surface3DCanvasProps> = ({ tile, params }
     renderNow(mode);
   };
 
+  const visTStart = viewStartSec ?? tile?.tStart;
+  const visTEnd = viewEndSec ?? tile?.tEnd;
+  const visFMin = freqMinHz !== undefined && tile ? Math.max(tile.fMin, freqMinHz) : tile?.fMin;
+  const visFMax = freqMaxHz !== undefined && tile ? Math.min(tile.fMax, freqMaxHz) : tile?.fMax;
+
   return (
     <div className="relative w-full h-full bg-[var(--canvas-bg)] overflow-hidden">
       <canvas
@@ -123,7 +169,6 @@ export const Surface3DCanvas: React.FC<Surface3DCanvasProps> = ({ tile, params }
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
         onMouseLeave={handleMouseUp}
-        onWheel={handleWheel}
       />
 
       {/* Mode Switcher Toolbar */}
@@ -155,8 +200,8 @@ export const Surface3DCanvas: React.FC<Surface3DCanvasProps> = ({ tile, params }
 
       {/* 3D Axis Legend */}
       <div className="absolute bottom-3 left-3 px-2.5 py-1.5 rounded-sm bg-[var(--bg-surface)]/95 border border-[var(--border)] text-[11px] font-mono-num text-[var(--text-secondary)]">
-        X: Time ({tile ? `${tile.tStart.toFixed(1)}–${tile.tEnd.toFixed(1)} s` : '—'}) · Z: Freq (
-        {tile ? `${(tile.fMin / 1000).toFixed(1)}–${(tile.fMax / 1000).toFixed(1)} kHz` : '—'}) · Y: Power (
+        X: Time ({visTStart !== undefined && visTEnd !== undefined ? `${visTStart.toFixed(1)}–${visTEnd.toFixed(1)} s` : '—'}) · Z: Freq (
+        {visFMin !== undefined && visFMax !== undefined ? `${(visFMin / 1000).toFixed(1)}–${(visFMax / 1000).toFixed(1)} kHz` : '—'}) · Y: Power (
         {params.minDb}..{params.maxDb} dB)
       </div>
 

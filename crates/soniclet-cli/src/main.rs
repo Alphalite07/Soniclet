@@ -113,12 +113,12 @@ enum Commands {
         pdf: Option<PathBuf>,
     },
 
-    /// Run any of the 24 physics detectors in chunked O(1)-RAM streaming mode and export Raven/Audacity/CSV/JSON/SQLite/Excel/PDF.
+    /// Run any of the 25 physics detectors in chunked O(1)-RAM streaming mode and export Raven/Audacity/CSV/JSON/SQLite/Excel/PDF.
     Detect {
         file: PathBuf,
-        /// Detector name (all 24 UI detectors: bled, spice, click_classifier, beaked, nbhf, click_template, cti,
+        /// Detector name (all 25 UI detectors: bled, spice, click_classifier, beaked, nbhf, click_template, cti,
         /// chinese_whispers, whistle, rocca, gpl, airgun, fin_whale, ship, fish_chorus, sperm_ipi, right_whale,
-        /// xcorr, xcorr_blue_bcall, xcorr_fish, bearing, beamformer, reef_snap, vad).
+        /// xcorr, xcorr_blue_bcall, xcorr_fish, bearing, beamformer, reef_snap, vad, nonlinear).
         #[arg(long)]
         mode: String,
         #[arg(long, default_value_t = 0)]

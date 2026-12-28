@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AudioWaveform,
@@ -63,6 +63,228 @@ function formatMMSS(sec: number): string {
   }
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
+
+interface SharedOverviewMinimapProps {
+  totalDurationSec: number;
+  viewStartSec: number;
+  viewEndSec: number;
+  playheadSec: number;
+  hits: DetectorHit[];
+  selections: SelectionRow[];
+  selectedRowId: string | null;
+  densityHistogram?: number[];
+  activeProgress?: ProgressEventPayload | null;
+  onChangeViewRange: (start: number, end: number) => void;
+  onScrubbingChange?: (scrubbing: boolean) => void;
+}
+
+const SharedOverviewMinimap: React.FC<SharedOverviewMinimapProps> = ({
+  totalDurationSec,
+  viewStartSec,
+  viewEndSec,
+  playheadSec,
+  hits,
+  selections,
+  selectedRowId,
+  densityHistogram,
+  activeProgress = null,
+  onChangeViewRange,
+  onScrubbingChange,
+}) => {
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const grabOffsetRef = useRef<number>(0);
+  const [drag, setDrag] = useState<'move' | 'left' | 'right' | null>(null);
+
+  useEffect(() => {
+    if (!drag || totalDurationSec <= 0) return;
+    const onMove = (ev: MouseEvent) => {
+      const track = trackRef.current;
+      if (!track) return;
+      const rect = track.getBoundingClientRect();
+      const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+      const t = frac * totalDurationSec;
+      const minSpan = Math.min(totalDurationSec, 0.25);
+      if (drag === 'move') {
+        const span = viewEndSec - viewStartSec;
+        const s = Math.max(0, Math.min(totalDurationSec - span, t - grabOffsetRef.current));
+        onChangeViewRange(s, Math.min(totalDurationSec, s + span));
+      } else if (drag === 'left') {
+        onChangeViewRange(Math.max(0, Math.min(viewEndSec - minSpan, t)), viewEndSec);
+      } else if (drag === 'right') {
+        onChangeViewRange(viewStartSec, Math.min(totalDurationSec, Math.max(viewStartSec + minSpan, t)));
+      }
+    };
+    const onUp = () => {
+      setDrag(null);
+      onScrubbingChange?.(false);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [drag, totalDurationSec, viewStartSec, viewEndSec, onChangeViewRange, onScrubbingChange]);
+
+  useEffect(() => {
+    const c = canvasRef.current;
+    if (!c || totalDurationSec <= 0) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.max(1, Math.floor(c.clientWidth * dpr));
+    const h = Math.max(1, Math.floor(c.clientHeight * dpr));
+    if (c.width !== w || c.height !== h) {
+      c.width = w;
+      c.height = h;
+    }
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, w, h);
+
+    const cs = getComputedStyle(document.documentElement);
+    const colAccent = cs.getPropertyValue('--accent').trim() || '#38bdf8';
+    const colWarn = cs.getPropertyValue('--warn').trim() || '#f59e0b';
+    const colOk = cs.getPropertyValue('--ok').trim() || '#22c55e';
+    const colErr = cs.getPropertyValue('--err').trim() || '#ef4444';
+
+    if (densityHistogram && densityHistogram.length > 0) {
+      let maxBin = 0;
+      for (let i = 0; i < densityHistogram.length; i++) {
+        if (densityHistogram[i] > maxBin) maxBin = densityHistogram[i];
+      }
+      if (maxBin > 0) {
+        const bins = densityHistogram.length;
+        const barW = Math.max(1, w / bins);
+        ctx.fillStyle = colWarn;
+        ctx.globalAlpha = 0.72;
+        for (let i = 0; i < bins; i++) {
+          const val = densityHistogram[i];
+          if (val <= 0) continue;
+          const barH = Math.max(1.5 * dpr, (val / maxBin) * h);
+          const x = (i / bins) * w;
+          ctx.fillRect(x, h - barH, Math.ceil(barW), barH);
+        }
+      }
+    }
+
+    const tickW = Math.max(1.25 * dpr, 1.5);
+    if (hits.length > 0 && (!densityHistogram || densityHistogram.length === 0)) {
+      ctx.fillStyle = colWarn;
+      ctx.globalAlpha = 0.85;
+      for (let i = 0; i < hits.length; i++) {
+        const x = (hits[i].tStart / totalDurationSec) * w;
+        ctx.fillRect(x, h * 0.15, tickW, h * 0.7);
+      }
+    }
+    if (selections.length > 0) {
+      for (let i = 0; i < selections.length; i++) {
+        const sel = selections[i];
+        const x = (sel.beginTimeSec / totalDurationSec) * w;
+        const isSel = sel.id === selectedRowId;
+        ctx.fillStyle =
+          sel.status === 'accepted' ? colOk : sel.status === 'rejected' ? colErr : colAccent;
+        ctx.globalAlpha = isSel ? 1.0 : 0.85;
+        ctx.fillRect(
+          x - (isSel ? dpr : 0),
+          isSel ? 0 : h * 0.1,
+          isSel ? Math.max(2.5 * dpr, 3) : tickW,
+          isSel ? h : h * 0.8,
+        );
+      }
+    }
+    ctx.globalAlpha = 1;
+  }, [totalDurationSec, hits, selections, selectedRowId, densityHistogram]);
+
+  if (totalDurationSec <= 0) return null;
+
+  return (
+    <div className="h-5 shrink-0 border-b border-[var(--border)] bg-[var(--bg-surface)] flex items-center select-none">
+      <div className="w-11 shrink-0 text-center text-[9px] font-mono-num text-[var(--text-muted)]">
+        MAP
+      </div>
+      <div
+        ref={trackRef}
+        className="flex-1 h-2.5 rounded-sm bg-[var(--bg-elevated)] border border-[var(--border)] relative cursor-pointer overflow-hidden"
+        onMouseDown={(e) => {
+          const rect = e.currentTarget.getBoundingClientRect();
+          const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+          const span = viewEndSec - viewStartSec;
+          const center = frac * totalDurationSec;
+          const s = Math.max(0, Math.min(totalDurationSec - span, center - span / 2));
+          grabOffsetRef.current = span * 0.5;
+          onScrubbingChange?.(true);
+          onChangeViewRange(s, Math.min(totalDurationSec, s + span));
+          setDrag('move');
+        }}
+        title="Click any detection tick or drag viewport box/handles to pan & zoom"
+      >
+        <canvas ref={canvasRef} className="absolute inset-0 w-full h-full pointer-events-none" />
+        {activeProgress && (
+          <>
+            <div
+              className="absolute top-0 bottom-0 left-0 bg-[var(--accent)]/15 pointer-events-none transition-[width] duration-150 ease-out"
+              style={{ width: `${Math.max(0, Math.min(100, activeProgress.pct))}%` }}
+            />
+            <div
+              className="absolute top-0 bottom-0 w-0.5 bg-[var(--accent)] pointer-events-none transition-[left] duration-150 ease-out"
+              style={{
+                left: `${Math.max(0, Math.min(100, activeProgress.pct))}%`,
+                boxShadow: '0 0 6px var(--accent)',
+              }}
+            />
+          </>
+        )}
+        <div
+          className="absolute top-0 bottom-0 bg-[var(--accent-soft)] border-x border-[var(--accent)] cursor-grab active:cursor-grabbing"
+          style={{
+            left: `${(viewStartSec / totalDurationSec) * 100}%`,
+            width: `${Math.max(2, ((viewEndSec - viewStartSec) / totalDurationSec) * 100)}%`,
+          }}
+          onMouseDown={(e) => {
+            e.stopPropagation();
+            const track = trackRef.current;
+            if (track) {
+              const rect = track.getBoundingClientRect();
+              const frac = Math.max(
+                0,
+                Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)),
+              );
+              grabOffsetRef.current = frac * totalDurationSec - viewStartSec;
+            } else {
+              grabOffsetRef.current = (viewEndSec - viewStartSec) * 0.5;
+            }
+            onScrubbingChange?.(true);
+            setDrag('move');
+          }}
+        >
+          <div
+            className="absolute -left-1 top-0 bottom-0 w-2 cursor-ew-resize"
+            onMouseDown={(e) => {
+              e.stopPropagation();
+              onScrubbingChange?.(true);
+              setDrag('left');
+            }}
+          />
+          <div
+            className="absolute -right-1 top-0 bottom-0 w-2 cursor-ew-resize"
+            onMouseDown={(e) => {
+              e.stopPropagation();
+              onScrubbingChange?.(true);
+              setDrag('right');
+            }}
+          />
+        </div>
+        <div
+          className="absolute top-0 bottom-0 w-px bg-[var(--accent)] pointer-events-none"
+          style={{ left: `${(playheadSec / totalDurationSec) * 100}%` }}
+        />
+      </div>
+      <span className="px-2 text-[10px] font-mono-num text-[var(--text-muted)] shrink-0">
+        {viewStartSec.toFixed(1)}–{viewEndSec.toFixed(1)}s / {totalDurationSec.toFixed(1)}s
+      </span>
+    </div>
+  );
+};
 
 interface WorkspaceViewProps {
   submode: SubModeId;
@@ -268,18 +490,110 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   const bandChips = useMemo(() => {
     const candidates: { id: string; label: string; lo: number; hi: number; visible: boolean }[] = [
       { id: 'full', label: 'Full', lo: 0, hi: nyqHz, visible: true },
-      { id: '0-1k', label: '0–1k', lo: 0, hi: 1000, visible: nyqHz >= 1000 },
-      { id: '0-5k', label: '0–5k', lo: 0, hi: 5000, visible: nyqHz >= 5000 },
-      { id: '0-20k', label: '0–20k', lo: 0, hi: 20000, visible: nyqHz >= 20000 },
+      { id: '0-1k', label: '0–1k', lo: 0, hi: 1000, visible: nyqHz > 1050 },
+      { id: '0-5k', label: '0–5k', lo: 0, hi: 5000, visible: nyqHz > 5050 },
+      { id: '0-20k', label: '0–20k', lo: 0, hi: 20000, visible: nyqHz > 20050 },
       { id: '10k-nyq', label: '10k–Nyq', lo: 10000, hi: nyqHz, visible: nyqHz > 10500 },
     ];
     return candidates.filter((c) => c.visible);
   }, [nyqHz]);
 
-  // Wave 3: Compare A | B secondary tile
+  // Wave 3: Compare A | B secondary tile (zero-IPC on display sliders)
   const [compareChannelB, setCompareChannelB] = useState(1);
   const [compareTileB, setCompareTileB] = useState<SpectrogramTile | null>(null);
   const [compareBusy, setCompareBusy] = useState(false);
+  const dspParamsRef = useRef<DspParams>(params);
+  dspParamsRef.current = params;
+  const compareTileBRef = useRef<SpectrogramTile | null>(null);
+  compareTileBRef.current = compareTileB;
+  const compareParamsKeyRef = useRef<string | null>(null);
+
+  // BUG-02: Triton Panel 1 LTSA independent interactive viewport
+  const [tritonLtsaStart, setTritonLtsaStart] = useState(0);
+  const [tritonLtsaEnd, setTritonLtsaEnd] = useState(0);
+  useEffect(() => {
+    setTritonLtsaStart(0);
+    setTritonLtsaEnd(totalDur);
+  }, [summary?.id, totalDur]);
+  const effTritonLtsaStart = Math.max(0, Math.min(totalDur, tritonLtsaStart));
+  const effTritonLtsaEnd = Math.max(
+    effTritonLtsaStart + 0.05,
+    Math.min(totalDur, tritonLtsaEnd > 0 ? tritonLtsaEnd : totalDur),
+  );
+  const isTritonLtsaZoomed =
+    totalDur > 0 && (effTritonLtsaStart > 0.05 || effTritonLtsaEnd < totalDur - 0.05);
+
+  // BUG-08: Welch PSD wheel zoom & interactive hover crosshair
+  const welchContainerRef = useRef<HTMLDivElement | null>(null);
+  const [welchHover, setWelchHover] = useState<{
+    x: number;
+    yMean: number;
+    yMedian: number;
+    f: number;
+    meanDb: number;
+    medianDb: number;
+  } | null>(null);
+
+  const welchWheelRef = useRef<(e: WheelEvent) => void>(() => {});
+  welchWheelRef.current = (e: WheelEvent) => {
+    if (!summary) return;
+    const el = welchContainerRef.current;
+    if (!el) return;
+    e.preventDefault();
+    const rect = el.getBoundingClientRect();
+
+    // Alt + Wheel: cursor-anchored frequency band zoom along X-axis
+    if (e.altKey) {
+      const fFullMin = tile?.fMin ?? 0;
+      const fFullMax = tile?.fMax ?? nyqHz;
+      const visFMin = Math.max(fFullMin, Math.min(fFullMax - 10, freqMinHz));
+      const visFMax = Math.max(visFMin + 10, Math.min(fFullMax, freqMaxHz));
+      const curSpan = visFMax - visFMin;
+      const xNorm = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      const anchorF = visFMin + xNorm * curSpan;
+      const factor = e.deltaY > 0 ? 1.2 : 0.82;
+      const minSpan = Math.min(fFullMax - fFullMin, 50);
+      const nextSpan = Math.max(minSpan, Math.min(fFullMax - fFullMin, curSpan * factor));
+      let nextLo = anchorF - xNorm * nextSpan;
+      let nextHi = nextLo + nextSpan;
+      if (nextLo < fFullMin) {
+        nextHi += fFullMin - nextLo;
+        nextLo = fFullMin;
+      }
+      if (nextHi > fFullMax) {
+        nextLo = Math.max(fFullMin, nextLo - (nextHi - fFullMax));
+        nextHi = fFullMax;
+      }
+      onChangeFreqRange(nextLo, nextHi);
+      return;
+    }
+
+    const span = Math.max(0.05, viewEndSec - viewStartSec);
+    const isHorizTrackpad = Math.abs(e.deltaX) > Math.abs(e.deltaY) && Math.abs(e.deltaX) > 0;
+    if (e.shiftKey || isHorizTrackpad) {
+      const delta = isHorizTrackpad ? e.deltaX : e.deltaY;
+      const shiftSec = (delta / Math.max(240, rect.width)) * span * 0.7;
+      const nextStart = Math.max(0, Math.min(totalDur - span, viewStartSec + shiftSec));
+      onChangeViewRange(nextStart, Math.min(totalDur, nextStart + span));
+      return;
+    }
+
+    // Normal Wheel: zoom [viewStartSec, viewEndSec] anchored at viewport midpoint
+    const mid = (viewStartSec + viewEndSec) * 0.5;
+    const factor = e.deltaY > 0 ? 1.2 : 0.82;
+    const nextSpan = Math.max(0.25, Math.min(totalDur, span * factor));
+    const nextStart = Math.max(0, Math.min(totalDur - nextSpan, mid - nextSpan * 0.5));
+    onChangeViewRange(nextStart, Math.min(totalDur, nextStart + nextSpan));
+  };
+
+  useEffect(() => {
+    if (submode !== 'welch') return;
+    const el = welchContainerRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => welchWheelRef.current(e);
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [submode]);
 
   // Reset pitch/trace on recording change
   useEffect(() => {
@@ -287,6 +601,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     setTracedPoints([]);
     setTraceResult(null);
     setCompareTileB(null);
+    compareTileBRef.current = null;
+    compareParamsKeyRef.current = null;
     if (summary && summary.channels > 1) {
       setCompareChannelB(channel === 0 ? 1 : 0);
     }
@@ -318,18 +634,82 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     };
   }, [pitchEnabled, summary?.id, viewStartSec, viewEndSec, detLowHz, detHighHz, nyqHz, summary]);
 
-  // Fetch synchronized Tile B for Compare A | B submode
+  const compareComputeKey = useMemo(
+    () =>
+      [
+        summary?.id ?? '',
+        channel,
+        compareChannelB,
+        params.nfft,
+        params.winLen,
+        params.overlapPct,
+        params.windowType,
+        params.bypassFilters ? 1 : 0,
+        params.filterEnabled ? 1 : 0,
+        params.filterLowHz,
+        params.filterHighHz,
+        params.shrimpVetoEnabled ? 1 : 0,
+        params.denoiseEnabled ? 1 : 0,
+        params.denoiseStrength,
+        params.hpssMode ?? 'off',
+      ].join('|'),
+    [
+      summary?.id,
+      channel,
+      compareChannelB,
+      params.nfft,
+      params.winLen,
+      params.overlapPct,
+      params.windowType,
+      params.bypassFilters,
+      params.filterEnabled,
+      params.filterLowHz,
+      params.filterHighHz,
+      params.shrimpVetoEnabled,
+      params.denoiseEnabled,
+      params.denoiseStrength,
+      params.hpssMode,
+    ],
+  );
+
+  // Fetch synchronized Tile B for Compare A | B submode (0 IPCs on display sliders + 2x buffered pan reuse!)
   useEffect(() => {
     if (submode !== 'compare' || !summary) return;
+    const cachedB = compareTileBRef.current;
+    const viewSpan = Math.max(0.05, viewEndSec - viewStartSec);
+    if (
+      cachedB &&
+      compareParamsKeyRef.current === compareComputeKey &&
+      viewStartSec >= cachedB.tStart - 1e-4 &&
+      viewEndSec <= cachedB.tEnd + 1e-4 &&
+      cachedB.tEnd - cachedB.tStart <= viewSpan * 2.35
+    ) {
+      return;
+    }
+
     let cancelled = false;
     setCompareBusy(true);
     const isMultiCh = summary.channels >= 2;
     const chB = isMultiCh ? Math.min(summary.channels - 1, Math.max(0, compareChannelB)) : channel;
-    const paramsB: DspParams = isMultiCh ? params : { ...params, bypassFilters: true };
+    const curParams = dspParamsRef.current;
+    const paramsB: DspParams = isMultiCh ? curParams : { ...curParams, bypassFilters: true };
+    const fetchStart =
+      tile && tile.tStart <= viewStartSec + 1e-4 && tile.tEnd >= viewEndSec - 1e-4
+        ? tile.tStart
+        : Math.max(0, viewStartSec - 0.5 * viewSpan);
+    const fetchEnd =
+      tile && tile.tStart <= viewStartSec + 1e-4 && tile.tEnd >= viewEndSec - 1e-4
+        ? tile.tEnd
+        : Math.min(summary.durationSec, viewEndSec + 0.5 * viewSpan);
+
     void sonicBackend
-      .computeSpectrogramTile(chB, viewStartSec, viewEndSec, paramsB, 'stft', false)
+      .computeSpectrogramTile(chB, fetchStart, fetchEnd, paramsB, 'stft', false)
       .then((tB) => {
-        if (!cancelled) setCompareTileB(tB);
+        if (!cancelled) {
+          compareParamsKeyRef.current = compareComputeKey;
+          compareTileBRef.current = tB;
+          setCompareTileB(tB);
+        }
       })
       .catch(() => {
         if (!cancelled) setCompareTileB(null);
@@ -347,19 +727,9 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     compareChannelB,
     viewStartSec,
     viewEndSec,
-    params.nfft,
-    params.winLen,
-    params.overlapPct,
-    params.windowType,
-    params.bypassFilters,
-    params.filterEnabled,
-    params.filterLowHz,
-    params.filterHighHz,
-    params.shrimpVetoEnabled,
-    params.denoiseEnabled,
-    params.denoiseStrength,
-    params.hpssMode,
-    params,
+    tile?.tStart,
+    tile?.tEnd,
+    compareComputeKey,
   ]);
 
   const handleAnalyzeTrace = async () => {
@@ -455,15 +825,38 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     });
   };
 
-  // Compute Welch PSD profile from tile (Mean vs Unbiased Median-Welch +1.59 dB)
+  // Compute Welch PSD profile clipped strictly to [viewStartSec, viewEndSec] × [freqMinHz, freqMaxHz]
   const welchProfile = useMemo(() => {
     if (!tile || tile.cols === 0 || tile.rows === 0) return [];
+    const tileSpanT = Math.max(1e-6, tile.tEnd - tile.tStart);
+    const c0 = Math.max(
+      0,
+      Math.min(tile.cols - 1, Math.floor(((viewStartSec - tile.tStart) / tileSpanT) * tile.cols)),
+    );
+    const c1 = Math.max(
+      c0,
+      Math.min(tile.cols - 1, Math.ceil(((viewEndSec - tile.tStart) / tileSpanT) * tile.cols) - 1),
+    );
+
+    const tileSpanF = Math.max(1, tile.fMax - tile.fMin);
+    const visFMin = Math.max(tile.fMin, Math.min(tile.fMax - 10, freqMinHz));
+    const visFMax = Math.max(visFMin + 10, Math.min(tile.fMax, freqMaxHz));
+    const r0 = Math.max(
+      0,
+      Math.min(tile.rows - 1, Math.floor(((visFMin - tile.fMin) / tileSpanF) * (tile.rows - 1))),
+    );
+    const r1 = Math.max(
+      r0,
+      Math.min(tile.rows - 1, Math.ceil(((visFMax - tile.fMin) / tileSpanF) * (tile.rows - 1))),
+    );
+    const rowCount = r1 - r0 + 1;
+    const step = Math.max(1, Math.floor(rowCount / 256));
+
     const pts: { f: number; meanDb: number; medianDb: number }[] = [];
-    const step = Math.max(1, Math.floor(tile.rows / 64));
-    for (let r = 0; r < tile.rows; r += step) {
+    const sampleRow = (r: number) => {
       let linSum = 0;
       const colVals: number[] = [];
-      for (let c = 0; c < tile.cols; c++) {
+      for (let c = c0; c <= c1; c++) {
         const db = tile.data[r * tile.cols + c];
         if (Number.isFinite(db)) {
           linSum += Math.pow(10, db / 10);
@@ -476,41 +869,64 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
       // Unbiased median-Welch correction: +1.5917 dB (-10 * log10(ln(2)))
       const medianDb = medRaw + 1.5917;
       pts.push({
-        f: tile.fMin + (r / Math.max(1, tile.rows - 1)) * (tile.fMax - tile.fMin),
+        f: tile.fMin + (r / Math.max(1, tile.rows - 1)) * tileSpanF,
         meanDb,
         medianDb,
       });
+    };
+
+    for (let r = r0; r <= r1; r += step) {
+      sampleRow(r);
+    }
+    if (r1 > r0 && (r1 - r0) % step !== 0) {
+      sampleRow(r1);
     }
     return pts;
-  }, [tile]);
+  }, [tile, viewStartSec, viewEndSec, freqMinHz, freqMaxHz]);
 
+  // BUG-03: Slice strictly across [viewStartSec, viewEndSec] instead of the 2x buffered tile
   const multiLineSlices = useMemo(() => {
-    if (!tile || submode !== 'multiline') return [];
+    if (!tile || submode !== 'multiline' || tile.cols === 0 || tile.rows === 0) return [];
     const count = Math.max(2, Math.min(6, multiLineRows));
-    const sliceCols = Math.max(8, Math.floor(tile.cols / count));
+    const visStart = viewStartSec;
+    const visEnd = Math.max(visStart + 0.05, viewEndSec);
+    const visSpan = visEnd - visStart;
+    const tileSpan = Math.max(1e-6, tile.tEnd - tile.tStart);
     return Array.from({ length: count }, (_, idx) => {
-      const c0 = idx * sliceCols;
-      const c1 = idx === count - 1 ? tile.cols : Math.min(tile.cols, c0 + sliceCols);
+      const rowTStart = visStart + (idx / count) * visSpan;
+      const rowTEnd = visStart + ((idx + 1) / count) * visSpan;
+      const c0 = Math.max(
+        0,
+        Math.min(tile.cols - 1, Math.floor(((rowTStart - tile.tStart) / tileSpan) * tile.cols)),
+      );
+      const c1 = Math.max(
+        c0 + 1,
+        Math.min(tile.cols, Math.ceil(((rowTEnd - tile.tStart) / tileSpan) * tile.cols)),
+      );
       const w = Math.max(1, c1 - c0);
       const buf = new Float32Array(tile.rows * w);
       for (let r = 0; r < tile.rows; r++) {
-        for (let c = 0; c < w; c++) {
-          buf[r * w + c] = tile.data[r * tile.cols + (c0 + c)];
-        }
+        const srcOff = r * tile.cols + c0;
+        buf.set(tile.data.subarray(srcOff, srcOff + w), r * w);
       }
-      const span = tile.tEnd - tile.tStart;
+      const actualTStart = tile.tStart + (c0 / tile.cols) * tileSpan;
+      const actualTEnd = tile.tStart + (c1 / tile.cols) * tileSpan;
       return {
-        cols: w,
-        rows: tile.rows,
-        tStart: tile.tStart + (c0 / tile.cols) * span,
-        tEnd: tile.tStart + (c1 / tile.cols) * span,
-        fMin: tile.fMin,
-        fMax: tile.fMax,
-        computeMs: tile.computeMs,
-        data: buf,
-      } satisfies SpectrogramTile;
+        slice: {
+          cols: w,
+          rows: tile.rows,
+          tStart: actualTStart,
+          tEnd: Math.max(actualTStart + 1e-4, actualTEnd),
+          fMin: tile.fMin,
+          fMax: tile.fMax,
+          computeMs: tile.computeMs,
+          data: buf,
+        } satisfies SpectrogramTile,
+        viewStart: rowTStart,
+        viewEnd: rowTEnd,
+      };
     });
-  }, [tile, submode, multiLineRows]);
+  }, [tile, submode, multiLineRows, viewStartSec, viewEndSec]);
 
   const zoomBy = (factor: number) => {
     if (!summary) return;
@@ -805,7 +1221,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           <button
             type="button"
             onClick={onAutoDb}
-            disabled={!tile}
+            disabled={!tile && !ltsaTile}
             title="Auto-Contrast Visible Window (5th–99.5th pct) [A]"
             className="px-1.5 py-0.5 rounded-xs border border-[var(--border)] bg-[var(--bg-surface)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-40 text-[10px] font-medium text-[var(--text-secondary)] flex items-center gap-1"
           >
@@ -1272,15 +1688,25 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               onSeek={onSeek}
               height={54}
               globalPeak={globalWaveformPeak}
+              viewStartSec={viewStartSec}
+              viewEndSec={viewEndSec}
+              totalDurationSec={totalDur}
+              onChangeViewRange={onChangeViewRange}
             />
             <div className="flex-1 min-h-0">
               <SpectrogramCanvas
-                tile={submode === 'ltsa' ? (ltsaTile ?? tile) : tile}
-                underlayTile={submode === 'ltsa' ? null : ltsaTile}
+                tile={
+                  submode === 'ltsa'
+                    ? viewEndSec - viewStartSec >= totalDur * 0.92 && ltsaTile
+                      ? ltsaTile
+                      : (tile ?? ltsaTile)
+                    : tile
+                }
+                underlayTile={ltsaTile}
                 params={params}
                 totalDurationSec={totalDur}
-                viewStartSec={submode === 'ltsa' ? 0 : viewStartSec}
-                viewEndSec={submode === 'ltsa' ? totalDur : viewEndSec}
+                viewStartSec={viewStartSec}
+                viewEndSec={viewEndSec}
                 freqMinHz={freqMinHz}
                 freqMaxHz={freqMaxHz}
                 activeTool={activeTool}
@@ -1317,19 +1743,38 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         )}
 
         {submode === 'waveform' && (
-          <div className="flex-1 min-h-0 flex flex-col p-3 bg-[var(--bg-app)] gap-2">
-            <div className="flex items-center justify-between text-[11px] font-mono-num text-[var(--text-muted)]">
-              <span>Full-Resolution Amplitude &amp; RMS Waveform ({viewStartSec.toFixed(2)}–{viewEndSec.toFixed(2)} s)</span>
-              <span>SR {summary.sampleRateHz.toLocaleString()} Hz · {summary.bitDepth}-bit</span>
-            </div>
-            <div className="flex-1 min-h-0 rounded-md border border-[var(--border)] overflow-hidden flex">
-              <WaveformStrip
-                waveform={waveform}
-                playheadSec={playheadSec}
-                onSeek={onSeek}
-                fullHeight
-                globalPeak={globalWaveformPeak}
-              />
+          <div className="flex-1 min-h-0 flex flex-col bg-[var(--bg-app)]">
+            <SharedOverviewMinimap
+              totalDurationSec={totalDur}
+              viewStartSec={viewStartSec}
+              viewEndSec={viewEndSec}
+              playheadSec={playheadSec}
+              hits={hits}
+              selections={selections}
+              selectedRowId={selectedRowId}
+              densityHistogram={densityHistogram}
+              activeProgress={activeProgress}
+              onChangeViewRange={onChangeViewRange}
+              onScrubbingChange={onScrubbingChange}
+            />
+            <div className="flex-1 min-h-0 flex flex-col p-3 gap-2">
+              <div className="flex items-center justify-between text-[11px] font-mono-num text-[var(--text-muted)]">
+                <span>Full-Resolution Amplitude &amp; RMS Waveform ({viewStartSec.toFixed(2)}–{viewEndSec.toFixed(2)} s)</span>
+                <span>SR {summary.sampleRateHz.toLocaleString()} Hz · {summary.bitDepth}-bit</span>
+              </div>
+              <div className="flex-1 min-h-0 rounded-md border border-[var(--border)] overflow-hidden flex">
+                <WaveformStrip
+                  waveform={waveform}
+                  playheadSec={playheadSec}
+                  onSeek={onSeek}
+                  fullHeight
+                  globalPeak={globalWaveformPeak}
+                  viewStartSec={viewStartSec}
+                  viewEndSec={viewEndSec}
+                  totalDurationSec={totalDur}
+                  onChangeViewRange={onChangeViewRange}
+                />
+              </div>
             </div>
           </div>
         )}
@@ -1343,7 +1788,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 </h2>
                 <p className="text-[11px] text-[var(--text-muted)] m-0">
                   Active mode: {params.welchMode === 'median' ? 'Unbiased Median (+1.59 dB)' : 'ISO Arithmetic Mean'} ·{' '}
-                  {calibration.enabled ? 'dB re 1 μPa²/Hz' : 'dBFS/Hz'}
+                  {calibration.enabled ? 'dB re 1 μPa²/Hz' : 'dBFS/Hz'} · Window {viewStartSec.toFixed(2)}–{viewEndSec.toFixed(2)} s
                 </p>
               </div>
               <div className="flex items-center gap-1 p-0.5 rounded-sm bg-[var(--bg-surface)] border border-[var(--border)] text-[11px]">
@@ -1372,8 +1817,52 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               </div>
             </div>
 
-            <div className="flex-1 min-h-0 rounded-md bg-[var(--bg-surface)] border border-[var(--border)] p-3 flex flex-col">
-              <svg viewBox="0 0 680 280" className="w-full flex-1 bg-[var(--canvas-bg)] border border-[var(--border)] rounded-xs">
+            <div
+              ref={welchContainerRef}
+              className="flex-1 min-h-0 rounded-md bg-[var(--bg-surface)] border border-[var(--border)] p-3 flex flex-col relative"
+              title="Wheel: zoom time · Shift+Wheel: pan time · Alt+Wheel: zoom frequency band"
+            >
+              {welchHover && (
+                <div className="absolute top-5 right-5 z-10 px-2 py-0.5 rounded-sm bg-[var(--bg-elevated)]/95 border border-[var(--border-strong)] text-[10.5px] font-mono-num text-[var(--text-primary)] pointer-events-none shadow-sm">
+                  {welchHover.f >= 1000
+                    ? `${(welchHover.f / 1000).toFixed(2)} kHz`
+                    : `${Math.round(welchHover.f)} Hz`}{' '}
+                  · Mean {welchHover.meanDb.toFixed(1)} dB · Median {welchHover.medianDb.toFixed(1)} dB
+                </div>
+              )}
+              <svg
+                viewBox="0 0 680 280"
+                className="w-full flex-1 bg-[var(--canvas-bg)] border border-[var(--border)] rounded-xs cursor-crosshair"
+                onMouseMove={(e) => {
+                  if (welchProfile.length < 2) return;
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const svgX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 680;
+                  if (svgX < 48 || svgX > 660) {
+                    setWelchHover(null);
+                    return;
+                  }
+                  const frac = Math.max(0, Math.min(1, (svgX - 48) / 612));
+                  const idx = Math.min(
+                    welchProfile.length - 1,
+                    Math.max(0, Math.round(frac * (welchProfile.length - 1))),
+                  );
+                  const pt = welchProfile[idx];
+                  const px = 48 + (idx / (welchProfile.length - 1)) * 612;
+                  const dbSpan = Math.max(1, params.maxDb - params.minDb);
+                  const yMean = 240 - Math.max(0, Math.min(1, (pt.meanDb - params.minDb) / dbSpan)) * 220;
+                  const yMedian =
+                    240 - Math.max(0, Math.min(1, (pt.medianDb - params.minDb) / dbSpan)) * 220;
+                  setWelchHover({
+                    x: px,
+                    yMean,
+                    yMedian,
+                    f: pt.f,
+                    meanDb: pt.meanDb,
+                    medianDb: pt.medianDb,
+                  });
+                }}
+                onMouseLeave={() => setWelchHover(null)}
+              >
                 {[0, 0.25, 0.5, 0.75, 1].map((f) => {
                   const y = 20 + f * 220;
                   const db = params.maxDb - f * (params.maxDb - params.minDb);
@@ -1417,13 +1906,34 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                     />
                   </>
                 )}
+                {welchHover && (
+                  <g className="pointer-events-none">
+                    <line
+                      x1={welchHover.x}
+                      y1={20}
+                      x2={welchHover.x}
+                      y2={240}
+                      stroke="var(--accent)"
+                      strokeWidth="1"
+                      strokeDasharray="3 3"
+                    />
+                    <circle cx={welchHover.x} cy={welchHover.yMean} r="3" fill="var(--text-muted)" />
+                    <circle cx={welchHover.x} cy={welchHover.yMedian} r="3.5" fill="var(--accent)" />
+                  </g>
+                )}
                 <text x="354" y="268" textAnchor="middle" fill="var(--text-muted)" fontSize="10">
-                  Frequency (0 – {((tile?.fMax ?? summary.sampleRateHz / 2) / 1000).toFixed(1)} kHz)
+                  Frequency ({((welchProfile[0]?.f ?? freqMinHz) / 1000).toFixed(2)} –{' '}
+                  {((welchProfile[welchProfile.length - 1]?.f ?? Math.min(nyqHz, freqMaxHz)) / 1000).toFixed(2)} kHz)
                 </text>
               </svg>
-              <div className="flex items-center gap-4 text-[11px] font-mono-num mt-2">
-                <span className="text-[var(--text-muted)]">— Arithmetic Mean Welch</span>
-                <span className="text-[var(--accent)]">— Unbiased Median-Welch (+1.59 dB)</span>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-num mt-2">
+                <div className="flex items-center gap-4">
+                  <span className="text-[var(--text-muted)]">— Arithmetic Mean Welch</span>
+                  <span className="text-[var(--accent)]">— Unbiased Median-Welch (+1.59 dB)</span>
+                </div>
+                <span className="text-[10px] text-[var(--text-muted)]">
+                  Wheel: Time Zoom · Shift+Wheel: Pan · Alt+Wheel: Freq Zoom
+                </span>
               </div>
             </div>
           </div>
@@ -1431,19 +1941,40 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
         {submode === 'triton' && (
           <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 grid-rows-2 gap-px bg-[var(--border)]">
-            {/* Panel 1: Real Rust LTSA Overview */}
+            {/* Panel 1: Real Rust LTSA Overview with Interactive Zoom + Cyan Detail Viewport Bracket */}
             <div className="lg:col-span-8 bg-[var(--bg-app)] flex flex-col min-h-0">
               <div className="h-6 px-2.5 border-b border-[var(--border)] bg-[var(--bg-surface)] flex items-center justify-between text-[10px] font-mono-num text-[var(--text-muted)]">
                 <span>1 · LONG-TERM SPECTRAL AVERAGE (LTSA)</span>
-                <span>0.00–{totalDur.toFixed(1)} s</span>
+                <div className="flex items-center gap-2">
+                  <span>
+                    {effTritonLtsaStart.toFixed(1)}–{effTritonLtsaEnd.toFixed(1)} s
+                  </span>
+                  {isTritonLtsaZoomed && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTritonLtsaStart(0);
+                        setTritonLtsaEnd(totalDur);
+                      }}
+                      className="px-1.5 py-0.2 rounded-xs bg-[var(--accent-soft)] border border-[var(--accent)]/40 text-[var(--accent)] hover:opacity-85 text-[9.5px] font-semibold"
+                      title="Reset LTSA Overview to Full Recording"
+                    >
+                      Fit
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="flex-1 min-h-0">
                 <SpectrogramCanvas
                   tile={ltsaTile ?? tile}
                   params={params}
                   totalDurationSec={totalDur}
-                  viewStartSec={0}
-                  viewEndSec={totalDur}
+                  viewStartSec={effTritonLtsaStart}
+                  viewEndSec={effTritonLtsaEnd}
+                  detailViewportRange={[viewStartSec, viewEndSec]}
+                  freqMinHz={freqMinHz}
+                  freqMaxHz={freqMaxHz}
+                  activeTool={activeTool}
                   playheadSec={playheadSec}
                   selections={selections}
                   selectedRowId={selectedRowId}
@@ -1455,7 +1986,12 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   showColorbar={false}
                   compact
                   onChangeParams={onChangeParams}
-                  onChangeViewRange={onChangeViewRange}
+                  onChangeViewRange={(s, e) => {
+                    setTritonLtsaStart(s);
+                    setTritonLtsaEnd(e);
+                  }}
+                  onChangeFreqRange={onChangeFreqRange}
+                  onAutoDb={onAutoDb}
                   onScrubbingChange={onScrubbingChange}
                   onSeek={(sec) => {
                     onSeek(sec);
@@ -1464,6 +2000,11 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                     onChangeViewRange(nextStart, Math.min(totalDur, nextStart + span));
                   }}
                   onAddSelection={onAddSelection}
+                  onSelectSelection={onSelectSelection}
+                  onTriageSelection={onTriageSelection}
+                  onDeleteSelection={onDeleteSelection}
+                  onPlaySelection={onPlaySelection}
+                  onPlaySelectionLoop={onPlaySelectionLoop}
                 />
               </div>
             </div>
@@ -1492,7 +2033,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   />
                 )}
                 <text x="138" y="144" textAnchor="middle" fill="var(--text-muted)" fontSize="9">
-                  Frequency (0 – {((tile?.fMax ?? 24000) / 1000).toFixed(1)} kHz)
+                  Frequency ({((welchProfile[0]?.f ?? freqMinHz) / 1000).toFixed(1)} –{' '}
+                  {((welchProfile[welchProfile.length - 1]?.f ?? Math.min(nyqHz, freqMaxHz)) / 1000).toFixed(1)} kHz)
                 </text>
               </svg>
             </div>
@@ -1521,6 +2063,11 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   segmentationMask={segmentationMask}
                   showOverlays={showOverlays}
                   activeProgress={activeProgress}
+                  pitchContour={pitchEnabled ? pitchContour : null}
+                  traceMode={traceMode}
+                  tracedPoints={tracedPoints}
+                  onAddTracePoint={(pt) => setTracedPoints((prev) => [...prev, pt])}
+                  onFinishTrace={() => void handleAnalyzeTrace()}
                   title={`${title} (Triton Detail)`}
                   showMinimap={false}
                   compact
@@ -1536,6 +2083,11 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                     onChangeViewRange(nextStart, Math.min(totalDur, nextStart + span));
                   }}
                   onAddSelection={onAddSelection}
+                  onSelectSelection={onSelectSelection}
+                  onTriageSelection={onTriageSelection}
+                  onDeleteSelection={onDeleteSelection}
+                  onPlaySelection={onPlaySelection}
+                  onPlaySelectionLoop={onPlaySelectionLoop}
                 />
               </div>
             </div>
@@ -1552,6 +2104,10 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   onSeek={onSeek}
                   height={96}
                   globalPeak={globalWaveformPeak}
+                  viewStartSec={viewStartSec}
+                  viewEndSec={viewEndSec}
+                  totalDurationSec={totalDur}
+                  onChangeViewRange={onChangeViewRange}
                 />
                 <div className="mt-2 grid grid-cols-2 gap-1.5 text-[10px] font-mono-num text-[var(--text-muted)] px-1">
                   <div>SR: {summary.sampleRateHz.toLocaleString()} Hz</div>
@@ -1565,37 +2121,87 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         )}
 
         {submode === 'multiline' && (
-          <div className="flex-1 min-h-0 flex flex-col gap-px bg-[var(--border)] overflow-hidden">
-            {multiLineSlices.map((slice, i) => (
-              <div key={i} className="flex-1 min-h-0 bg-[var(--bg-app)]">
-                <SpectrogramCanvas
-                  tile={slice}
-                  params={params}
-                  totalDurationSec={totalDur}
-                  viewStartSec={slice.tStart}
-                  viewEndSec={slice.tEnd}
-                  freqMinHz={freqMinHz}
-                  freqMaxHz={freqMaxHz}
-                  activeTool={activeTool}
-                  playheadSec={playheadSec}
-                  selections={selections}
-                  selectedRowId={selectedRowId}
-                  hits={hits}
-                  showOverlays={showOverlays}
-                  activeProgress={activeProgress}
-                  title={`${title} Row ${i + 1}`}
-                  showMinimap={false}
-                  showColorbar={i === 0}
-                  compact
-                  onChangeParams={onChangeParams}
-                  onChangeViewRange={onChangeViewRange}
-                  onChangeFreqRange={onChangeFreqRange}
-                  onAutoDb={onAutoDb}
-                  onSeek={onSeek}
-                  onAddSelection={onAddSelection}
-                />
-              </div>
-            ))}
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            <SharedOverviewMinimap
+              totalDurationSec={totalDur}
+              viewStartSec={viewStartSec}
+              viewEndSec={viewEndSec}
+              playheadSec={playheadSec}
+              hits={hits}
+              selections={selections}
+              selectedRowId={selectedRowId}
+              densityHistogram={densityHistogram}
+              activeProgress={activeProgress}
+              onChangeViewRange={onChangeViewRange}
+              onScrubbingChange={onScrubbingChange}
+            />
+            <div className="flex-1 min-h-0 flex flex-col gap-px bg-[var(--border)] overflow-hidden">
+              {multiLineSlices.map((item, i) => (
+                <div key={i} className="flex-1 min-h-0 bg-[var(--bg-app)]">
+                  <SpectrogramCanvas
+                    tile={item.slice}
+                    underlayTile={ltsaTile}
+                    params={params}
+                    totalDurationSec={totalDur}
+                    viewStartSec={item.viewStart}
+                    viewEndSec={item.viewEnd}
+                    freqMinHz={freqMinHz}
+                    freqMaxHz={freqMaxHz}
+                    activeTool={activeTool}
+                    playheadSec={playheadSec}
+                    selections={selections}
+                    selectedRowId={selectedRowId}
+                    hits={hits}
+                    showOverlays={showOverlays}
+                    activeProgress={activeProgress}
+                    title={`${title} Row ${i + 1}`}
+                    showMinimap={false}
+                    showColorbar={i === 0}
+                    compact
+                    onChangeParams={onChangeParams}
+                    onChangeViewRange={(nextRowStart, nextRowEnd) => {
+                      const rowSpan = Math.max(1e-6, item.viewEnd - item.viewStart);
+                      const nextRowSpan = Math.max(1e-6, nextRowEnd - nextRowStart);
+                      const fullSpan = Math.max(0.05, viewEndSec - viewStartSec);
+                      if (Math.abs(nextRowSpan - rowSpan) / rowSpan > 0.01) {
+                        const factor = nextRowSpan / rowSpan;
+                        const anchor = 0.5 * (nextRowStart + nextRowEnd);
+                        const newFullSpan = Math.max(0.25, Math.min(totalDur, fullSpan * factor));
+                        const ratio = Math.max(0, Math.min(1, (anchor - viewStartSec) / fullSpan));
+                        let nextStart = anchor - ratio * newFullSpan;
+                        let nextEnd = nextStart + newFullSpan;
+                        if (nextStart < 0) {
+                          nextEnd -= nextStart;
+                          nextStart = 0;
+                        }
+                        if (nextEnd > totalDur) {
+                          nextStart = Math.max(0, nextStart - (nextEnd - totalDur));
+                          nextEnd = totalDur;
+                        }
+                        onChangeViewRange(nextStart, nextEnd);
+                      } else {
+                        const delta = nextRowStart - item.viewStart;
+                        const nextStart = Math.max(
+                          0,
+                          Math.min(totalDur - fullSpan, viewStartSec + delta),
+                        );
+                        onChangeViewRange(nextStart, Math.min(totalDur, nextStart + fullSpan));
+                      }
+                    }}
+                    onChangeFreqRange={onChangeFreqRange}
+                    onAutoDb={onAutoDb}
+                    onScrubbingChange={onScrubbingChange}
+                    onSeek={onSeek}
+                    onAddSelection={onAddSelection}
+                    onSelectSelection={onSelectSelection}
+                    onTriageSelection={onTriageSelection}
+                    onDeleteSelection={onDeleteSelection}
+                    onPlaySelection={onPlaySelection}
+                    onPlaySelectionLoop={onPlaySelectionLoop}
+                  />
+                </div>
+              ))}
+            </div>
           </div>
         )}
 
@@ -1608,6 +2214,10 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 onSeek={onSeek}
                 height={46}
                 globalPeak={globalWaveformPeak}
+                viewStartSec={viewStartSec}
+                viewEndSec={viewEndSec}
+                totalDurationSec={totalDur}
+                onChangeViewRange={onChangeViewRange}
               />
               <div className="flex-1 min-h-0">
                 <SpectrogramCanvas
@@ -1738,7 +2348,14 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
         {submode === 'surface3d' && (
           <div className="flex-1 min-h-0">
-            <Surface3DCanvas tile={tile} params={params} />
+            <Surface3DCanvas
+              tile={tile}
+              params={params}
+              viewStartSec={viewStartSec}
+              viewEndSec={viewEndSec}
+              freqMinHz={freqMinHz}
+              freqMaxHz={freqMaxHz}
+            />
           </div>
         )}
 
@@ -1763,6 +2380,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 selections={selections}
                 selectedRowId={selectedRowId}
                 hits={hits}
+                densityHistogram={densityHistogram}
                 showOverlays={showOverlays}
                 activeProgress={activeProgress}
                 title={`${title} (Wavelet)`}
@@ -1770,8 +2388,14 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 onChangeViewRange={onChangeViewRange}
                 onChangeFreqRange={onChangeFreqRange}
                 onAutoDb={onAutoDb}
+                onScrubbingChange={onScrubbingChange}
                 onSeek={onSeek}
                 onAddSelection={onAddSelection}
+                onSelectSelection={onSelectSelection}
+                onTriageSelection={onTriageSelection}
+                onDeleteSelection={onDeleteSelection}
+                onPlaySelection={onPlaySelection}
+                onPlaySelectionLoop={onPlaySelectionLoop}
               />
             </div>
           </div>
@@ -1790,18 +2414,29 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 totalDurationSec={totalDur}
                 viewStartSec={viewStartSec}
                 viewEndSec={viewEndSec}
+                freqMinHz={0}
+                freqMaxHz={nyqHz}
+                activeTool={activeTool}
                 playheadSec={playheadSec}
                 selections={selections}
                 selectedRowId={selectedRowId}
                 hits={hits}
+                densityHistogram={densityHistogram}
                 showOverlays={showOverlays}
                 activeProgress={activeProgress}
                 title={`${title} (Cepstrogram)`}
                 yAxisUnit="ms"
                 onChangeParams={onChangeParams}
                 onChangeViewRange={onChangeViewRange}
+                onAutoDb={onAutoDb}
+                onScrubbingChange={onScrubbingChange}
                 onSeek={onSeek}
                 onAddSelection={onAddSelection}
+                onSelectSelection={onSelectSelection}
+                onTriageSelection={onTriageSelection}
+                onDeleteSelection={onDeleteSelection}
+                onPlaySelection={onPlaySelection}
+                onPlaySelectionLoop={onPlaySelectionLoop}
               />
             </div>
           </div>
@@ -1840,6 +2475,19 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 {compareBusy && <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)]" />}
               </div>
             </div>
+            <SharedOverviewMinimap
+              totalDurationSec={totalDur}
+              viewStartSec={viewStartSec}
+              viewEndSec={viewEndSec}
+              playheadSec={playheadSec}
+              hits={hits}
+              selections={selections}
+              selectedRowId={selectedRowId}
+              densityHistogram={densityHistogram}
+              activeProgress={activeProgress}
+              onChangeViewRange={onChangeViewRange}
+              onScrubbingChange={onScrubbingChange}
+            />
             <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-2 gap-px bg-[var(--border)]">
               <div className="min-h-0 bg-[var(--bg-app)] flex flex-col relative">
                 <div className="h-6 shrink-0 px-2.5 border-b border-[var(--border)] bg-[var(--bg-surface)] flex items-center justify-between text-[10px] font-mono-num">
@@ -1885,6 +2533,11 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                     onScrubbingChange={onScrubbingChange}
                     onSeek={onSeek}
                     onAddSelection={onAddSelection}
+                    onSelectSelection={onSelectSelection}
+                    onTriageSelection={onTriageSelection}
+                    onDeleteSelection={onDeleteSelection}
+                    onPlaySelection={onPlaySelection}
+                    onPlaySelectionLoop={onPlaySelectionLoop}
                   />
                 </div>
               </div>
@@ -1927,6 +2580,11 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                     onScrubbingChange={onScrubbingChange}
                     onSeek={onSeek}
                     onAddSelection={onAddSelection}
+                    onSelectSelection={onSelectSelection}
+                    onTriageSelection={onTriageSelection}
+                    onDeleteSelection={onDeleteSelection}
+                    onPlaySelection={onPlaySelection}
+                    onPlaySelectionLoop={onPlaySelectionLoop}
                   />
                 </div>
               </div>

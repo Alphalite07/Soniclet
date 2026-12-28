@@ -1101,6 +1101,13 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
                     className="cursor-pointer"
                     onClick={() => setSelectedClickId(clk.id)}
                   >
+                    <rect
+                      x={ci * colW}
+                      y={0}
+                      width={colW + 0.4}
+                      height={140}
+                      fill="transparent"
+                    />
                     {clk.spectrumDb.map((db, ri) => {
                       const norm = Math.max(0, Math.min(1, (db - specMin) / Math.max(1, specMax - specMin)));
                       const cellH = 140 / Math.max(1, clk.spectrumDb.length);

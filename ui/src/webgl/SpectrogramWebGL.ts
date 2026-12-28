@@ -223,27 +223,33 @@ export interface SpectrogramRenderUniforms {
 }
 
 /**
- * Compute exact 5th & 99.5th percentile dB range over the visible frequency band of a tile.
+ * Compute exact 5th & 99.5th percentile dB range over the visible time & frequency window of a tile.
  * Clamped cleanly so maxDb >= minDb + 15.
  */
 export function computeAutoDbRange(
   tile: SpectrogramTile,
   freqMinNorm = 0,
   freqMaxNorm = 1,
+  tMinNorm = 0,
+  tMaxNorm = 1,
 ): { minDb: number; maxDb: number } {
   if (!tile || tile.rows === 0 || tile.cols === 0 || tile.data.length === 0) {
     return { minDb: -92, maxDb: -22 };
   }
   const fMinN = Math.max(0, Math.min(0.999, freqMinNorm));
   const fMaxN = Math.max(fMinN + 0.001, Math.min(1, freqMaxNorm));
+  const tMinN = Math.max(0, Math.min(0.999, tMinNorm));
+  const tMaxN = Math.max(tMinN + 0.001, Math.min(1, tMaxNorm));
   const r0 = Math.max(0, Math.min(tile.rows - 1, Math.floor(fMinN * (tile.rows - 1))));
   const r1 = Math.max(r0, Math.min(tile.rows - 1, Math.ceil(fMaxN * (tile.rows - 1))));
-  const visibleCount = (r1 - r0 + 1) * tile.cols;
+  const c0 = Math.max(0, Math.min(tile.cols - 1, Math.floor(tMinN * (tile.cols - 1))));
+  const c1 = Math.max(c0, Math.min(tile.cols - 1, Math.ceil(tMaxN * (tile.cols - 1))));
+  const visibleCount = (r1 - r0 + 1) * (c1 - c0 + 1);
   const buf = new Float32Array(visibleCount);
   let count = 0;
   for (let r = r0; r <= r1; r++) {
     const rowOff = r * tile.cols;
-    for (let c = 0; c < tile.cols; c++) {
+    for (let c = c0; c <= c1; c++) {
       const v = tile.data[rowOff + c];
       if (Number.isFinite(v) && v > -220) {
         buf[count++] = v;
@@ -532,7 +538,17 @@ export function exportPublicationFigure(
   uniforms: SpectrogramRenderUniforms,
   title: string,
   format: 'png' | 'svg',
+  bounds?: {
+    viewStartSec?: number;
+    viewEndSec?: number;
+    freqMinHz?: number;
+    freqMaxHz?: number;
+  },
 ): void {
+  const tStart = bounds?.viewStartSec ?? tile.tStart;
+  const tEnd = bounds?.viewEndSec ?? tile.tEnd;
+  const fMin = bounds?.freqMinHz ?? tile.fMin;
+  const fMax = bounds?.freqMaxHz ?? tile.fMax;
   const dataUrl = sourceCanvas.toDataURL('image/png');
   if (format === 'png') {
     const out = document.createElement('canvas');
@@ -548,7 +564,7 @@ export function exportPublicationFigure(
     ctx.font = '22px JetBrains Mono, monospace';
     ctx.fillStyle = '#475569';
     ctx.fillText(
-      `Time: ${tile.tStart.toFixed(2)}–${tile.tEnd.toFixed(2)} s | Freq: ${(tile.fMin / 1000).toFixed(2)}–${(tile.fMax / 1000).toFixed(2)} kHz | Range: ${uniforms.minDb.toFixed(0)}..${uniforms.maxDb.toFixed(0)} dB`,
+      `Time: ${tStart.toFixed(2)}–${tEnd.toFixed(2)} s | Freq: ${(fMin / 1000).toFixed(2)}–${(fMax / 1000).toFixed(2)} kHz | Range: ${uniforms.minDb.toFixed(0)}..${uniforms.maxDb.toFixed(0)} dB`,
       140,
       114,
     );
@@ -581,7 +597,7 @@ export function exportPublicationFigure(
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="675" viewBox="0 0 1200 675">
   <rect width="1200" height="675" fill="#ffffff"/>
   <text x="72" y="38" font-family="Inter, sans-serif" font-size="17" font-weight="600" fill="#0f172a">Soniclet v1.0.0 — ${title.replace(/&/g, '&amp;')}</text>
-  <text x="72" y="58" font-family="JetBrains Mono, monospace" font-size="11" fill="#475569">Time ${tile.tStart.toFixed(2)}–${tile.tEnd.toFixed(2)} s · Freq ${(tile.fMin / 1000).toFixed(2)}–${(tile.fMax / 1000).toFixed(2)} kHz · ${uniforms.minDb.toFixed(0)}..${uniforms.maxDb.toFixed(0)} dB</text>
+  <text x="72" y="58" font-family="JetBrains Mono, monospace" font-size="11" fill="#475569">Time ${tStart.toFixed(2)}–${tEnd.toFixed(2)} s · Freq ${(fMin / 1000).toFixed(2)}–${(fMax / 1000).toFixed(2)} kHz · ${uniforms.minDb.toFixed(0)}..${uniforms.maxDb.toFixed(0)} dB</text>
   <image href="${dataUrl}" x="72" y="72" width="1020" height="530" preserveAspectRatio="none"/>
   <rect x="72" y="72" width="1020" height="530" fill="none" stroke="#0f172a" stroke-width="1.2"/>
   <text x="582" y="638" text-anchor="middle" font-family="Inter, sans-serif" font-size="13" fill="#0f172a">Time (s)</text>

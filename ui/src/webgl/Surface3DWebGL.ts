@@ -176,22 +176,52 @@ export class Surface3DWebGL {
     return gl.getShaderParameter(sh, gl.COMPILE_STATUS) ? sh : null;
   }
 
-  public updateSurface(tile: SpectrogramTile, minDb: number, maxDb: number, colormap: ColormapId): void {
-    if (!this.gl || !this.program) return;
+  public updateSurface(
+    tile: SpectrogramTile,
+    minDb: number,
+    maxDb: number,
+    colormap: ColormapId,
+    opts?: {
+      viewStartSec?: number;
+      viewEndSec?: number;
+      freqMinHz?: number;
+      freqMaxHz?: number;
+      brightness?: number;
+      contrast?: number;
+    },
+  ): void {
+    if (!this.gl || !this.program || tile.cols === 0 || tile.rows === 0) return;
     const gl = this.gl;
 
-    const gx = Math.min(96, tile.cols);
-    const gz = Math.min(64, tile.rows);
+    const tileSpanT = Math.max(1e-6, tile.tEnd - tile.tStart);
+    const visTStart = opts?.viewStartSec ?? tile.tStart;
+    const visTEnd = opts?.viewEndSec ?? tile.tEnd;
+    const c0 = Math.max(0, Math.min(tile.cols - 1, Math.floor(((visTStart - tile.tStart) / tileSpanT) * (tile.cols - 1))));
+    const c1 = Math.max(c0, Math.min(tile.cols - 1, Math.ceil(((visTEnd - tile.tStart) / tileSpanT) * (tile.cols - 1))));
+
+    const tileSpanF = Math.max(1, tile.fMax - tile.fMin);
+    const visFMin = opts?.freqMinHz ?? tile.fMin;
+    const visFMax = opts?.freqMaxHz ?? tile.fMax;
+    const r0 = Math.max(0, Math.min(tile.rows - 1, Math.floor(((visFMin - tile.fMin) / tileSpanF) * (tile.rows - 1))));
+    const r1 = Math.max(r0, Math.min(tile.rows - 1, Math.ceil(((visFMax - tile.fMin) / tileSpanF) * (tile.rows - 1))));
+
+    const colSpan = Math.max(1, c1 - c0 + 1);
+    const rowSpan = Math.max(1, r1 - r0 + 1);
+    const gx = Math.max(2, Math.min(96, colSpan));
+    const gz = Math.max(2, Math.min(64, rowSpan));
     const span = Math.max(1, maxDb - minDb);
+    const brightness = opts?.brightness ?? 0;
+    const contrast = opts?.contrast ?? 1;
     const heights = new Float32Array(gx * gz);
 
     for (let z = 0; z < gz; z++) {
-      const r = Math.min(tile.rows - 1, Math.floor((z / Math.max(1, gz - 1)) * (tile.rows - 1)));
+      const r = Math.min(r1, r0 + Math.floor((z / Math.max(1, gz - 1)) * (r1 - r0)));
       for (let x = 0; x < gx; x++) {
-        const c = Math.min(tile.cols - 1, Math.floor((x / Math.max(1, gx - 1)) * (tile.cols - 1)));
+        const c = Math.min(c1, c0 + Math.floor((x / Math.max(1, gx - 1)) * (c1 - c0)));
         const db = tile.data[r * tile.cols + c];
-        const norm = Math.max(0, Math.min(1, (db - minDb) / span));
-        heights[z * gx + x] = norm;
+        let norm = (db - minDb) / span;
+        norm = (norm - 0.5) * contrast + 0.5 + brightness;
+        heights[z * gx + x] = Math.max(0, Math.min(1, norm));
       }
     }
 

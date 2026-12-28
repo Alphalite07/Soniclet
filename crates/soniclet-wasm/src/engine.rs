@@ -1092,95 +1092,252 @@ impl SonicletEngine {
         let frame_count = ((span_clamped * sr).ceil() as u64).min(total_frames.saturating_sub(start_frame));
         let kind_lc = kind.trim().to_ascii_lowercase();
 
+        let cache_key = if kind_lc == "pcen" {
+            format!(
+                "xfm|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                kind_lc,
+                ch,
+                (t_start_clamped * 1000.0).round() as i64,
+                (span_clamped * 1000.0).round() as i64,
+                nfft,
+                self.cal_version,
+                self.hpss_mode.as_str(),
+                (self.pcen_config.time_constant_sec * 1e4).round() as i64,
+                (self.pcen_config.gain * 1e4).round() as i64,
+                (self.pcen_config.bias * 1e4).round() as i64,
+                (self.pcen_config.power * 1e4).round() as i64,
+            )
+        } else {
+            format!(
+                "xfm|{}|{}|{}|{}|{}|{}|{}",
+                kind_lc,
+                ch,
+                (t_start_clamped * 1000.0).round() as i64,
+                (span_clamped * 1000.0).round() as i64,
+                nfft,
+                self.cal_version,
+                self.hpss_mode.as_str(),
+            )
+        };
+        if let Some(pos) = self.tile_lru.iter().position(|(k, _)| k == &cache_key) {
+            if let Some(entry) = self.tile_lru.remove(pos) {
+                let bytes = entry.1.clone();
+                self.tile_lru.push_back(entry);
+                self.last_dsp_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                return Ok(bytes);
+            }
+        }
+
+        // O(1)-RAM strided Morlet scalogram for wide windows (> 32_768 frames):
+        // Prevents 3–6 s UI freeze and 15.625 s truncation on 96/192 kHz files while preserving full Nyquist coverage.
+        if matches!(kind_lc.as_str(), "wavelet" | "scalogram" | "morlet") && frame_count > 32_768 {
+            let pager = self.require_pager()?;
+            let num_cols = 256usize;
+            let seg_len = 128usize;
+            let max_offset = frame_count.saturating_sub(seg_len as u64);
+            let mut packed = Vec::with_capacity(num_cols * seg_len);
+            for c in 0..num_cols {
+                let off = (c as u64).saturating_mul(max_offset) / ((num_cols - 1) as u64);
+                let mut seg = pager
+                    .read_cached_window(ch, start_frame.saturating_add(off), seg_len)
+                    .map_err(|e| format!("Strided wavelet read failed: {e}"))?;
+                if seg.len() < seg_len {
+                    seg.resize(seg_len, 0.0);
+                }
+                packed.extend_from_slice(&seg[..seg_len]);
+            }
+            let f_min_hz = (50.0_f64).min(sr * 0.05).max(1.0);
+            let f_max_hz = (sr * 0.48).max(f_min_hz + 1.0);
+            let wcfg = WaveletConfig {
+                f_min_hz,
+                f_max_hz,
+                num_voices: 48,
+                omega0: 6.0,
+                time_stride: seg_len,
+            };
+            let sc = compute_morlet_scalogram(&packed, sr, &wcfg)
+                .map_err(|e| format!("Strided Morlet scalogram failed: {e}"))?;
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            self.last_dsp_ms = ms;
+            let t_end_actual = t_start_clamped + (frame_count as f64 / sr);
+            let f_min = sc.freqs_hz.first().copied().unwrap_or(f_min_hz);
+            let f_max = sc.freqs_hz.last().copied().unwrap_or(f_max_hz);
+            let bytes = Self::encode_tile_binary(
+                sc.ntime,
+                sc.nfreq,
+                t_start_clamped,
+                t_end_actual,
+                f_min,
+                f_max,
+                ms,
+                &sc.magnitude_db_f32,
+            );
+            self.store_tile_lru(cache_key, &bytes);
+            return Ok(bytes);
+        }
+
         // O(1)-RAM strided chunked path for wide viewports (> MAX_SINGLE_CHUNK_FRAMES, e.g. 345 MB–50 GB files)
-        if frame_count > MAX_SINGLE_CHUNK_FRAMES as u64 && matches!(kind_lc.as_str(), "ltsa" | "mel" | "cepstrogram" | "cepstrum" | "pcen") {
+        if frame_count > MAX_SINGLE_CHUNK_FRAMES as u64
+            && matches!(
+                kind_lc.as_str(),
+                "ltsa" | "mel" | "cepstrogram" | "cepstrum" | "pcen"
+            )
+        {
             let pager = self.require_pager()?;
             let nfft_eff = nfft.clamp(64, 8192);
-            let nfft_eff = if nfft_eff.is_multiple_of(2) { nfft_eff } else { nfft_eff.saturating_sub(1).max(64) };
-            let num_cols = 256usize;
-            let seg_len = (nfft_eff * 4).min(16_384);
-            let max_offset = frame_count.saturating_sub(seg_len as u64);
-            let t_end_actual = t_start_clamped + (frame_count as f64 / sr);
-            let cfg = SpectrogramConfig {
-                nfft: nfft_eff,
-                overlap_pct: 50.0,
-                window: WindowKind::TritonHanning,
-                detrend_mean: true,
-                window_len: None,
+            let nfft_eff = if nfft_eff.is_multiple_of(2) {
+                nfft_eff
+            } else {
+                nfft_eff.saturating_sub(1).max(64)
             };
+            let t_end_actual = t_start_clamped + (frame_count as f64 / sr);
 
-            if kind_lc == "ltsa" {
-                let nfreq = nfft_eff / 2 + 1;
-                let mut col_major = Vec::with_capacity(num_cols * nfreq);
+            let bytes = if kind_lc == "ltsa" {
+                let num_cols = 600usize;
+                let frames_per_col = (2048 / nfft_eff).clamp(1, 2);
+                let seg_len = frames_per_col * nfft_eff;
+                let max_offset = frame_count.saturating_sub(seg_len as u64);
+                let mut packed = Vec::with_capacity(num_cols * seg_len);
                 for c in 0..num_cols {
-                    let off = if num_cols > 1 { (c as u64).saturating_mul(max_offset) / ((num_cols - 1) as u64) } else { 0 };
-                    let mut seg = pager.read_cached_window(ch, start_frame.saturating_add(off), seg_len)
+                    let off = (c as u64).saturating_mul(max_offset) / ((num_cols - 1) as u64);
+                    let mut seg = pager
+                        .read_cached_window(ch, start_frame.saturating_add(off), seg_len)
                         .map_err(|e| format!("Strided LTSA read failed: {e}"))?;
-                    if seg.len() < nfft_eff { seg.resize(nfft_eff, 0.0); }
-                    let w = compute_welch_psd(&seg, sr, &cfg, &self.calibration, repr)
-                        .map_err(|e| format!("Strided LTSA Welch failed: {e}"))?;
-                    for v in w.psd_db.iter().take(nfreq) {
-                        col_major.push(sanitize_f32(*v as f32));
+                    if seg.len() < seg_len {
+                        seg.resize(seg_len, 0.0);
                     }
+                    packed.extend_from_slice(&seg[..seg_len]);
                 }
+                let ltsa = compute_ltsa_columns(
+                    &packed,
+                    sr,
+                    &LtsaConfig {
+                        tave_sec: ((frames_per_col as f64) + 0.1) * (nfft_eff as f64) / sr,
+                        nfft: nfft_eff,
+                        window: WindowKind::TritonHanning,
+                        detrend_mean: true,
+                    },
+                    &self.calibration,
+                    repr,
+                )
+                .map_err(|e| format!("Strided LTSA batch failed: {e}"))?;
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
                 self.last_dsp_ms = ms;
-                return Ok(Self::encode_tile_binary(num_cols, nfreq, t_start_clamped, t_end_actual, 0.0, sr * 0.5, ms, &col_major));
+                Self::encode_tile_binary(
+                    ltsa.ntime,
+                    ltsa.nfreq,
+                    t_start_clamped,
+                    t_end_actual,
+                    0.0,
+                    sr * 0.5,
+                    ms,
+                    &ltsa.data_db_f32,
+                )
             } else if kind_lc == "mel" {
+                let num_cols = 512usize;
                 let n_mels = 64usize;
-                let mut col_major = Vec::with_capacity(num_cols * n_mels);
-                for c in 0..num_cols {
-                    let off = if num_cols > 1 { (c as u64).saturating_mul(max_offset) / ((num_cols - 1) as u64) } else { 0 };
-                    let mut seg = pager.read_cached_window(ch, start_frame.saturating_add(off), nfft_eff)
-                        .map_err(|e| format!("Strided Mel read failed: {e}"))?;
-                    if seg.len() < nfft_eff { seg.resize(nfft_eff, 0.0); }
-                    let sp = compute_spectrogram(&seg, sr, &cfg, &self.calibration, repr)
-                        .map_err(|e| format!("Strided Mel STFT failed: {e}"))?;
-                    let mel = compute_mel_spectrogram(&sp, n_mels, 0.0, sr * 0.5);
-                    col_major.extend_from_slice(&mel[..n_mels.min(mel.len())]);
-                }
-                let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                self.last_dsp_ms = ms;
-                return Ok(Self::encode_tile_binary(num_cols, n_mels, t_start_clamped, t_end_actual, 0.0, sr * 0.5, ms, &col_major));
-            } else if kind_lc == "pcen" {
+                let max_offset = frame_count.saturating_sub(nfft_eff as u64);
                 let mut packed = Vec::with_capacity(num_cols * nfft_eff);
                 for c in 0..num_cols {
-                    let off = if num_cols > 1 { (c as u64).saturating_mul(max_offset) / ((num_cols - 1) as u64) } else { 0 };
-                    let mut seg = pager.read_cached_window(ch, start_frame.saturating_add(off), nfft_eff)
+                    let off = (c as u64).saturating_mul(max_offset) / ((num_cols - 1) as u64);
+                    let mut seg = pager
+                        .read_cached_window(ch, start_frame.saturating_add(off), nfft_eff)
+                        .map_err(|e| format!("Strided Mel read failed: {e}"))?;
+                    if seg.len() < nfft_eff {
+                        seg.resize(nfft_eff, 0.0);
+                    }
+                    packed.extend_from_slice(&seg[..nfft_eff]);
+                }
+                let cfg = SpectrogramConfig {
+                    nfft: nfft_eff,
+                    overlap_pct: 0.0,
+                    window: WindowKind::TritonHanning,
+                    detrend_mean: true,
+                    window_len: None,
+                };
+                let sp = compute_spectrogram(&packed, sr, &cfg, &self.calibration, repr)
+                    .map_err(|e| format!("Strided Mel STFT failed: {e}"))?;
+                let mel = compute_mel_spectrogram(&sp, n_mels, 0.0, sr * 0.5);
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                self.last_dsp_ms = ms;
+                Self::encode_tile_binary(
+                    sp.ntime,
+                    n_mels,
+                    t_start_clamped,
+                    t_end_actual,
+                    0.0,
+                    sr * 0.5,
+                    ms,
+                    &mel,
+                )
+            } else if kind_lc == "pcen" {
+                let num_cols = 600usize;
+                let max_offset = frame_count.saturating_sub(nfft_eff as u64);
+                let mut packed = Vec::with_capacity(num_cols * nfft_eff);
+                for c in 0..num_cols {
+                    let off = (c as u64).saturating_mul(max_offset) / ((num_cols - 1) as u64);
+                    let mut seg = pager
+                        .read_cached_window(ch, start_frame.saturating_add(off), nfft_eff)
                         .map_err(|e| format!("Strided PCEN read failed: {e}"))?;
-                    if seg.len() < nfft_eff { seg.resize(nfft_eff, 0.0); }
+                    if seg.len() < nfft_eff {
+                        seg.resize(nfft_eff, 0.0);
+                    }
                     packed.extend_from_slice(&seg[..nfft_eff]);
                 }
                 let pcen = compute_pcen_spectrogram(&packed, sr, nfft_eff, 0.0, &self.pcen_config)
                     .map_err(|e| format!("Strided PCEN failed: {e}"))?;
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
                 self.last_dsp_ms = ms;
-                return Ok(Self::encode_tile_binary(pcen.ntime, pcen.nfreq, t_start_clamped, t_end_actual, 0.0, sr * 0.5, ms, &pcen.pcen_display_db_f32));
+                Self::encode_tile_binary(
+                    pcen.ntime,
+                    pcen.nfreq,
+                    t_start_clamped,
+                    t_end_actual,
+                    0.0,
+                    sr * 0.5,
+                    ms,
+                    &pcen.pcen_display_db_f32,
+                )
             } else {
                 // Strided cepstrogram
-                let ccfg = CepstrogramConfig { nfft: nfft_eff, overlap_pct: 0.0, min_quefrency_ms: 0.5, max_quefrency_ms: 12.0 };
-                let mut col_major = Vec::new();
-                let mut nquef = 0usize;
-                let mut q_min = 0.5;
-                let mut q_max = 12.0;
+                let num_cols = 512usize;
+                let max_offset = frame_count.saturating_sub(nfft_eff as u64);
+                let mut packed = Vec::with_capacity(num_cols * nfft_eff);
                 for c in 0..num_cols {
-                    let off = if num_cols > 1 { (c as u64).saturating_mul(max_offset) / ((num_cols - 1) as u64) } else { 0 };
-                    let mut seg = pager.read_cached_window(ch, start_frame.saturating_add(off), nfft_eff)
+                    let off = (c as u64).saturating_mul(max_offset) / ((num_cols - 1) as u64);
+                    let mut seg = pager
+                        .read_cached_window(ch, start_frame.saturating_add(off), nfft_eff)
                         .map_err(|e| format!("Strided Cepstrogram read failed: {e}"))?;
-                    if seg.len() < nfft_eff { seg.resize(nfft_eff, 0.0); }
-                    let cep = compute_cepstrogram(&seg, sr, &ccfg)
-                        .map_err(|e| format!("Strided Cepstrogram failed: {e}"))?;
-                    if nquef == 0 {
-                        nquef = cep.nquef;
-                        q_min = cep.quefrencies_ms.first().copied().unwrap_or(0.5);
-                        q_max = cep.quefrencies_ms.last().copied().unwrap_or(12.0);
+                    if seg.len() < nfft_eff {
+                        seg.resize(nfft_eff, 0.0);
                     }
-                    col_major.extend_from_slice(&cep.cepstrum_f32[..nquef.min(cep.cepstrum_f32.len())]);
+                    packed.extend_from_slice(&seg[..nfft_eff]);
                 }
+                let ccfg = CepstrogramConfig {
+                    nfft: nfft_eff,
+                    overlap_pct: 0.0,
+                    min_quefrency_ms: 0.5,
+                    max_quefrency_ms: 12.0,
+                };
+                let cep = compute_cepstrogram(&packed, sr, &ccfg)
+                    .map_err(|e| format!("Strided Cepstrogram failed: {e}"))?;
+                let q_min = cep.quefrencies_ms.first().copied().unwrap_or(0.5);
+                let q_max = cep.quefrencies_ms.last().copied().unwrap_or(12.0);
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
                 self.last_dsp_ms = ms;
-                return Ok(Self::encode_tile_binary(num_cols, nquef.max(1), t_start_clamped, t_end_actual, q_min, q_max, ms, &col_major));
-            }
+                Self::encode_tile_binary(
+                    cep.ntime,
+                    cep.nquef.max(1),
+                    t_start_clamped,
+                    t_end_actual,
+                    q_min,
+                    q_max,
+                    ms,
+                    &cep.cepstrum_f32,
+                )
+            };
+            self.store_tile_lru(cache_key, &bytes);
+            return Ok(bytes);
         }
 
         let (samples, sr, t_start, t_end) = self.read_processed_window(
@@ -1196,7 +1353,7 @@ impl SonicletEngine {
         let bytes = match kind_lc.as_str() {
             "ltsa" => {
                 let dur = samples.len() as f64 / sr;
-                let tave = (dur / 120.0).max(nfft_eff as f64 / sr);
+                let tave = (dur / 240.0).max(nfft_eff as f64 / sr);
                 let ltsa = compute_ltsa_columns(
                     &samples,
                     sr,
@@ -1249,27 +1406,27 @@ impl SonicletEngine {
                 )
             }
             "wavelet" | "scalogram" | "morlet" => {
-                let cap = samples.len().min(65_536);
-                let slice = &samples[..cap];
-                let stride = (slice.len() / 256).max(1);
+                let stride = (samples.len() / 256).max(1);
+                let f_min_hz = (50.0_f64).min(sr * 0.05).max(1.0);
+                let f_max_hz = (sr * 0.48).max(f_min_hz + 1.0);
                 let wcfg = WaveletConfig {
-                    f_min_hz: (20.0_f64).min(sr * 0.05).max(1.0),
-                    f_max_hz: (sr * 0.45).clamp(50.0, 20_000.0),
+                    f_min_hz,
+                    f_max_hz,
                     num_voices: 48,
                     omega0: 6.0,
                     time_stride: stride,
                 };
-                let sc = compute_morlet_scalogram(slice, sr, &wcfg)
+                let sc = compute_morlet_scalogram(&samples, sr, &wcfg)
                     .map_err(|e| format!("Morlet scalogram failed: {e}"))?;
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
                 self.last_dsp_ms = ms;
-                let f_min = sc.freqs_hz.first().copied().unwrap_or(wcfg.f_min_hz);
-                let f_max = sc.freqs_hz.last().copied().unwrap_or(wcfg.f_max_hz);
+                let f_min = sc.freqs_hz.first().copied().unwrap_or(f_min_hz);
+                let f_max = sc.freqs_hz.last().copied().unwrap_or(f_max_hz);
                 Self::encode_tile_binary(
                     sc.ntime,
                     sc.nfreq,
                     t_start,
-                    t_start + (cap as f64 / sr),
+                    t_end,
                     f_min,
                     f_max,
                     ms,
@@ -1344,6 +1501,7 @@ impl SonicletEngine {
                 ))
             }
         };
+        self.store_tile_lru(cache_key, &bytes);
         Ok(bytes)
     }
 
@@ -4028,7 +4186,7 @@ impl SonicletEngine {
                 overlap_pct: 0.0,
                 window: WindowKind::HannSymmetric,
                 detrend_mean: true,
-                window_len: None,
+                window_len: Some(win_n),
             };
             for cc in classified_clicks.iter().take(max_clicks) {
                 let center = (cc.click.peak_time_sec * sr).round() as usize;
@@ -6580,5 +6738,151 @@ mod tests {
         let c_json = eng.import_pgdf_bytes(c_bytes, Some(96_000)).unwrap();
         let c_val: serde_json::Value = serde_json::from_str(&c_json).unwrap();
         assert_eq!(c_val["count"].as_u64(), Some(3));
+    }
+
+    #[test]
+    fn transform_tiles_wavelet_and_ltsa_96khz_30s_no_truncation_and_lru_hit() {
+        let mut eng = SonicletEngine::new("test");
+        // 30 s @ 96 kHz = 2,880,000 frames (> MAX_SINGLE_CHUNK_FRAMES = 1.5M)
+        let wav = synth_wav_bytes(96_000, 30.0, 12_000.0);
+        eng.open_audio_bytes("ocean_30s_96k_xfm.wav".into(), wav).unwrap();
+
+        // 1. Wavelet over full 30 s @ 96 kHz: no truncation, full Nyquist, 48 voices, crisp cols, fast LRU hit
+        let wav_tile1 = eng
+            .compute_transform_tile("wavelet".into(), 0, 0.0, 30.0, 1024)
+            .unwrap();
+        assert!(wav_tile1.len() > 48);
+        let w_cols = u32::from_le_bytes(wav_tile1[0..4].try_into().unwrap()) as usize;
+        let w_rows = u32::from_le_bytes(wav_tile1[4..8].try_into().unwrap()) as usize;
+        let w_t_start = f64::from_le_bytes(wav_tile1[8..16].try_into().unwrap());
+        let w_t_end = f64::from_le_bytes(wav_tile1[16..24].try_into().unwrap());
+        let w_f_max = f64::from_le_bytes(wav_tile1[32..40].try_into().unwrap());
+        assert!(w_cols >= 128, "Expected wavelet cols >= 128, got {w_cols}");
+        assert_eq!(w_rows, 48, "Expected 48 Morlet voices, got {w_rows}");
+        assert!((w_t_start - 0.0).abs() < 1e-6);
+        assert!(
+            (w_t_end - 30.0).abs() < 0.05,
+            "Expected wavelet tEnd ~ 30.0 s (NOT 15.625 s!), got {w_t_end}"
+        );
+        assert!(
+            w_f_max > 40_000.0,
+            "Expected full 96 kHz Nyquist wavelet coverage (> 40 kHz), got {w_f_max}"
+        );
+
+        let t_w_hit = Instant::now();
+        let wav_tile2 = eng
+            .compute_transform_tile("wavelet".into(), 0, 0.0, 30.0, 1024)
+            .unwrap();
+        let w_hit_ms = t_w_hit.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(wav_tile1, wav_tile2);
+        assert!(
+            w_hit_ms < 5.0,
+            "Expected wavelet LRU hit < 5 ms, got {w_hit_ms:.3} ms"
+        );
+
+        // 2. Zoomed LTSA (5.0..17.0 s @ 96 kHz): crisp horizontal resolution (>= 64 cols) + LRU hit
+        let ltsa_tile1 = eng
+            .compute_transform_tile("ltsa".into(), 0, 5.0, 12.0, 1024)
+            .unwrap();
+        assert!(ltsa_tile1.len() > 48);
+        let l_cols = u32::from_le_bytes(ltsa_tile1[0..4].try_into().unwrap()) as usize;
+        let l_t_start = f64::from_le_bytes(ltsa_tile1[8..16].try_into().unwrap());
+        let l_t_end = f64::from_le_bytes(ltsa_tile1[16..24].try_into().unwrap());
+        assert!((l_t_start - 5.0).abs() < 0.05, "Expected LTSA tStart ~ 5.0, got {l_t_start}");
+        assert!((l_t_end - 17.0).abs() < 0.05, "Expected LTSA tEnd ~ 17.0, got {l_t_end}");
+        assert!(l_cols >= 64, "Expected zoomed LTSA cols >= 64, got {l_cols}");
+
+        let t_l_hit = Instant::now();
+        let ltsa_tile2 = eng
+            .compute_transform_tile("ltsa".into(), 0, 5.0, 12.0, 1024)
+            .unwrap();
+        let l_hit_ms = t_l_hit.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(ltsa_tile1, ltsa_tile2);
+        assert!(
+            l_hit_ms < 5.0,
+            "Expected LTSA LRU hit < 5 ms, got {l_hit_ms:.3} ms"
+        );
+
+        // 3. Wide strided transforms (30 s @ 96 kHz > MAX_SINGLE_CHUNK_FRAMES) are sharp and cached
+        for (kind, expected_cols) in [
+            ("ltsa", 600usize),
+            ("mel", 512usize),
+            ("pcen", 600usize),
+            ("cepstrogram", 512usize),
+        ] {
+            let tile1 = eng
+                .compute_transform_tile(kind.into(), 0, 0.0, 30.0, 1024)
+                .unwrap();
+            let cols = u32::from_le_bytes(tile1[0..4].try_into().unwrap()) as usize;
+            let t_end = f64::from_le_bytes(tile1[16..24].try_into().unwrap());
+            assert_eq!(cols, expected_cols, "Expected {expected_cols} strided cols for {kind}, got {cols}");
+            assert!((t_end - 30.0).abs() < 0.05, "Expected {kind} tEnd ~ 30.0, got {t_end}");
+            let t_hit = Instant::now();
+            let tile2 = eng
+                .compute_transform_tile(kind.into(), 0, 0.0, 30.0, 1024)
+                .unwrap();
+            let hit_ms = t_hit.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(tile1, tile2, "LRU mismatch for {kind}");
+            assert!(hit_ms < 5.0, "Expected {kind} LRU hit < 5 ms, got {hit_ms:.3} ms");
+        }
+    }
+
+    #[test]
+    fn click_classifier_populates_spectra_at_non_power_of_two_rates() {
+        for &sr in &[48_000.0_f64, 96_000.0_f64, 192_000.0_f64] {
+            let n_samples = (sr * 0.5) as usize;
+            let mut pcm = vec![0.0_f64; n_samples];
+            // Inject 6 crisp echolocation clicks inside passband (15 kHz for 48k, 35 kHz for 96k/192k)
+            let fc = if sr <= 48_000.0 { 15_000.0 } else { 35_000.0 };
+            for k in 0..6 {
+                let t_c = 0.06 + k as f64 * 0.07;
+                let i_c = (t_c * sr).round() as usize;
+                let half = (0.00025 * sr).round() as usize;
+                for d in -(half as isize)..=(half as isize) {
+                    let idx = i_c as isize + d;
+                    if idx >= 0 && (idx as usize) < n_samples {
+                        let dt = d as f64 / sr;
+                        let env = (-0.5 * (dt / 0.00005).powi(2)).exp();
+                        pcm[idx as usize] += 0.85 * env * (2.0 * std::f64::consts::PI * fc * dt).cos();
+                    }
+                }
+            }
+            let wav = encode_pcm16_wav(sr as u32, &pcm);
+            let mut eng = SonicletEngine::new("test");
+            eng.open_audio_bytes(format!("clicks_{}.wav", sr as u32), wav).unwrap();
+            let lo = if sr <= 48_000.0 { 8_000.0 } else { 15_000.0 };
+            let hi = (sr * 0.45).min(80_000.0);
+            let resp_json = eng
+                .run_detector(
+                    "click_classifier".into(),
+                    0,
+                    0.0,
+                    0.5,
+                    lo,
+                    hi,
+                    6.0,
+                    false,
+                    false,
+                )
+                .unwrap();
+            let resp: DetectorRunResponse = serde_json::from_str(&resp_json).unwrap();
+            assert!(
+                !resp.click_waveforms.is_empty(),
+                "Expected click_waveforms non-empty at sr={sr}"
+            );
+            assert_eq!(
+                resp.click_spectra_db.len(),
+                resp.click_waveforms.len(),
+                "Expected click_spectra_db populated 1:1 with click_waveforms at sr={sr}"
+            );
+            assert!(
+                !resp.click_freqs_khz.is_empty(),
+                "Expected click_freqs_khz non-empty at sr={sr}"
+            );
+            for spec in &resp.click_spectra_db {
+                assert_eq!(spec.len(), resp.click_freqs_khz.len());
+                assert!(spec.iter().all(|v| v.is_finite()));
+            }
+        }
     }
 }

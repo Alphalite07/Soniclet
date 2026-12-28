@@ -327,13 +327,15 @@ export const App: React.FC = () => {
     viewStartSec: number;
     viewEndSec: number;
     params: DspParams;
-    dspMode: 'stft' | 'wavelet' | 'cepstrogram' | 'mel' | 'pcen';
+    dspMode: 'stft' | 'ltsa' | 'wavelet' | 'cepstrogram' | 'mel' | 'pcen';
     submode: SubModeId;
     interactive: boolean;
     paramsKey: string;
   }
   const tileRef = useRef<SpectrogramTile | null>(null);
   tileRef.current = tile;
+  const ltsaTileRef = useRef<SpectrogramTile | null>(null);
+  ltsaTileRef.current = ltsaTile;
   const tileParamsKeyRef = useRef<string | null>(null);
   const isScrubbingRef = useRef(false);
   const lastNavMsRef = useRef(0);
@@ -360,17 +362,23 @@ export const App: React.FC = () => {
     submode,
     paramsKey: '',
   });
+  const resolveDspMode = useCallback(
+    (sm: SubModeId): TileFetchRequest['dspMode'] =>
+      sm === 'ltsa'
+        ? 'ltsa'
+        : sm === 'wavelet'
+          ? 'wavelet'
+          : sm === 'cepstrogram'
+            ? 'cepstrogram'
+            : sm === 'mel'
+              ? 'mel'
+              : sm === 'pcen'
+                ? 'pcen'
+                : 'stft',
+    [],
+  );
   const currentTileParamsKey = useMemo(() => {
-    const dspMode =
-      submode === 'wavelet'
-        ? 'wavelet'
-        : submode === 'cepstrogram'
-          ? 'cepstrogram'
-          : submode === 'mel'
-            ? 'mel'
-            : submode === 'pcen'
-              ? 'pcen'
-              : 'stft';
+    const dspMode = resolveDspMode(submode);
     return [
       summary?.id ?? '',
       activeChannel,
@@ -411,6 +419,7 @@ export const App: React.FC = () => {
     hpssVersion,
     calVersion,
     pcenVersion,
+    resolveDspMode,
   ]);
   latestTileCtxRef.current = {
     summary,
@@ -707,8 +716,19 @@ export const App: React.FC = () => {
     setSelections(next);
   }, [redoStack, selections]);
 
+  const isFirstBootLoadRef = useRef(true);
+
   const applyLoadedSummary = useCallback(
-    (s: AudioSummary, switchView = true, note?: string) => {
+    (s: AudioSummary, switchView = true, note?: string, isBootRestore = false) => {
+      sonicBackend.stopPlayback();
+      const keepBootSelections = isBootRestore && isFirstBootLoadRef.current;
+      isFirstBootLoadRef.current = false;
+      if (!keepBootSelections) {
+        setSelections([]);
+        setUndoStack([]);
+        setRedoStack([]);
+        setSelectedRowId(null);
+      }
       setSummary(s);
       setActiveChannel(0);
       const initialEnd = Math.min(s.durationSec, 30.0);
@@ -723,6 +743,7 @@ export const App: React.FC = () => {
       setHits([]);
       setDensityHistogram(undefined);
       setLtsaTile(null);
+      ltsaTileRef.current = null;
       ltsaCacheKeyRef.current = null;
       tileRef.current = null;
       tileParamsKeyRef.current = null;
@@ -748,18 +769,25 @@ export const App: React.FC = () => {
   );
 
   const handleCloseFile = useCallback(async () => {
+    sonicBackend.stopPlayback();
     await sonicBackend.closeAudio();
+    isFirstBootLoadRef.current = false;
     setSummary(null);
     setActiveChannel(0);
     setTile(null);
     tileRef.current = null;
     tileParamsKeyRef.current = null;
     setLtsaTile(null);
+    ltsaTileRef.current = null;
     ltsaCacheKeyRef.current = null;
     setSegmentationMask(null);
     setFreqMinHz(0);
     setFreqMaxHz(24000);
     setWaveform(null);
+    setSelections([]);
+    setUndoStack([]);
+    setRedoStack([]);
+    setSelectedRowId(null);
     setHits([]);
     setDensityHistogram(undefined);
     tileGenRef.current++;
@@ -780,7 +808,7 @@ export const App: React.FC = () => {
   }, [logDiag]);
 
   const handleLoadDemo = useCallback(
-    async (demoIndex: 1 | 2 | 3, switchView = true) => {
+    async (demoIndex: 1 | 2 | 3, switchView = true, isBootRestore = false) => {
       try {
         const s = await sonicBackend.loadDemoClip(demoIndex);
         recordRecentFile(s.path, s.name);
@@ -788,6 +816,7 @@ export const App: React.FC = () => {
           s,
           switchView,
           `Loaded demo clip #${demoIndex}: ${s.name} (${s.sampleRateHz} Hz, ${s.channels}ch, ${s.durationSec.toFixed(2)}s)`,
+          isBootRestore,
         );
       } catch (err) {
         logDiag(`Demo load failed: ${err instanceof Error ? err.message : String(err)}`, 'error', 'Demo');
@@ -967,15 +996,21 @@ export const App: React.FC = () => {
   );
 
   const handleAutoDb = useCallback(() => {
-    const activeTile = submode === 'ltsa' ? (ltsaTile ?? tileRef.current) : tileRef.current;
+    const dur = summary?.durationSec ?? 0;
+    const useFullLtsa =
+      submode === 'ltsa' && dur > 0 && viewEndSec - viewStartSec >= dur * 0.92 && ltsaTile;
+    const activeTile = useFullLtsa ? ltsaTile : (tileRef.current ?? ltsaTile);
     if (!activeTile) return;
     const fSpan = Math.max(1, activeTile.fMax - activeTile.fMin);
     const fMinN = (freqMinHz - activeTile.fMin) / fSpan;
     const fMaxN = (freqMaxHz - activeTile.fMin) / fSpan;
-    const { minDb, maxDb } = computeAutoDbRange(activeTile, fMinN, fMaxN);
+    const tSpan = Math.max(1e-6, activeTile.tEnd - activeTile.tStart);
+    const tMinN = Math.max(0, Math.min(0.999, (viewStartSec - activeTile.tStart) / tSpan));
+    const tMaxN = Math.max(tMinN + 0.001, Math.min(1, (viewEndSec - activeTile.tStart) / tSpan));
+    const { minDb, maxDb } = computeAutoDbRange(activeTile, fMinN, fMaxN, tMinN, tMaxN);
     setParams((p) => ({ ...p, minDb, maxDb }));
     showToast(`Auto-dB calibrated: ${minDb} to ${maxDb} dB`, 'info');
-  }, [submode, ltsaTile, freqMinHz, freqMaxHz, showToast]);
+  }, [submode, summary?.durationSec, viewStartSec, viewEndSec, ltsaTile, freqMinHz, freqMaxHz, showToast]);
 
   const handleChangeRamLimitMb = useCallback(
     (mb: number) => {
@@ -1219,9 +1254,9 @@ export const App: React.FC = () => {
       await refreshTelemetry();
 
       if (launchCfg.demo) {
-        await handleLoadDemo(launchCfg.demo, !launchCfg.view);
+        await handleLoadDemo(launchCfg.demo, !launchCfg.view, true);
       } else if (!launchCfg.welcome && launchCfg.view && launchCfg.view !== 'welcome' && !launchCfg.popout) {
-        await handleLoadDemo(1, false);
+        await handleLoadDemo(1, false, true);
       }
       if (launchCfg.autorun) {
         try {
@@ -1301,8 +1336,8 @@ export const App: React.FC = () => {
     };
   }, [summary, activeChannel, params.nfft, calVersion, submode, logDiag]);
 
-  // Strict 1-in-flight latest-wins tile coalescer with 2x buffered preload, 55 ms interactive cooldown & 65 ms settled refresh
-  const INTERACTIVE_COOLDOWN_MS = 55;
+  // Strict 1-in-flight latest-wins tile coalescer with 2x buffered preload, 60 ms post-completion cooldown & 65 ms settled refresh
+  const INTERACTIVE_COOLDOWN_MS = 60;
 
   const runTileRequest = useCallback(
     (req: TileFetchRequest) => {
@@ -1317,12 +1352,14 @@ export const App: React.FC = () => {
       // 2× Buffered Tile Preload on settled fetches when zoomed in (span < 85% duration)
       const dur = summaryRef.current?.durationSec ?? 0;
       const viewSpan = Math.max(0.05, req.viewEndSec - req.viewStartSec);
-      const useBuffer = !req.interactive && req.submode !== 'ltsa' && dur > 0 && viewSpan < dur * 0.85;
+      const skipLtsaTile =
+        req.submode === 'ltsa' && dur > 0 && viewSpan >= dur * 0.92 && ltsaTileRef.current !== null;
+      const useBuffer = !req.interactive && !skipLtsaTile && dur > 0 && viewSpan < dur * 0.85;
       const fetchStart = useBuffer ? Math.max(0, req.viewStartSec - 0.5 * viewSpan) : req.viewStartSec;
       const fetchEnd = useBuffer ? Math.min(dur, req.viewEndSec + 0.5 * viewSpan) : req.viewEndSec;
 
       const jobs: [Promise<SpectrogramTile | null>, Promise<WaveformData>] = [
-        req.submode === 'ltsa'
+        skipLtsaTile
           ? Promise.resolve(null)
           : sonicBackend.computeSpectrogramTile(
               req.channel,
@@ -1392,6 +1429,9 @@ export const App: React.FC = () => {
         })
         .finally(() => {
           tileInFlightRef.current = false;
+          if (req.interactive) {
+            lastInteractiveDispatchRef.current = performance.now();
+          }
           const pending = pendingTileReqRef.current;
           if (pending) {
             if (pending.interactive) {
@@ -1427,16 +1467,7 @@ export const App: React.FC = () => {
                 window.clearTimeout(interactiveCooldownTimerRef.current);
                 interactiveCooldownTimerRef.current = null;
               }
-              const settledMode: TileFetchRequest['dspMode'] =
-                ctx.submode === 'wavelet'
-                  ? 'wavelet'
-                  : ctx.submode === 'cepstrogram'
-                    ? 'cepstrogram'
-                    : ctx.submode === 'mel'
-                      ? 'mel'
-                      : ctx.submode === 'pcen'
-                        ? 'pcen'
-                        : 'stft';
+              const settledMode = resolveDspMode(ctx.submode);
               const settledReq: TileFetchRequest = {
                 gen: ++tileGenRef.current,
                 summaryId: ctx.summary.id,
@@ -1458,7 +1489,7 @@ export const App: React.FC = () => {
           }
         });
     },
-    [ramLimitMb, logDiag],
+    [ramLimitMb, logDiag, resolveDspMode],
   );
 
   const handleScrubbingChange = useCallback(
@@ -1473,35 +1504,30 @@ export const App: React.FC = () => {
           window.clearTimeout(interactiveCooldownTimerRef.current);
           interactiveCooldownTimerRef.current = null;
         }
+        pendingTileReqRef.current = null;
         const ctx = latestTileCtxRef.current;
         if (!ctx.summary) return;
         const cached = tileRef.current;
+        const dur = ctx.summary.durationSec;
         const viewSpan = Math.max(0.05, ctx.viewEndSec - ctx.viewStartSec);
+        const ltsaFullCovered =
+          ctx.submode === 'ltsa' && dur > 0 && viewSpan >= dur * 0.92 && ltsaTileRef.current !== null;
         if (
-          cached &&
-          ctx.submode !== 'ltsa' &&
-          tileParamsKeyRef.current === ctx.paramsKey &&
-          ctx.viewStartSec >= cached.tStart - 1e-4 &&
-          ctx.viewEndSec <= cached.tEnd + 1e-4 &&
-          cached.tEnd - cached.tStart <= viewSpan * 2.35
+          ltsaFullCovered ||
+          (cached &&
+            tileParamsKeyRef.current === ctx.paramsKey &&
+            ctx.viewStartSec >= cached.tStart - 1e-4 &&
+            ctx.viewEndSec <= cached.tEnd + 1e-4 &&
+            cached.tEnd - cached.tStart <= viewSpan * 2.35)
         ) {
-          // Already covered cleanly by the 2x buffered tile — 0 tile IPC needed!
+          // Already covered cleanly by the 2x buffered tile or full-file LTSA — 0 tile IPC needed!
           void sonicBackend
             .getWaveformAsync(ctx.channel, ctx.viewStartSec, ctx.viewEndSec, 600)
             .then((wf) => setWaveform(wf))
             .catch(() => {});
           return;
         }
-        const settledMode: TileFetchRequest['dspMode'] =
-          ctx.submode === 'wavelet'
-            ? 'wavelet'
-            : ctx.submode === 'cepstrogram'
-              ? 'cepstrogram'
-              : ctx.submode === 'mel'
-                ? 'mel'
-                : ctx.submode === 'pcen'
-                  ? 'pcen'
-                  : 'stft';
+        const settledMode = resolveDspMode(ctx.submode);
         const settledReq: TileFetchRequest = {
           gen: ++tileGenRef.current,
           summaryId: ctx.summary.id,
@@ -1521,33 +1547,27 @@ export const App: React.FC = () => {
         }
       }
     },
-    [runTileRequest],
+    [runTileRequest, resolveDspMode],
   );
 
   // Enqueue viewport spectrogram tile & waveform via strict 1-in-flight coalescer + 2× buffered zero-IPC pan skip
   useEffect(() => {
     if (!summary) return;
-    const dspMode: TileFetchRequest['dspMode'] =
-      submode === 'wavelet'
-        ? 'wavelet'
-        : submode === 'cepstrogram'
-          ? 'cepstrogram'
-          : submode === 'mel'
-            ? 'mel'
-            : submode === 'pcen'
-              ? 'pcen'
-              : 'stft';
+    const dspMode = resolveDspMode(submode);
 
     // Zero-IPC 120 FPS Pan Skip: if viewport stays inside already-buffered [tile.tStart, tile.tEnd] with matching DSP & resolution, skip tile IPC!
     const cached = tileRef.current;
+    const dur = summary.durationSec;
     const viewSpan = Math.max(0.05, viewEndSec - viewStartSec);
+    const ltsaFullCovered =
+      submode === 'ltsa' && dur > 0 && viewSpan >= dur * 0.92 && ltsaTileRef.current !== null;
     if (
-      cached &&
-      submode !== 'ltsa' &&
-      tileParamsKeyRef.current === currentTileParamsKey &&
-      viewStartSec >= cached.tStart - 1e-4 &&
-      viewEndSec <= cached.tEnd + 1e-4 &&
-      cached.tEnd - cached.tStart <= viewSpan * 2.35
+      ltsaFullCovered ||
+      (cached &&
+        tileParamsKeyRef.current === currentTileParamsKey &&
+        viewStartSec >= cached.tStart - 1e-4 &&
+        viewEndSec <= cached.tEnd + 1e-4 &&
+        cached.tEnd - cached.tStart <= viewSpan * 2.35)
     ) {
       if (!isScrubbingRef.current) {
         void sonicBackend
@@ -1593,6 +1613,25 @@ export const App: React.FC = () => {
       return;
     }
 
+    // Active Minimap / Pan-Hand scrubbing: WebGL2 GPU UV shift + full-file LTSA underlay render every frame at 120 FPS;
+    // coalesce onto a trailing 65 ms timer so rapid mousemove drags never stall the main thread on synchronous WASM FFTs.
+    if (isScrubbingRef.current) {
+      pendingTileReqRef.current = req;
+      if (interactiveCooldownTimerRef.current !== null) {
+        window.clearTimeout(interactiveCooldownTimerRef.current);
+      }
+      interactiveCooldownTimerRef.current = window.setTimeout(() => {
+        interactiveCooldownTimerRef.current = null;
+        if (tileInFlightRef.current) return;
+        const nextPending = pendingTileReqRef.current;
+        if (nextPending) {
+          pendingTileReqRef.current = null;
+          runTileRequest(nextPending);
+        }
+      }, 65);
+      return;
+    }
+
     const elapsed = now - lastInteractiveDispatchRef.current;
     if (tileInFlightRef.current || elapsed < INTERACTIVE_COOLDOWN_MS) {
       pendingTileReqRef.current = req;
@@ -1622,6 +1661,7 @@ export const App: React.FC = () => {
     currentTileParamsKey,
     submode,
     runTileRequest,
+    resolveDspMode,
   ]);
 
   // Playhead animation loop + Follow Playhead auto-paging (C8: paused while scrubbing)
@@ -1665,6 +1705,59 @@ export const App: React.FC = () => {
     return () => cancelAnimationFrame(raf);
   }, [isPlaying]);
 
+  // BUG-13: Live mid-playback volume + DSP/speed/bypass/channel/loop sync
+  const activePlayEndSecRef = useRef<number | null>(null);
+  const playbackDspKey = [
+    params.bypassFilters ? 1 : 0,
+    params.filterEnabled ? 1 : 0,
+    params.filterLowHz,
+    params.filterHighHz,
+    params.shrimpVetoEnabled ? 1 : 0,
+    params.denoiseEnabled ? 1 : 0,
+    params.denoiseStrength,
+    params.hpssMode ?? 'off',
+    params.playbackSpeed,
+    params.heterodyneEnabled ? 1 : 0,
+    params.heterodyneHz,
+    params.loopPlayback ? 1 : 0,
+    activeChannel,
+    hpssVersion,
+  ].join('|');
+  const lastAppliedPlayKeyRef = useRef(playbackDspKey);
+
+  useEffect(() => {
+    if (isPlaying) {
+      sonicBackend.updatePlaybackVolume(params.volume);
+    }
+  }, [isPlaying, params.volume]);
+
+  useEffect(() => {
+    if (!isPlaying || !summary) {
+      lastAppliedPlayKeyRef.current = playbackDspKey;
+      return;
+    }
+    if (lastAppliedPlayKeyRef.current === playbackDspKey) return;
+    lastAppliedPlayKeyRef.current = playbackDspKey;
+    const curPos = sonicBackend.getPlayheadSec() ?? playheadSec;
+    const targetEnd =
+      activePlayEndSecRef.current !== null &&
+      activePlayEndSecRef.current > curPos + 0.05 &&
+      activePlayEndSecRef.current <= summary.durationSec
+        ? activePlayEndSecRef.current
+        : summary.durationSec;
+    sonicBackend.startPlayback(
+      curPos,
+      targetEnd,
+      activeChannel,
+      params,
+      params.loopPlayback,
+      () => {
+        setIsPlaying(false);
+        setIsPaused(false);
+      },
+    );
+  }, [isPlaying, summary, playbackDspKey, activeChannel, params, playheadSec]);
+
   const togglePlay = useCallback(() => {
     if (!summary) return;
     if (isPlaying) {
@@ -1673,7 +1766,24 @@ export const App: React.FC = () => {
       setIsPlaying(false);
       setIsPaused(true);
     } else if (isPaused) {
-      sonicBackend.resumePlayback();
+      const targetEnd =
+        activePlayEndSecRef.current !== null &&
+        activePlayEndSecRef.current > playheadSec + 0.05 &&
+        activePlayEndSecRef.current <= summary.durationSec
+          ? activePlayEndSecRef.current
+          : summary.durationSec;
+      lastAppliedPlayKeyRef.current = playbackDspKey;
+      sonicBackend.startPlayback(
+        playheadSec,
+        targetEnd,
+        activeChannel,
+        params,
+        params.loopPlayback,
+        () => {
+          setIsPlaying(false);
+          setIsPaused(false);
+        },
+      );
       setIsPlaying(true);
       setIsPaused(false);
     } else {
@@ -1681,6 +1791,8 @@ export const App: React.FC = () => {
         playheadSec >= summary.durationSec - 0.05 || playheadSec < 0
           ? viewStartSec
           : playheadSec;
+      activePlayEndSecRef.current = summary.durationSec;
+      lastAppliedPlayKeyRef.current = playbackDspKey;
       sonicBackend.startPlayback(
         startAt,
         summary.durationSec,
@@ -1695,11 +1807,13 @@ export const App: React.FC = () => {
       setIsPlaying(true);
       setIsPaused(false);
     }
-  }, [summary, isPlaying, isPaused, playheadSec, viewStartSec, viewEndSec, activeChannel, params]);
+  }, [summary, isPlaying, isPaused, playheadSec, viewStartSec, activeChannel, params, playbackDspKey]);
 
   const handlePlayRange = useCallback(
     (startSec: number, endSec: number, loop = false) => {
       if (!summary) return;
+      activePlayEndSecRef.current = endSec;
+      lastAppliedPlayKeyRef.current = playbackDspKey;
       setPlayheadSec(startSec);
       sonicBackend.startPlayback(
         startSec,
@@ -1715,11 +1829,12 @@ export const App: React.FC = () => {
       setIsPlaying(true);
       setIsPaused(false);
     },
-    [summary, activeChannel, params],
+    [summary, activeChannel, params, playbackDspKey],
   );
 
   const handleStop = useCallback(() => {
     sonicBackend.stopPlayback();
+    activePlayEndSecRef.current = null;
     setIsPlaying(false);
     setIsPaused(false);
     setPlayheadSec(viewStartSec);
@@ -2152,33 +2267,53 @@ export const App: React.FC = () => {
       ) {
         e.preventDefault();
         handleAutoDb();
-      } else if (e.key === '[' && view === 'workspace') {
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key === '[' && view === 'workspace') {
         e.preventDefault();
         handleStepDetection(-1);
-      } else if (e.key === ']' && view === 'workspace') {
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key === ']' && view === 'workspace') {
         e.preventDefault();
         handleStepDetection(1);
-      } else if ((e.key === 'h' || e.key === 'H') && !e.ctrlKey && !e.metaKey && view === 'workspace') {
+      } else if (
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        (e.key === 'h' || e.key === 'H') &&
+        view === 'workspace'
+      ) {
         e.preventDefault();
         setShowOverlays((v) => !v);
-      } else if (e.key === 'Enter' && view === 'workspace' && selectedRowId) {
+      } else if (
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        e.key === 'Enter' &&
+        view === 'workspace' &&
+        selectedRowId
+      ) {
         const sel = selections.find((s) => s.id === selectedRowId);
         if (sel) {
           e.preventDefault();
           handlePlayRange(sel.beginTimeSec, sel.endTimeSec);
         }
-      } else if ((e.key === 'b' || e.key === 'B') && !e.ctrlKey && !e.metaKey) {
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'b' || e.key === 'B')) {
         e.preventDefault();
         setParams((p) => ({ ...p, bypassFilters: !p.bypassFilters }));
-      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedRowId && view !== 'flowchart') {
+      } else if (
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        (e.key === 'Delete' || e.key === 'Backspace') &&
+        selectedRowId &&
+        view !== 'flowchart'
+      ) {
         e.preventDefault();
         pushSelectionHistory(selections.filter((s) => s.id !== selectedRowId));
         setSelectedRowId(null);
-      } else if ((e.key === 'y' || e.key === 'Y') && selectedRowId) {
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'y' || e.key === 'Y') && selectedRowId) {
         pushSelectionHistory(
           selections.map((s) => (s.id === selectedRowId ? { ...s, status: 'accepted' } : s)),
         );
-      } else if ((e.key === 'n' || e.key === 'N') && selectedRowId) {
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'n' || e.key === 'N') && selectedRowId) {
         pushSelectionHistory(
           selections.map((s) => (s.id === selectedRowId ? { ...s, status: 'rejected' } : s)),
         );
@@ -2220,6 +2355,60 @@ export const App: React.FC = () => {
         label: `Go to ${r.label}`,
         action: () => setView(r.id),
       })),
+      ...(
+        [
+          ['studio', 'Spectrogram'],
+          ['ltsa', 'LTSA'],
+          ['multiline', 'Multi-Line'],
+          ['mel', 'Mel'],
+          ['pcen', 'PCEN'],
+          ['wavelet', 'Wavelet'],
+          ['cepstrogram', 'Cepstrogram'],
+          ['surface3d', '3D Surface'],
+          ['waveform', 'Waveform'],
+          ['welch', 'Welch PSD'],
+          ['triton', 'Triton 4-Panel'],
+          ['raven', 'Raven Pro'],
+          ['compare', 'Compare A | B'],
+        ] as [SubModeId, string][]
+      ).map(([id, label]) => ({
+        id: `submode-${id}`,
+        group: 'Submode',
+        label: `Workspace Submode → ${label}`,
+        action: () => {
+          setView('workspace');
+          setSubmode(id);
+        },
+      })),
+      {
+        id: 'go-to-time',
+        group: 'Navigation',
+        label: 'Go To Time (Ctrl+G)',
+        hint: 'Ctrl+G',
+        action: () => {
+          if (summary) {
+            setGoToInput(playheadSec.toFixed(2));
+            setGoToError(null);
+            setGoToOpen(true);
+          }
+        },
+      },
+      {
+        id: 'auto-db',
+        group: 'Display',
+        label: 'Auto-Contrast Visible Window (A)',
+        hint: 'A',
+        action: () => handleAutoDb(),
+      },
+      {
+        id: 'reset-freq-band',
+        group: 'Display',
+        label: 'Reset Frequency Band',
+        action: () => {
+          setFreqMinHz(0);
+          setFreqMaxHz(Math.max(100, (summary?.sampleRateHz ?? 48000) * 0.5));
+        },
+      },
       ...DEMO_CLIPS.map((d) => ({
         id: `demo-${d.index}`,
         group: 'Demo',
@@ -2292,6 +2481,8 @@ export const App: React.FC = () => {
       handleRunDetector,
       handleRunSelfTest,
       handleCloseFile,
+      handleAutoDb,
+      playheadSec,
       summary,
       params,
       calibration,
@@ -2973,6 +3164,8 @@ export const App: React.FC = () => {
                 onSeek={(sec) => {
                   setPlayheadSec(sec);
                   if (isPlaying && summary) {
+                    activePlayEndSecRef.current = summary.durationSec;
+                    lastAppliedPlayKeyRef.current = playbackDspKey;
                     sonicBackend.startPlayback(
                       sec,
                       summary.durationSec,

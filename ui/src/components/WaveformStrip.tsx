@@ -8,6 +8,10 @@ interface WaveformStripProps {
   height?: number;
   fullHeight?: boolean;
   globalPeak?: number;
+  viewStartSec?: number;
+  viewEndSec?: number;
+  totalDurationSec?: number;
+  onChangeViewRange?: (start: number, end: number) => void;
 }
 
 export const WaveformStrip: React.FC<WaveformStripProps> = ({
@@ -17,8 +21,60 @@ export const WaveformStrip: React.FC<WaveformStripProps> = ({
   height = 54,
   fullHeight = false,
   globalPeak,
+  viewStartSec,
+  viewEndSec,
+  totalDurationSec,
+  onChangeViewRange,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const trackRef = useRef<HTMLDivElement | null>(null);
+
+  // Native non-passive wheel listener for cursor-anchored time zoom & Shift+Wheel / horizontal trackpad pan
+  const wheelHandlerRef = useRef<(e: WheelEvent) => void>(() => {});
+  wheelHandlerRef.current = (e: WheelEvent) => {
+    if (!onChangeViewRange || !totalDurationSec || totalDurationSec <= 0) return;
+    const el = trackRef.current;
+    if (!el) return;
+    e.preventDefault();
+    const rect = el.getBoundingClientRect();
+    const vStart = viewStartSec ?? waveform?.tStart ?? 0;
+    const vEnd = viewEndSec ?? waveform?.tEnd ?? totalDurationSec;
+    const span = Math.max(0.05, vEnd - vStart);
+
+    const isHorizTrackpad = Math.abs(e.deltaX) > Math.abs(e.deltaY) && Math.abs(e.deltaX) > 0;
+    if (e.shiftKey || isHorizTrackpad) {
+      const delta = isHorizTrackpad ? e.deltaX : e.deltaY;
+      const shiftSec = (delta / Math.max(240, rect.width)) * span * 0.7;
+      const nextStart = Math.max(0, Math.min(totalDurationSec - span, vStart + shiftSec));
+      onChangeViewRange(nextStart, Math.min(totalDurationSec, nextStart + span));
+      return;
+    }
+
+    const xNorm = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const center = vStart + xNorm * span;
+    const factor = e.deltaY > 0 ? 1.2 : 0.82;
+    const newSpan = Math.max(0.25, Math.min(totalDurationSec, span * factor));
+    const ratio = (center - vStart) / Math.max(1e-6, span);
+    let nextStart = center - ratio * newSpan;
+    let nextEnd = nextStart + newSpan;
+    if (nextStart < 0) {
+      nextEnd -= nextStart;
+      nextStart = 0;
+    }
+    if (nextEnd > totalDurationSec) {
+      nextStart = Math.max(0, nextStart - (nextEnd - totalDurationSec));
+      nextEnd = totalDurationSec;
+    }
+    onChangeViewRange(nextStart, nextEnd);
+  };
+
+  useEffect(() => {
+    const el = trackRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => wheelHandlerRef.current(e);
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);
 
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
@@ -121,11 +177,12 @@ export const WaveformStrip: React.FC<WaveformStripProps> = ({
         AMP
       </div>
       <div
+        ref={trackRef}
         className="flex-1 min-w-0 cursor-pointer"
         role="button"
         tabIndex={0}
         aria-label="Waveform — click to seek"
-        title="Click anywhere on waveform to seek"
+        title="Click to seek · Wheel to zoom time · Shift+Wheel to pan"
         onClick={(e) => {
           if (!waveform) return;
           const rect = e.currentTarget.getBoundingClientRect();
