@@ -99,8 +99,8 @@ pub fn compute_morlet_scalogram(
     let df = sample_rate / nfft as f64;
 
     for (v_idx, &fc) in freqs_hz.iter().enumerate() {
-        // Scale s such that wavelet center frequency is fc: omega = 2*pi*f, s = omega0 / (2*pi*fc)
-        let s = omega0 / (2.0 * PI * fc);
+        // Exact analytical Morlet peak frequency relation: omega_c = (omega0 + sqrt(omega0^2 + 2)) / (2*s)
+        let s = (omega0 + (omega0 * omega0 + 2.0).sqrt()) / (4.0 * PI * fc);
         let norm = (s * sample_rate).sqrt().max(1e-12);
 
         // Real part of analytic Morlet CWT via real-valued frequency-domain Gaussian kernel

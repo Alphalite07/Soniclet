@@ -7,7 +7,8 @@
 //! diel reef snap ecology metrics (Everest et al. 1948; Lillis et al. 2017).
 
 use serde::{Deserialize, Serialize};
-use std::f64::consts::{PI, SQRT_2};
+use soniclet_dsp::{design_butterworth_sos, sosfiltfilt, FilterBand};
+use std::f64::consts::PI;
 
 /// Configuration for irregular broadband reef snapping-shrimp & seismic impulse blanking.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -47,7 +48,7 @@ impl Default for VetoConfig {
             attenuation_db: -40.0,
             shrimp_rate_threshold_hz: 5.0,
             lf_anchor_enabled: true,
-            lf_anchor_min_ratio: 0.08,
+            lf_anchor_min_ratio: 0.16,
             check_precursor_doublet: true,
         }
     }
@@ -75,6 +76,9 @@ pub struct VetoResult {
     /// cavitation anchor energy (e.g., NBHF porpoise or ultrasonic dolphin clicks).
     #[serde(default)]
     pub preserved_nbhf_clicks: usize,
+    /// Explicit warning when the recording sample rate is too low to observe the full cavitation tail.
+    #[serde(default)]
+    pub nyquist_warning: Option<String>,
 }
 
 /// Quantitative reef snapping-shrimp ecology time series and diel acoustic summary
@@ -92,107 +96,68 @@ pub struct ReefSnapEcology {
     pub crepuscular_index: f64,
 }
 
-/// Lightweight 2nd-order Butterworth biquad filter (direct-form II transposed).
-#[derive(Clone, Copy)]
-struct Biquad {
-    b0: f64,
-    b1: f64,
-    b2: f64,
-    a1: f64,
-    a2: f64,
-    z1: f64,
-    z2: f64,
-}
-
-impl Biquad {
-    fn lowpass(cutoff_hz: f64, sample_rate: f64) -> Self {
-        let fc = cutoff_hz.clamp(1.0, 0.49 * sample_rate);
-        let w0 = 2.0 * PI * fc / sample_rate;
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / SQRT_2;
-        let a0 = 1.0 + alpha;
-        Self {
-            b0: ((1.0 - cos_w0) * 0.5) / a0,
-            b1: (1.0 - cos_w0) / a0,
-            b2: ((1.0 - cos_w0) * 0.5) / a0,
-            a1: (-2.0 * cos_w0) / a0,
-            a2: (1.0 - alpha) / a0,
-            z1: 0.0,
-            z2: 0.0,
-        }
-    }
-
-    fn highpass(cutoff_hz: f64, sample_rate: f64) -> Self {
-        let fc = cutoff_hz.clamp(1.0, 0.49 * sample_rate);
-        let w0 = 2.0 * PI * fc / sample_rate;
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / SQRT_2;
-        let a0 = 1.0 + alpha;
-        Self {
-            b0: ((1.0 + cos_w0) * 0.5) / a0,
-            b1: -(1.0 + cos_w0) / a0,
-            b2: ((1.0 + cos_w0) * 0.5) / a0,
-            a1: (-2.0 * cos_w0) / a0,
-            a2: (1.0 - alpha) / a0,
-            z1: 0.0,
-            z2: 0.0,
-        }
-    }
-
-    #[inline]
-    fn process(&mut self, x: f64) -> f64 {
-        let y = self.b0 * x + self.z1;
-        self.z1 = self.b1 * x - self.a1 * y + self.z2;
-        self.z2 = self.b2 * x - self.a2 * y;
-        y
-    }
-}
-
-/// Apply 2nd-order Butterworth bandpass (2 kHz HP + min(high_hz, 0.45*sr) LP) when Nyquist allows.
+/// Apply DC-detrended 4th-order zero-phase Butterworth bandpass (`sosfiltfilt`, -48 dB/oct effective)
+/// when Nyquist allows, eliminating causal group-delay distortion and stopband leakage.
 fn bandpass_biquad(samples: &[f64], sample_rate: f64, low_hz: f64, high_hz: f64) -> Vec<f64> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+    let detrended: Vec<f64> = samples.iter().map(|&v| v - mean).collect();
     let nyq = 0.5 * sample_rate;
     let use_hp = low_hz < 0.42 * sample_rate;
     let lp_cut = high_hz.min(0.45 * sample_rate);
     let use_lp = lp_cut < 0.48 * sample_rate && (!use_hp || lp_cut > low_hz * 1.15);
 
-    if !use_hp && !use_lp {
-        let mean = samples.iter().sum::<f64>() / samples.len().max(1) as f64;
-        return samples.iter().map(|&v| v - mean).collect();
-    }
-
-    let mut hp = if use_hp {
-        Some(Biquad::highpass(low_hz, sample_rate))
-    } else {
-        None
-    };
-    let mut lp = if use_lp && nyq > low_hz {
-        Some(Biquad::lowpass(lp_cut, sample_rate))
-    } else {
-        None
-    };
-
-    let mut out = Vec::with_capacity(samples.len());
-    for &x in samples {
-        let mut y = x;
-        if let Some(ref mut f) = hp {
-            y = f.process(y);
+    if use_hp && use_lp && nyq > low_hz {
+        if let Ok(sos) = design_butterworth_sos(
+            FilterBand::Bandpass {
+                low_hz,
+                high_hz: lp_cut,
+            },
+            sample_rate,
+            4,
+        ) {
+            return sosfiltfilt(&sos, &detrended);
         }
-        if let Some(ref mut f) = lp {
-            y = f.process(y);
+    } else if use_hp {
+        if let Ok(sos) = design_butterworth_sos(
+            FilterBand::Highpass { cutoff_hz: low_hz },
+            sample_rate,
+            4,
+        ) {
+            return sosfiltfilt(&sos, &detrended);
         }
-        out.push(y);
+    } else if use_lp {
+        if let Ok(sos) = design_butterworth_sos(
+            FilterBand::Lowpass { cutoff_hz: lp_cut },
+            sample_rate,
+            4,
+        ) {
+            return sosfiltfilt(&sos, &detrended);
+        }
     }
-    out
+    detrended
 }
 
-/// Apply 2nd-order Butterworth highpass at `cutoff_hz`.
+/// Apply DC-detrended 4th-order zero-phase Butterworth highpass (`sosfiltfilt`) at `cutoff_hz`.
 fn highpass_biquad(samples: &[f64], sample_rate: f64, cutoff_hz: f64) -> Vec<f64> {
-    if cutoff_hz >= 0.45 * sample_rate {
-        let mean = samples.iter().sum::<f64>() / samples.len().max(1) as f64;
-        return samples.iter().map(|&v| v - mean).collect();
+    if samples.is_empty() {
+        return Vec::new();
     }
-    let mut hp = Biquad::highpass(cutoff_hz, sample_rate);
-    samples.iter().map(|&x| hp.process(x)).collect()
+    let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+    let detrended: Vec<f64> = samples.iter().map(|&v| v - mean).collect();
+    if cutoff_hz >= 0.45 * sample_rate {
+        return detrended;
+    }
+    if let Ok(sos) = design_butterworth_sos(
+        FilterBand::Highpass { cutoff_hz },
+        sample_rate,
+        4,
+    ) {
+        return sosfiltfilt(&sos, &detrended);
+    }
+    detrended
 }
 
 /// Compute time-domain excess kurtosis `kappa = (mu_4 / mu_2^2) - 3.0` (Gaussian = 0.0).
@@ -243,8 +208,19 @@ pub fn detect_and_mask_impulses(
             snaps_per_min: 0.0,
             precursor_doublets_detected: 0,
             preserved_nbhf_clicks: 0,
+            nyquist_warning: None,
         };
     }
+
+    let nyquist_warning = if sample_rate < 100_000.0 {
+        Some(format!(
+            "Sample rate {:.0} Hz (Nyquist {:.1} kHz) is below 50 kHz; ultrasonic cavitation tail above Nyquist is unobserved.",
+            sample_rate,
+            sample_rate * 0.5 / 1000.0
+        ))
+    } else {
+        None
+    };
 
     let n = samples.len();
     let dur_sec = (n as f64 / sample_rate).max(1e-6);
@@ -472,6 +448,7 @@ pub fn detect_and_mask_impulses(
         snaps_per_min,
         precursor_doublets_detected,
         preserved_nbhf_clicks,
+        nyquist_warning,
     }
 }
 
@@ -638,14 +615,16 @@ mod tests {
             })
             .collect();
 
-        // Inject 20 sharp tropical snapping-shrimp pops across the 1-second clip
+        // Inject 20 broadband tropical snapping-shrimp cavitation snaps (2–20 kHz, Au & Banks 1998)
         let n_pops = 20usize;
         for k in 0..n_pops {
             let center = 1500 + k * 2200;
-            for d in -4isize..=4 {
+            for d in -10isize..=10 {
                 let idx = (center as isize + d) as usize;
-                let env = (-0.5 * (d as f64 / 1.2).powi(2)).exp();
-                sig[idx] += 8.0 * env * if d % 2 == 0 { 1.0 } else { -1.0 };
+                let dt = d as f64 / fs;
+                let env = (-0.5 * (dt / 55e-6).powi(2)).exp();
+                sig[idx] += 6.0 * env * (2.0 * PI * 5_500.0 * dt).cos()
+                    + 3.0 * env * (2.0 * PI * 16_000.0 * dt).cos();
             }
         }
 

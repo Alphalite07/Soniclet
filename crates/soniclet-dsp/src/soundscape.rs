@@ -110,15 +110,29 @@ pub fn compute_hybrid_millidecades(freqs_hz: &[f64], psd_db: &[f64]) -> Vec<Hybr
     }
     let mut edges: Vec<(f64, f64, f64)> = Vec::new();
 
-    // Linear 1 Hz bands up to 435 Hz (or Nyquist)
-    let lin_top = f_max.min(435.0).floor() as usize;
+    // Linear 1 Hz bands up to 434 Hz ([hz - 0.5, hz + 0.5]), exact non-overlapping bridge band
+    // [434.5, 10^(2638.5/1000)] (~435.011 Hz), then logarithmic millidecade bands m >= 2639
+    // (Martin et al. 2021 / PyPAM exact non-overlapping seam).
+    let first_log_m: i32 = 2639; // 10^(2638.5/1000) = 435.011 Hz
+    let seam_edge_hz = 10.0_f64.powf((first_log_m as f64 - 0.5) / 1000.0);
+    let lin_top = f_max.min(434.0).floor() as usize;
     for hz in 1..=lin_top {
-        edges.push((hz as f64, (hz as f64 - 0.5).max(0.0), hz as f64 + 0.5));
+        let lo = (hz as f64 - 0.5).max(0.0);
+        let hi = (hz as f64 + 0.5).min(f_max);
+        if hi > lo {
+            edges.push((hz as f64, lo, hi));
+        }
+    }
+    if f_max > 434.5 {
+        let bridge_hi = seam_edge_hz.min(f_max);
+        if bridge_hi > 434.5 {
+            edges.push((0.5 * (434.5 + bridge_hi), 434.5, bridge_hi));
+        }
     }
 
-    // Logarithmic millidecade bands above 435 Hz
-    if f_max > 435.0 {
-        let mut m = (435.0_f64.log10() * 1000.0).ceil() as i32;
+    // Logarithmic millidecade bands above seam_edge_hz
+    if f_max > seam_edge_hz {
+        let mut m = first_log_m;
         loop {
             let fc = 10.0_f64.powf(m as f64 / 1000.0);
             let flo = 10.0_f64.powf((m as f64 - 0.5) / 1000.0);
@@ -138,7 +152,7 @@ pub fn compute_hybrid_millidecades(freqs_hz: &[f64], psd_db: &[f64]) -> Vec<Hybr
         let mut k = k0;
         while k < freqs_hz.len() {
             let b_lo = (freqs_hz[k] - 0.5 * df).max(0.0);
-            let b_hi = freqs_hz[k] + 0.5 * df;
+            let b_hi = (freqs_hz[k] + 0.5 * df).min(f_max);
             if b_lo >= high_hz {
                 break;
             }
@@ -293,5 +307,26 @@ mod soundscape_tests {
         assert!(text.contains("file_A.wav"));
         assert!(text.contains("file_B.wav"));
         let _ = std::fs::remove_file(&csv_path);
+
+        // Verify exact non-overlapping 435 Hz seam power conservation (< 0.01 dB error)
+        let freqs: Vec<f64> = (0..=2000).map(|f| f as f64).collect();
+        let flat = vec![0.0_f64; freqs.len()];
+        let hms_flat = compute_hybrid_millidecades(&freqs, &flat);
+        for w in hms_flat.windows(2) {
+            assert!(
+                (w[0].high_hz - w[1].low_hz).abs() < 1e-9,
+                "HMS seam gap/overlap between {:.6} and {:.6}",
+                w[0].high_hz,
+                w[1].low_hz
+            );
+        }
+        let seam: Vec<&HybridMillidecadeBin> = hms_flat
+            .iter()
+            .filter(|b| b.low_hz < 437.0 && b.high_hz > 434.0)
+            .collect();
+        let p_sum: f64 = seam.iter().map(|b| 10.0_f64.powf(b.level_db / 10.0)).sum();
+        let span = seam.last().unwrap().high_hz - seam.first().unwrap().low_hz;
+        let err_db = (10.0 * (p_sum / span).log10()).abs();
+        assert!(err_db < 0.01, "HMS 435 Hz seam excess error too large: {err_db:.5} dB");
     }
 }

@@ -13,7 +13,7 @@ pub const FEATURE_NAMES: [&str; 50] = [
     "freq_min_hz",
     "freq_max_hz",
     "freq_mean_hz",
-    "freq_median_hz",
+    "freq_coeff_var",
     "freq_std_hz",
     "freq_q1_hz",
     "freq_q2_hz",
@@ -250,7 +250,7 @@ pub fn extract_rocca_50_features(contour: &WhistleContour) -> RoccaFeatures {
     vals[2] = f_min;
     vals[3] = f_max;
     vals[4] = f_mean;
-    vals[5] = q2;
+    vals[5] = safe_div(f_std, f_mean);
     vals[6] = f_std;
     vals[7] = q1;
     vals[8] = q2;
@@ -295,6 +295,12 @@ pub fn extract_rocca_50_features(contour: &WhistleContour) -> RoccaFeatures {
     vals[47] = (step_down_dur / dur).clamp(0.0, 1.0);
     vals[48] = ((pts[min_idx].0 - t0) / dur).clamp(0.0, 1.0);
     vals[49] = ((pts[max_idx].0 - t0) / dur).clamp(0.0, 1.0);
+
+    for v in &mut vals {
+        if !v.is_finite() {
+            *v = 0.0;
+        }
+    }
 
     RoccaFeatures { values: vals }
 }
@@ -610,7 +616,9 @@ fn eval_tree<'a>(node: &'a DecisionNode, x: &[f64; 50]) -> &'a [f64] {
             left,
             right,
         } => {
-            if x[*feature_idx] <= *threshold {
+            let v = x[*feature_idx];
+            let safe_v = if v.is_finite() { v } else { 0.0 };
+            if safe_v <= *threshold {
                 eval_tree(left, x)
             } else {
                 eval_tree(right, x)

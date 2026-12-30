@@ -43,7 +43,9 @@ type NodeKindKey =
   | 'AudioInput'
   | 'Decimator'
   | 'BandpassFilter'
+  | 'ZeroPhaseFftFilter'
   | 'Spectrogram'
+  | 'MelSpectrogram'
   | 'LtsaBuilder'
   | 'ShrimpVeto'
   | 'SpectralDenoise'
@@ -76,7 +78,9 @@ const NODE_CATALOG: NodeCatalogEntry[] = [
   { kindKey: 'AudioInput', label: 'Audio Input', category: 'Input', defaultParams: {} },
   { kindKey: 'Decimator', label: 'Decimator', category: 'DSP', defaultParams: { factor: 4 } },
   { kindKey: 'BandpassFilter', label: 'Bandpass Filter', category: 'DSP', defaultParams: { low_hz: 1500, high_hz: 20000, order: 4 } },
+  { kindKey: 'ZeroPhaseFftFilter', label: 'Zero-Phase FFT Filter', category: 'DSP', defaultParams: { low_hz: 1000, high_hz: 20000, stopband_db: 60 } },
   { kindKey: 'Spectrogram', label: 'Spectrogram (STFT)', category: 'DSP', defaultParams: { nfft: 1024, overlap_pct: 50 } },
+  { kindKey: 'MelSpectrogram', label: 'Mel / PCEN Spectrogram', category: 'DSP', defaultParams: { n_mels: 64, f_min_hz: 50, f_max_hz: 20000, use_pcen: true } },
   { kindKey: 'LtsaBuilder', label: 'LTSA Builder', category: 'DSP', defaultParams: { tave_sec: 1.0, nfft: 1024 } },
   { kindKey: 'ShrimpVeto', label: 'Snapping-Shrimp Veto', category: 'Veto', defaultParams: { mad_multiplier: 6.5, attenuation_db: 24.0 } },
   { kindKey: 'SpectralDenoise', label: 'Wiener Spectral Denoise', category: 'DSP', defaultParams: { nfft: 1024, oversubtraction: 1.5 } },

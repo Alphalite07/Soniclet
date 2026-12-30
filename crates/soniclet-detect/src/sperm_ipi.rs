@@ -12,25 +12,55 @@ use soniclet_dsp::{compute_power_cepstrum, compute_welch_psd, SpectrogramConfig,
 /// Result of Sperm Whale cepstral IPI & acoustic body-length estimation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpermIpiResult {
-    /// Estimated Inter-Pulse Interval in milliseconds (typically `2.0..=9.0` ms).
+    /// Estimated Inter-Pulse Interval in milliseconds (`[1.5, 10.0]` ms, covering calves through adult bulls).
     pub ipi_ms: f64,
     /// Estimated whale body length in meters (`L = 1.258 * ipi_ms + 5.736`, Growcott et al. 2011).
     pub body_length_m: f64,
+    /// Alternative Gordon (1991) quadratic body-length estimate (`4.833 + 1.453*IPI - 0.001*IPI^2`).
+    #[serde(default)]
+    pub gordon_body_length_m: f64,
     /// Peak-to-background prominence confidence in `[0.0, 1.0]`.
     pub confidence: f64,
+    /// Cross-click peak consistency score in `[0.0, 1.0]` (fraction of clicks exhibiting a stable peak at `ipi_ms`).
+    #[serde(default)]
+    pub consistency_score: f64,
     /// Number of clicks averaged into the ensemble cepstrum.
     pub click_count: usize,
-    /// Quefrency axis in milliseconds over the biological search window `[2.0, 9.0] ms`.
+    /// Quefrency axis in milliseconds over the biological search window `[1.5, 10.0] ms`.
     pub cepstrum_quefrency_ms: Vec<f64>,
     /// Ensemble-averaged power cepstrum values over `cepstrum_quefrency_ms`.
     pub cepstrum_values: Vec<f64>,
 }
 
+/// Apply a gentle Tukey (cosine-tapered) window (`alpha = 0.2`) so early `p0` pulses are preserved
+/// while edge discontinuities do not inject spurious cepstral ripples.
+fn tukey_window(x: &[f64], alpha: f64) -> Vec<f64> {
+    let n = x.len();
+    if n <= 2 {
+        return x.to_vec();
+    }
+    let edge = ((alpha * (n - 1) as f64) * 0.5).floor() as usize;
+    let mut out = Vec::with_capacity(n);
+    for (i, &v) in x.iter().enumerate() {
+        let w = if edge > 0 && i < edge {
+            0.5 * (1.0 - (std::f64::consts::PI * i as f64 / edge as f64).cos())
+        } else if edge > 0 && i >= n - edge {
+            let k = n - 1 - i;
+            0.5 * (1.0 - (std::f64::consts::PI * k as f64 / edge as f64).cos())
+        } else {
+            1.0
+        };
+        out.push(v * w);
+    }
+    out
+}
+
 /// Estimate Sperm Whale Inter-Pulse Interval (IPI) and body length from a collection of click waveforms.
 ///
-/// Computes the power cepstrum `IFFT(ln(|FFT(x)|^2 + eps))` per click, averages across clicks,
-/// locates the peak in `[2.0, 9.0] ms` with parabolic sub-sample refinement, and computes
-/// `L = 1.258 * ipi_ms + 5.736` (Growcott et al. 2011).
+/// Computes Tukey-windowed power cepstra `IFFT(ln(|FFT(x)|^2 + eps))` per click, combines ensemble
+/// averaging with cross-click peak consistency weighting and `2*q` harmonic support to reject
+/// drifting surface-reflection echoes, locates the peak in `[1.5, 10.0] ms` with parabolic
+/// sub-sample refinement, and computes both Growcott (2011) and Gordon (1991) body lengths.
 pub fn estimate_sperm_whale_ipi(clicks: &[Vec<f64>], sr: f64) -> Option<SpermIpiResult> {
     if clicks.is_empty() || !sr.is_finite() || sr < 4_000.0 {
         return None;
@@ -122,29 +152,75 @@ pub fn estimate_sperm_whale_ipi(clicks: &[Vec<f64>], sr: f64) -> Option<SpermIpi
         .clamp(256, 32_768);
 
     let half_len = nfft / 2 + 1;
+    let q_min = ((0.0015 * sr).floor() as usize).clamp(1, half_len.saturating_sub(2));
+    let q_max = ((0.010 * sr).ceil() as usize).clamp(q_min + 1, half_len - 1);
+
+    let mut per_click_ceps: Vec<Vec<f64>> = Vec::with_capacity(valid_clicks.len());
     let mut avg_cep = vec![0.0_f64; half_len];
     for clk in &valid_clicks {
-        let cep = compute_power_cepstrum(clk, nfft);
+        let win_clk = tukey_window(clk, 0.2);
+        let cep = compute_power_cepstrum(&win_clk, nfft);
         for (dst, &src) in avg_cep.iter_mut().zip(cep.iter()) {
             *dst += src;
         }
+        per_click_ceps.push(cep);
     }
     let inv_n = 1.0 / valid_clicks.len() as f64;
     for v in &mut avg_cep {
         *v *= inv_n;
     }
 
-    let q_min = ((0.002 * sr).floor() as usize).clamp(1, half_len.saturating_sub(2));
-    let q_max = ((0.009 * sr).ceil() as usize).clamp(q_min + 1, half_len - 1);
+    // Per-click robust noise floor (median + MAD in [q_min..=q_max]) for cross-click consistency
+    let mut click_stats: Vec<(f64, f64)> = Vec::with_capacity(per_click_ceps.len());
+    for cep in &per_click_ceps {
+        let mut s = cep[q_min..=q_max].to_vec();
+        s.sort_by(|a, b| a.total_cmp(b));
+        let med = s[s.len() / 2];
+        let mut adev: Vec<f64> = s.iter().map(|&v| (v - med).abs()).collect();
+        adev.sort_by(|a, b| a.total_cmp(b));
+        let mad = (adev[adev.len() / 2] * 1.4826).max(1e-9);
+        click_stats.push((med, mad));
+    }
 
-    let slice = &avg_cep[q_min..=q_max];
-    let (rel_best, &peak_val) = slice
+    let tol_bins = ((0.00025 * sr).round() as usize).max(1);
+    let band_len = q_max - q_min + 1;
+    let mut consistency = vec![0.0_f64; band_len];
+    let mut score = vec![f64::NEG_INFINITY; band_len];
+
+    for rel in 0..band_len {
+        let q = q_min + rel;
+        let lo = q.saturating_sub(tol_bins).max(q_min);
+        let hi = (q + tol_bins).min(q_max);
+        let mut support = 0usize;
+        for (cep, &(med, mad)) in per_click_ceps.iter().zip(click_stats.iter()) {
+            let local_max = cep[lo..=hi]
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            if (local_max - med) / mad >= 1.8 {
+                support += 1;
+            }
+        }
+        let cons = support as f64 * inv_n;
+        consistency[rel] = cons;
+        let harm_2q = if 2 * q < half_len {
+            avg_cep[2 * q].max(0.0)
+        } else {
+            0.0
+        };
+        let base_val = avg_cep[q];
+        score[rel] = base_val * (0.25 + 0.75 * cons) + 0.20 * harm_2q * cons;
+    }
+
+    let (rel_best, _) = score
         .iter()
         .enumerate()
         .max_by(|a, b| a.1.total_cmp(b.1))?;
     let best_q = q_min + rel_best;
+    let peak_val = avg_cep[best_q];
+    let consistency_score = consistency[rel_best];
 
-    // Parabolic sub-sample interpolation around peak quefrency bin
+    // Parabolic sub-sample interpolation around peak quefrency bin in ensemble cepstrum
     let sub_offset = if best_q > q_min && best_q < q_max {
         let y_l = avg_cep[best_q - 1];
         let y_c = avg_cep[best_q];
@@ -161,8 +237,10 @@ pub fn estimate_sperm_whale_ipi(clicks: &[Vec<f64>], sr: f64) -> Option<SpermIpi
 
     let ipi_ms = ((best_q as f64 + sub_offset) / sr) * 1000.0;
     let body_length_m = 1.258 * ipi_ms + 5.736;
+    let gordon_body_length_m = 4.833 + 1.453 * ipi_ms - 0.001 * ipi_ms * ipi_ms;
 
     // Compute peak prominence above median/MAD of search band as confidence
+    let slice = &avg_cep[q_min..=q_max];
     let mut sorted = slice.to_vec();
     sorted.sort_by(|a, b| a.total_cmp(b));
     let med = sorted[sorted.len() / 2];
@@ -182,7 +260,9 @@ pub fn estimate_sperm_whale_ipi(clicks: &[Vec<f64>], sr: f64) -> Option<SpermIpi
     Some(SpermIpiResult {
         ipi_ms,
         body_length_m,
+        gordon_body_length_m,
         confidence,
+        consistency_score,
         click_count: valid_clicks.len(),
         cepstrum_quefrency_ms,
         cepstrum_values: slice.to_vec(),

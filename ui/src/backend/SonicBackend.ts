@@ -7,16 +7,20 @@ import type {
   CalibrationState,
   ClearCacheResult,
   ClickQaItem,
+  DetectionMicroscopeBundle,
   DetectorHit,
   DetectorRunOutput,
+  DetectorTelemetryBundle,
   DspParams,
   FlowchartRunOutput,
+  GroundTruthEvent,
   HpssMode,
   HubTabId,
   LiveFrameData,
   Localize3dTdoaResult,
   Localization2DInfo,
   MultipathRangeResult,
+  OfflineReclassifyResult,
   PgdfImportResult,
   PitchContourResult,
   PresenceBoutsResult,
@@ -34,6 +38,8 @@ import type {
   SpermIpiInfo,
   StorageStats,
   SubModeId,
+  SyntheticProofLoadResult,
+  SyntheticSceneMeta,
   ThemeId,
   TmaObservation,
   TmaResult,
@@ -245,6 +251,7 @@ interface RustDetectorRunResponse {
   density_histogram?: number[];
   total_detections_found?: number;
   downsampled_for_display?: boolean;
+  telemetry?: DetectorTelemetryBundle | null;
 }
 
 interface RustSoundscapeDielResponse {
@@ -476,6 +483,18 @@ interface WasmEngineHandle {
   get_telemetry: () => string;
   set_memory_budget: (budget_mb: number) => string;
   clear_caches?: () => string;
+  inspect_detection_microscope?: (
+    channel: number | undefined,
+    start_sec: number,
+    end_sec: number,
+    low_hz: number,
+    high_hz: number,
+    label: string,
+    detector: string,
+    snr_db: number,
+  ) => string;
+  load_synthetic_proof_scene?: (scene_id: string, snr_db: number) => string;
+  reclassify_clicks_offline?: (mode: string, params_json?: string | null) => string;
   get_playback_pcm_chunk?: (
     channel: number,
     start_sec: number,
@@ -1002,7 +1021,7 @@ export class SonicBackend {
     tStart: number,
     tEnd: number,
     params: DspParams,
-    mode: 'stft' | 'wavelet' | 'cepstrogram' | 'ltsa' | 'mel' | 'pcen' = 'stft',
+    mode: 'stft' | 'wavelet' | 'cepstrogram' | 'ltsa' | 'mel' | 'pcen' | 'wmd_denoised' = 'stft',
     interactive = false,
   ): Promise<SpectrogramTile> {
     if (typeof window !== 'undefined') {
@@ -1642,6 +1661,7 @@ export class SonicBackend {
         densityHistogram: resp.density_histogram,
         totalDetectionsFound: resp.total_detections_found,
         downsampledForDisplay: resp.downsampled_for_display,
+        telemetry: resp.telemetry ?? null,
       };
     } catch (err) {
       throw this.reportError('Detector', err);
@@ -3129,6 +3149,114 @@ export class SonicBackend {
       };
     } catch (err) {
       throw this.reportError('ImportPGDF', err);
+    }
+  }
+
+  public async inspectDetectionMicroscope(
+    channel: number,
+    startSec: number,
+    endSec: number,
+    lowHz: number,
+    highHz: number,
+    label: string,
+    detector: string,
+    snrDb: number,
+  ): Promise<DetectionMicroscopeBundle> {
+    try {
+      await this.init();
+      const raw = this.isTauri
+        ? await this.invokeTauri<string>('inspect_detection_microscope', {
+            channel,
+            startSec,
+            endSec,
+            lowHz,
+            highHz,
+            label,
+            detector,
+            snrDb,
+          })
+        : (() => {
+            const w = this.requireWasm();
+            if (!w.inspect_detection_microscope) {
+              throw new Error('inspect_detection_microscope not available in this WASM build');
+            }
+            return w.inspect_detection_microscope(
+              channel,
+              startSec,
+              endSec,
+              lowHz,
+              highHz,
+              label,
+              detector,
+              snrDb,
+            );
+          })();
+      return JSON.parse(raw) as DetectionMicroscopeBundle;
+    } catch (err) {
+      throw this.reportError('DetectionMicroscope', err);
+    }
+  }
+
+  public async loadSyntheticProofScene(
+    sceneId: string,
+    snrDb: number,
+  ): Promise<SyntheticProofLoadResult> {
+    this.stopPlayback();
+    try {
+      await this.init();
+      const raw = this.isTauri
+        ? await this.invokeTauri<string>('load_synthetic_proof_scene', {
+            sceneId,
+            snrDb,
+          })
+        : (() => {
+            const w = this.requireWasm();
+            if (!w.load_synthetic_proof_scene) {
+              throw new Error('load_synthetic_proof_scene not available in this WASM build');
+            }
+            return w.load_synthetic_proof_scene(sceneId, snrDb);
+          })();
+      const parsed = JSON.parse(raw) as {
+        summary: RustAudioSessionInfo;
+        scene: SyntheticSceneMeta;
+        ground_truth: GroundTruthEvent[];
+      };
+      const summary = this.parseRustSessionInfo(
+        JSON.stringify(parsed.summary),
+        `synthetic://${parsed.scene.id}`,
+      );
+      return {
+        summary,
+        scene: parsed.scene,
+        ground_truth: parsed.ground_truth ?? [],
+      };
+    } catch (err) {
+      throw this.reportError('LoadSyntheticScene', err);
+    }
+  }
+
+  public async reclassifyClicksOffline(
+    mode: 'mht' | 'matched_template',
+    params?: Record<string, unknown>,
+  ): Promise<OfflineReclassifyResult> {
+    try {
+      await this.init();
+      const paramsJson = params ? JSON.stringify(params) : null;
+      const raw = this.isTauri
+        ? await this.invokeTauri<string>('reclassify_clicks_offline', {
+            mode,
+            paramsJson,
+          })
+        : (() => {
+            const w = this.requireWasm();
+            if (!w.reclassify_clicks_offline) {
+              throw new Error('reclassify_clicks_offline not available in this WASM build');
+            }
+            return w.reclassify_clicks_offline(mode, paramsJson);
+          })();
+      return JSON.parse(raw) as OfflineReclassifyResult;
+    } catch (err) {
+      throw this.reportError('ReclassifyClicksOffline', err);
     }
   }
 

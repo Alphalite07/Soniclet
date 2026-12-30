@@ -561,10 +561,12 @@ fn check_9_rocca_veto_fish_and_denoise() -> SelfTestCheckResult {
     let n_pops = 16usize;
     for k in 0..n_pops {
         let center = 800 + k * 1400;
-        for d in -4isize..=4 {
+        for d in -10isize..=10 {
             let idx = (center as isize + d) as usize;
-            let env = (-0.5 * (d as f64 / 1.2).powi(2)).exp();
-            shrimp_sig[idx] += 8.0 * env * if d % 2 == 0 { 1.0 } else { -1.0 };
+            let dt = d as f64 / fs_shrimp;
+            let env = (-0.5 * (dt / 55e-6).powi(2)).exp();
+            shrimp_sig[idx] += 6.0 * env * (2.0 * PI * 5_500.0 * dt).cos()
+                + 3.0 * env * (2.0 * PI * 16_000.0 * dt).cos();
         }
     }
     let veto = detect_and_mask_impulses(&shrimp_sig, fs_shrimp, &VetoConfig::default());

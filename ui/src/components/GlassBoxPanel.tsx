@@ -1,0 +1,1078 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Camera,
+  FlaskConical,
+  Loader2,
+  Microscope,
+  RotateCcw,
+  SplitSquareHorizontal,
+  Trash2,
+} from 'lucide-react';
+import { sonicBackend } from '../backend/SonicBackend';
+import type {
+  AudioSummary,
+  DetectorHit,
+  DetectorTelemetryBundle,
+  DspParams,
+  GroundTruthEvent,
+  ProgressEventPayload,
+  SelectionRow,
+  SpectrogramTile,
+  SyntheticSceneMeta,
+  WaveformData,
+  WorkspaceTool,
+} from '../types/soniclet';
+import type { MicroscopeTarget } from './DetectionMicroscopeModal';
+import { SpectrogramCanvas } from './SpectrogramCanvas';
+import { WaveformStrip } from './WaveformStrip';
+
+const SYNTHETIC_SCENES: { id: string; label: string; defaultDet: string }[] = [
+  { id: 'dolphin_whistles_harmonics', label: 'Crossing Whistles + Harmonics', defaultDet: 'whistle' },
+  { id: 'baleen_sweep_shipping', label: 'Baleen 8 s Long Call + Shipping', defaultDet: 'bled' },
+  { id: 'coastal_reef_shrimp_dolphin', label: '96 kHz Coastal Reef Shrimp + Dolphins', defaultDet: 'spice' },
+  { id: 'sperm_whale_ipi_echoes', label: 'Sperm Whale IPI + Surface Echoes', defaultDet: 'sperm_ipi' },
+  { id: 'multi_hydrophone_moving_whale', label: 'Multi-Hydrophone 3D Array + Moving Whale', defaultDet: 'bearing' },
+  { id: 'calibrated_spectral', label: 'Calibrated Spectral & Filter Reference', defaultDet: 'bled' },
+];
+
+type SplitCurtainMode = 'off' | 'wmd_denoised' | 'pcen';
+type PhysicsTrackMode = 'ici' | 'peak_freq' | 'bearing' | 'snr';
+
+interface DiffMetrics {
+  tp: number;
+  fp: number;
+  fn: number;
+  precision: number;
+  recall: number;
+  f1: number;
+  meanIoU: number;
+  timingRmseMs: number;
+  statusByHitId: Record<string, 'tp' | 'fp'>;
+  matchedGtIndices: Set<number>;
+}
+
+function computeEventDiff(
+  hits: DetectorHit[],
+  refEvents: GroundTruthEvent[],
+): DiffMetrics | null {
+  if (refEvents.length === 0) return null;
+  const statusByHitId: Record<string, 'tp' | 'fp'> = {};
+  const matchedGtIndices = new Set<number>();
+  let iouSum = 0;
+  let sqErrMsSum = 0;
+  let tp = 0;
+
+  for (let i = 0; i < hits.length; i++) {
+    const h = hits[i];
+    const hMid = (h.tStart + h.tEnd) * 0.5;
+    let bestIdx = -1;
+    let bestScore = -1;
+    let bestIoU = 0;
+    let bestErrMs = 0;
+
+    for (let g = 0; g < refEvents.length; g++) {
+      if (matchedGtIndices.has(g)) continue;
+      const gt = refEvents[g];
+      const inter = Math.max(0, Math.min(h.tEnd, gt.end_sec) - Math.max(h.tStart, gt.start_sec));
+      const union = Math.max(1e-6, Math.max(h.tEnd, gt.end_sec) - Math.min(h.tStart, gt.start_sec));
+      const iou = inter / union;
+      const gtMid = (gt.start_sec + gt.end_sec) * 0.5;
+      const dtMs = Math.abs(hMid - gtMid) * 1000;
+      const gtDurMs = Math.max(5, (gt.end_sec - gt.start_sec) * 1000);
+      const tolMs = Math.max(120, gtDurMs * 0.75);
+      if (iou > 0.05 || dtMs <= tolMs) {
+        const score = iou + (1 - Math.min(1, dtMs / tolMs)) * 0.25;
+        if (score > bestScore) {
+          bestScore = score;
+          bestIdx = g;
+          bestIoU = iou;
+          bestErrMs = Math.abs((gt.onset_sec ?? gt.start_sec) - h.tStart) * 1000;
+        }
+      }
+    }
+
+    if (bestIdx >= 0) {
+      matchedGtIndices.add(bestIdx);
+      statusByHitId[h.id] = 'tp';
+      tp++;
+      iouSum += bestIoU;
+      sqErrMsSum += bestErrMs * bestErrMs;
+    } else {
+      statusByHitId[h.id] = 'fp';
+    }
+  }
+
+  const fp = hits.length - tp;
+  const fn = refEvents.length - tp;
+  const precision = tp + fp > 0 ? tp / (tp + fp) : 0;
+  const recall = tp + fn > 0 ? tp / (tp + fn) : 0;
+  const f1 = precision + recall > 0 ? (2 * precision * recall) / (precision + recall) : 0;
+  const meanIoU = tp > 0 ? iouSum / tp : 0;
+  const timingRmseMs = tp > 0 ? Math.sqrt(sqErrMsSum / tp) : 0;
+
+  return {
+    tp,
+    fp,
+    fn,
+    precision,
+    recall,
+    f1,
+    meanIoU,
+    timingRmseMs,
+    statusByHitId,
+    matchedGtIndices,
+  };
+}
+
+interface GlassBoxPanelProps {
+  summary: AudioSummary;
+  tile: SpectrogramTile | null;
+  ltsaTile: SpectrogramTile | null;
+  waveform: WaveformData | null;
+  params: DspParams;
+  channel: number;
+  viewStartSec: number;
+  viewEndSec: number;
+  freqMinHz: number;
+  freqMaxHz: number;
+  activeTool: WorkspaceTool;
+  playheadSec: number;
+  selections: SelectionRow[];
+  selectedRowId: string | null;
+  hits: DetectorHit[];
+  telemetry: DetectorTelemetryBundle | null;
+  groundTruth: GroundTruthEvent[];
+  syntheticSceneMeta: SyntheticSceneMeta | null;
+  densityHistogram?: number[];
+  globalWaveformPeak?: number;
+  showOverlays: boolean;
+  activeProgress: ProgressEventPayload | null;
+  onChangeParams: (patch: Partial<DspParams>) => void;
+  onChangeViewRange: (start: number, end: number) => void;
+  onChangeFreqRange: (fMin: number, fMax: number) => void;
+  onAutoDb: () => void;
+  onScrubbingChange?: (scrubbing: boolean) => void;
+  onSeek: (sec: number) => void;
+  onAddSelection: (sel: Omit<SelectionRow, 'id'>) => void;
+  onSelectSelection: (id: string) => void;
+  onTriageSelection: (id: string, status: 'accepted' | 'rejected') => void;
+  onDeleteSelection: (id: string) => void;
+  onPlaySelection: (sel: SelectionRow) => void;
+  onPlaySelectionLoop?: (sel: SelectionRow) => void;
+  onInspectDetection: (target: MicroscopeTarget) => void;
+  onLoadSyntheticScene: (sceneId: string, snrDb: number) => Promise<void>;
+  onClearGroundTruth: () => void;
+  onRunDetectorQuick: (detectorId?: string, snrOverride?: number) => void;
+}
+
+export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
+  summary,
+  tile,
+  ltsaTile,
+  waveform,
+  params,
+  channel,
+  viewStartSec,
+  viewEndSec,
+  freqMinHz,
+  freqMaxHz,
+  activeTool,
+  playheadSec,
+  selections,
+  selectedRowId,
+  hits,
+  telemetry,
+  groundTruth,
+  syntheticSceneMeta,
+  densityHistogram,
+  globalWaveformPeak,
+  showOverlays,
+  activeProgress,
+  onChangeParams,
+  onChangeViewRange,
+  onChangeFreqRange,
+  onAutoDb,
+  onScrubbingChange,
+  onSeek,
+  onAddSelection,
+  onSelectSelection,
+  onTriageSelection,
+  onDeleteSelection,
+  onPlaySelection,
+  onPlaySelectionLoop,
+  onInspectDetection,
+  onLoadSyntheticScene,
+  onClearGroundTruth,
+  onRunDetectorQuick,
+}) => {
+  const [sceneId, setSceneId] = useState(SYNTHETIC_SCENES[0].id);
+  const [sceneSnrDb, setSceneSnrDb] = useState(12);
+  const [sceneBusy, setSceneBusy] = useState(false);
+
+  // GPU Split Curtain state (0 IPC & 0 texImage2D during drag!)
+  const [splitMode, setSplitMode] = useState<SplitCurtainMode>('off');
+  const [splitX, setSplitX] = useState(0.5);
+  const [altTile, setAltTile] = useState<SpectrogramTile | null>(null);
+  const [altBusy, setAltBusy] = useState(false);
+  const altCacheKeyRef = useRef<string | null>(null);
+  const dspRef = useRef(params);
+  dspRef.current = params;
+
+  // Reference A snapshot for Visual Diff when no synthetic GT is active
+  const [snapshotRefEvents, setSnapshotRefEvents] = useState<GroundTruthEvent[]>([]);
+
+  // Track 3: Interactive draggable threshold offset (0 Rust IPCs during drag!)
+  const [thresholdOffset, setThresholdOffset] = useState(0);
+  const [draggingThresh, setDraggingThresh] = useState(false);
+  const decisionCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const decisionBoundsRef = useRef<{ padT: number; ph: number; yMin: number; yMax: number; baseThresh: number }>({
+    padT: 12,
+    ph: 80,
+    yMin: 0,
+    yMax: 20,
+    baseThresh: 6,
+  });
+
+  // Track 4: Switchable Acoustic Physics Strip
+  const [physicsMode, setPhysicsMode] = useState<PhysicsTrackMode>('ici');
+  const physicsCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const physicsPointsRef = useRef<Array<{ xPx: number; yPx: number; hit: DetectorHit }>>([]);
+
+  // Reset threshold offset when new telemetry arrives
+  useEffect(() => {
+    setThresholdOffset(0);
+  }, [telemetry]);
+
+  // Clear Reference A snapshot when recording changes
+  useEffect(() => {
+    setSnapshotRefEvents([]);
+    setAltTile(null);
+    altCacheKeyRef.current = null;
+  }, [summary.id]);
+
+  // Fetch alternate tile ONLY when splitMode != 'off' and underlying tile window or DSP params change
+  const altComputeKey = useMemo(
+    () =>
+      [
+        summary.id,
+        channel,
+        splitMode,
+        tile?.tStart.toFixed(4) ?? '0',
+        tile?.tEnd.toFixed(4) ?? '0',
+        params.nfft,
+        params.winLen,
+        params.overlapPct,
+        params.windowType,
+      ].join('|'),
+    [
+      summary.id,
+      channel,
+      splitMode,
+      tile?.tStart,
+      tile?.tEnd,
+      params.nfft,
+      params.winLen,
+      params.overlapPct,
+      params.windowType,
+    ],
+  );
+
+  useEffect(() => {
+    if (splitMode === 'off' || !tile) {
+      setAltTile(null);
+      altCacheKeyRef.current = null;
+      return;
+    }
+    if (altCacheKeyRef.current === altComputeKey) return;
+    let cancelled = false;
+    setAltBusy(true);
+    void sonicBackend
+      .computeSpectrogramTile(
+        channel,
+        tile.tStart,
+        tile.tEnd,
+        dspRef.current,
+        splitMode,
+        false,
+      )
+      .then((res) => {
+        if (!cancelled) {
+          altCacheKeyRef.current = altComputeKey;
+          setAltTile(res);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setAltTile(null);
+      })
+      .finally(() => {
+        if (!cancelled) setAltBusy(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [splitMode, tile, channel, altComputeKey]);
+
+  const activeRefEvents = groundTruth.length > 0 ? groundTruth : snapshotRefEvents;
+
+  // Live preview events derived from Track 3 draggable threshold offset (0 IPC!)
+  const effectiveHits = useMemo(() => {
+    if (Math.abs(thresholdOffset) < 1e-3 || !telemetry || telemetry.times_sec.length < 2) {
+      return hits;
+    }
+    const out: DetectorHit[] = [];
+    const n = Math.min(
+      telemetry.times_sec.length,
+      telemetry.decision_curve.length,
+      telemetry.threshold_curve.length,
+    );
+    let inSeg = false;
+    let segStart = 0;
+    let segPeak = -Infinity;
+    const fLo = Math.max(freqMinHz, 20);
+    const fHi = Math.max(fLo + 50, freqMaxHz);
+    for (let i = 0; i < n; i++) {
+      const val = telemetry.decision_curve[i];
+      const thOn = telemetry.threshold_curve[i] + thresholdOffset;
+      const thOff =
+        (telemetry.hysteresis_off_curve[i] ?? telemetry.threshold_curve[i]) + thresholdOffset;
+      const t = telemetry.times_sec[i];
+      if (!inSeg && val >= thOn) {
+        inSeg = true;
+        segStart = t;
+        segPeak = val;
+      } else if (inSeg) {
+        if (val > segPeak) segPeak = val;
+        if (val < thOff || i === n - 1) {
+          const segEnd = t;
+          if (segEnd > segStart + 0.002) {
+            out.push({
+              id: `preview-${out.length}`,
+              detector: `${telemetry.method} (Δ${thresholdOffset >= 0 ? '+' : ''}${thresholdOffset.toFixed(1)})`,
+              label: `${telemetry.method} preview`,
+              tStart: segStart,
+              tEnd: segEnd,
+              fLow: fLo,
+              fHigh: fHi,
+              score: Math.min(1, Math.max(0.1, (segPeak - thOn) / 20 + 0.5)),
+              snrDb: Number(segPeak.toFixed(2)),
+            });
+          }
+          inSeg = false;
+        }
+      }
+    }
+    return out;
+  }, [hits, telemetry, thresholdOffset, freqMinHz, freqMaxHz]);
+
+  const diffMetrics = useMemo(
+    () => computeEventDiff(effectiveHits, activeRefEvents),
+    [effectiveHits, activeRefEvents],
+  );
+
+  // Track 3: Render "Why It Fired" Decision Statistic, Noise Floor, Threshold + Draggable Threshold Line
+  useEffect(() => {
+    const c = decisionCanvasRef.current;
+    if (!c) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.max(200, Math.floor(c.clientWidth * dpr));
+    const h = Math.max(70, Math.floor(c.clientHeight * dpr));
+    if (c.width !== w || c.height !== h) {
+      c.width = w;
+      c.height = h;
+    }
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
+
+    const cs = getComputedStyle(document.documentElement);
+    const bg = cs.getPropertyValue('--bg-app').trim() || '#0b101b';
+    const border = cs.getPropertyValue('--border').trim() || '#243044';
+    const textMuted = cs.getPropertyValue('--text-muted').trim() || '#94a3b8';
+    const colAccent = cs.getPropertyValue('--accent').trim() || '#38bdf8';
+    const colOk = cs.getPropertyValue('--ok').trim() || '#22c55e';
+    const colWarn = cs.getPropertyValue('--warn').trim() || '#f59e0b';
+    const colErr = cs.getPropertyValue('--err').trim() || '#ef4444';
+
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    if (!telemetry || telemetry.times_sec.length === 0 || telemetry.decision_curve.length === 0) {
+      ctx.fillStyle = textMuted;
+      ctx.font = `${Math.round(11 * dpr)}px "Inter", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.fillText(
+        'Run any detector or load a Synthetic Proof Scene to inspect real Rust decision statistics & OS-CFAR noise floor',
+        w * 0.5,
+        h * 0.5 + 4 * dpr,
+      );
+      ctx.textAlign = 'left';
+      return;
+    }
+
+    const padL = 44 * dpr;
+    const padR = 48 * dpr;
+    const padT = 10 * dpr;
+    const padB = 14 * dpr;
+    const pw = Math.max(10, w - padL - padR);
+    const ph = Math.max(10, h - padT - padB);
+    const spanT = Math.max(1e-6, viewEndSec - viewStartSec);
+
+    let yMin = Infinity;
+    let yMax = -Infinity;
+    let baseThreshSum = 0;
+    let baseThreshCnt = 0;
+    const n = telemetry.times_sec.length;
+    for (let i = 0; i < n; i++) {
+      const t = telemetry.times_sec[i];
+      if (t < viewStartSec - spanT * 0.05 || t > viewEndSec + spanT * 0.05) continue;
+      const d = telemetry.decision_curve[i];
+      const nf = telemetry.noise_floor_curve[i];
+      const th = telemetry.threshold_curve[i];
+      if (Number.isFinite(d)) {
+        if (d < yMin) yMin = d;
+        if (d > yMax) yMax = d;
+      }
+      if (Number.isFinite(nf)) {
+        if (nf < yMin) yMin = nf;
+        if (nf > yMax) yMax = nf;
+      }
+      if (Number.isFinite(th)) {
+        const shifted = th + thresholdOffset;
+        if (shifted < yMin) yMin = shifted;
+        if (shifted > yMax) yMax = shifted;
+        baseThreshSum += th;
+        baseThreshCnt++;
+      }
+    }
+    if (!Number.isFinite(yMin) || !Number.isFinite(yMax) || yMax <= yMin) {
+      yMin = 0;
+      yMax = 20;
+    }
+    const padY = Math.max(1.5, (yMax - yMin) * 0.14);
+    yMin -= padY;
+    yMax += padY;
+    const ySpan = Math.max(1e-3, yMax - yMin);
+    const baseThresh = baseThreshCnt > 0 ? baseThreshSum / baseThreshCnt : (yMin + yMax) * 0.5;
+    decisionBoundsRef.current = { padT, ph, yMin, yMax, baseThresh };
+
+    const xOf = (t: number) => padL + ((t - viewStartSec) / spanT) * pw;
+    const yOf = (v: number) => padT + (1 - (v - yMin) / ySpan) * ph;
+
+    // Frame border
+    ctx.strokeStyle = border;
+    ctx.lineWidth = 1 * dpr;
+    ctx.strokeRect(padL, padT, pw, ph);
+
+    // Highlight regions where decision_curve exceeds shifted threshold
+    ctx.fillStyle = 'rgba(34, 197, 94, 0.14)';
+    for (let i = 0; i < n - 1; i++) {
+      const t0 = telemetry.times_sec[i];
+      const t1 = telemetry.times_sec[i + 1];
+      if (t1 < viewStartSec || t0 > viewEndSec) continue;
+      const d = telemetry.decision_curve[i];
+      const th = (telemetry.threshold_curve[i] ?? 0) + thresholdOffset;
+      if (Number.isFinite(d) && d >= th) {
+        const x0 = Math.max(padL, xOf(t0));
+        const x1 = Math.min(padL + pw, xOf(t1));
+        ctx.fillRect(x0, padT, Math.max(1, x1 - x0), ph);
+      }
+    }
+
+    const drawSeries = (arr: number[], color: string, widthPx: number, dashed?: number[], offset = 0) => {
+      if (arr.length === 0) return;
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = widthPx * dpr;
+      if (dashed) ctx.setLineDash(dashed.map((d) => d * dpr));
+      ctx.beginPath();
+      let started = false;
+      for (let i = 0; i < Math.min(n, arr.length); i++) {
+        const t = telemetry.times_sec[i];
+        if (t < viewStartSec || t > viewEndSec) continue;
+        const v = arr[i] + offset;
+        if (!Number.isFinite(v)) continue;
+        const x = xOf(t);
+        const y = Math.max(padT, Math.min(padT + ph, yOf(v)));
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      if (started) ctx.stroke();
+      ctx.restore();
+    };
+
+    // Background OS-CFAR Noise Floor
+    drawSeries(telemetry.noise_floor_curve, textMuted, 1.1, [3, 3]);
+    // Hysteresis OFF threshold
+    if (telemetry.hysteresis_off_curve.length > 0) {
+      drawSeries(telemetry.hysteresis_off_curve, colWarn, 1.0, [2, 3], thresholdOffset);
+    }
+    // Decision Statistic
+    drawSeries(telemetry.decision_curve, colAccent, 1.5);
+    // Active Detection Threshold (draggable!)
+    drawSeries(telemetry.threshold_curve, colErr, 1.6, [5, 3], thresholdOffset);
+
+    // Playhead cursor
+    if (playheadSec >= viewStartSec && playheadSec <= viewEndSec) {
+      const px = xOf(playheadSec);
+      ctx.strokeStyle = colOk;
+      ctx.lineWidth = 1 * dpr;
+      ctx.beginPath();
+      ctx.moveTo(px, padT);
+      ctx.lineTo(px, padT + ph);
+      ctx.stroke();
+    }
+
+    // Y-axis labels
+    ctx.fillStyle = textMuted;
+    ctx.font = `${Math.round(8.5 * dpr)}px "JetBrains Mono", monospace`;
+    ctx.fillText(yMax.toFixed(1), 4 * dpr, padT + 8 * dpr);
+    ctx.fillText(yMin.toFixed(1), 4 * dpr, padT + ph);
+    ctx.fillText(telemetry.stat_unit || 'dB', 4 * dpr, padT + ph * 0.55);
+
+    // Right legend
+    const rx = padL + pw + 4 * dpr;
+    ctx.fillStyle = colAccent;
+    ctx.fillText('Stat', rx, padT + 10 * dpr);
+    ctx.fillStyle = colErr;
+    ctx.fillText('Thresh', rx, padT + 22 * dpr);
+    ctx.fillStyle = textMuted;
+    ctx.fillText('Floor', rx, padT + 34 * dpr);
+  }, [telemetry, viewStartSec, viewEndSec, playheadSec, thresholdOffset]);
+
+  // Dragging threshold offset on Track 3 (pure local state, 0 Rust IPCs!)
+  useEffect(() => {
+    if (!draggingThresh) return;
+    const onMove = (ev: MouseEvent) => {
+      const c = decisionCanvasRef.current;
+      if (!c) return;
+      const rect = c.getBoundingClientRect();
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const { padT, ph, yMin, yMax, baseThresh } = decisionBoundsRef.current;
+      const localY = (ev.clientY - rect.top) * dpr;
+      const frac = Math.max(0, Math.min(1, 1 - (localY - padT) / Math.max(1, ph)));
+      const targetVal = yMin + frac * (yMax - yMin);
+      const nextOff = Number((targetVal - baseThresh).toFixed(2));
+      setThresholdOffset(Math.max(-30, Math.min(30, nextOff)));
+    };
+    const onUp = () => setDraggingThresh(false);
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [draggingThresh]);
+
+  // Track 4: Render Switchable Acoustic Physics Strip (ICI / Peak Freq / Bearing-Time / SNR Margin)
+  useEffect(() => {
+    const c = physicsCanvasRef.current;
+    if (!c) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.max(200, Math.floor(c.clientWidth * dpr));
+    const h = Math.max(66, Math.floor(c.clientHeight * dpr));
+    if (c.width !== w || c.height !== h) {
+      c.width = w;
+      c.height = h;
+    }
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
+
+    const cs = getComputedStyle(document.documentElement);
+    const bg = cs.getPropertyValue('--bg-app').trim() || '#0b101b';
+    const border = cs.getPropertyValue('--border').trim() || '#243044';
+    const textMuted = cs.getPropertyValue('--text-muted').trim() || '#94a3b8';
+    const colAccent = cs.getPropertyValue('--accent').trim() || '#38bdf8';
+    const colOk = cs.getPropertyValue('--ok').trim() || '#22c55e';
+    const colErr = cs.getPropertyValue('--err').trim() || '#ef4444';
+
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    const padL = 44 * dpr;
+    const padR = 48 * dpr;
+    const padT = 8 * dpr;
+    const padB = 14 * dpr;
+    const pw = Math.max(10, w - padL - padR);
+    const ph = Math.max(10, h - padT - padB);
+    const spanT = Math.max(1e-6, viewEndSec - viewStartSec);
+
+    ctx.strokeStyle = border;
+    ctx.lineWidth = 1 * dpr;
+    ctx.strokeRect(padL, padT, pw, ph);
+
+    const visibleHits = effectiveHits
+      .filter((hit) => hit.tEnd >= viewStartSec && hit.tStart <= viewEndSec)
+      .sort((a, b) => a.tStart - b.tStart);
+
+    const pts: Array<{ t: number; v: number; hit: DetectorHit }> = [];
+    for (let i = 0; i < visibleHits.length; i++) {
+      const hit = visibleHits[i];
+      const tMid = (hit.tStart + hit.tEnd) * 0.5;
+      if (physicsMode === 'ici') {
+        if (i === 0) continue;
+        const iciMs = (hit.tStart - visibleHits[i - 1].tStart) * 1000;
+        if (iciMs > 0.2 && iciMs < 5000) pts.push({ t: tMid, v: iciMs, hit });
+      } else if (physicsMode === 'peak_freq') {
+        const fpKhz = (hit.peakFreqHz ?? (hit.fLow + hit.fHigh) * 0.5) / 1000;
+        pts.push({ t: tMid, v: fpKhz, hit });
+      } else if (physicsMode === 'bearing') {
+        if (typeof hit.bearingDeg === 'number' && Number.isFinite(hit.bearingDeg)) {
+          pts.push({ t: tMid, v: hit.bearingDeg, hit });
+        }
+      } else {
+        const snr = typeof hit.snrDb === 'number' && Number.isFinite(hit.snrDb) ? hit.snrDb : hit.score * 20;
+        pts.push({ t: tMid, v: snr, hit });
+      }
+    }
+
+    physicsPointsRef.current = [];
+    if (pts.length === 0) {
+      ctx.fillStyle = textMuted;
+      ctx.font = `${Math.round(10.5 * dpr)}px "Inter", sans-serif`;
+      ctx.textAlign = 'center';
+      const emptyLabel =
+        physicsMode === 'bearing'
+          ? 'No multi-channel bearings in active window (run Stereo TDOA / Beamformer on >= 2ch audio)'
+          : 'No detections in active window for physics scatter — click any point once detected to open Microscope';
+      ctx.fillText(emptyLabel, padL + pw * 0.5, padT + ph * 0.55);
+      ctx.textAlign = 'left';
+      return;
+    }
+
+    let yMin = physicsMode === 'bearing' ? 0 : Infinity;
+    let yMax = physicsMode === 'bearing' ? 180 : -Infinity;
+    if (physicsMode !== 'bearing') {
+      for (const p of pts) {
+        if (p.v < yMin) yMin = p.v;
+        if (p.v > yMax) yMax = p.v;
+      }
+      const pad = Math.max(1, (yMax - yMin) * 0.15);
+      yMin = Math.max(0, yMin - pad);
+      yMax = yMax + pad;
+    }
+    const ySpan = Math.max(1e-3, yMax - yMin);
+
+    const hitList: Array<{ xPx: number; yPx: number; hit: DetectorHit }> = [];
+    for (const p of pts) {
+      const x = padL + ((p.t - viewStartSec) / spanT) * pw;
+      const y = padT + (1 - (p.v - yMin) / ySpan) * ph;
+      const diffState = diffMetrics?.statusByHitId[p.hit.id];
+      ctx.fillStyle = diffState === 'tp' ? colOk : diffState === 'fp' ? colErr : colAccent;
+      ctx.beginPath();
+      ctx.arc(x, y, 3.2 * dpr, 0, Math.PI * 2);
+      ctx.fill();
+      hitList.push({ xPx: x / dpr, yPx: y / dpr, hit: p.hit });
+    }
+    physicsPointsRef.current = hitList;
+
+    if (playheadSec >= viewStartSec && playheadSec <= viewEndSec) {
+      const px = padL + ((playheadSec - viewStartSec) / spanT) * pw;
+      ctx.strokeStyle = colOk;
+      ctx.lineWidth = 1 * dpr;
+      ctx.beginPath();
+      ctx.moveTo(px, padT);
+      ctx.lineTo(px, padT + ph);
+      ctx.stroke();
+    }
+
+    const unit =
+      physicsMode === 'ici'
+        ? 'ms'
+        : physicsMode === 'peak_freq'
+          ? 'kHz'
+          : physicsMode === 'bearing'
+            ? 'deg'
+            : 'dB';
+    ctx.fillStyle = textMuted;
+    ctx.font = `${Math.round(8.5 * dpr)}px "JetBrains Mono", monospace`;
+    ctx.fillText(yMax.toFixed(1), 4 * dpr, padT + 8 * dpr);
+    ctx.fillText(yMin.toFixed(1), 4 * dpr, padT + ph);
+    ctx.fillText(unit, 4 * dpr, padT + ph * 0.55);
+  }, [effectiveHits, physicsMode, viewStartSec, viewEndSec, playheadSec, diffMetrics]);
+
+  const handleLoadSceneClick = useCallback(async () => {
+    setSceneBusy(true);
+    try {
+      await onLoadSyntheticScene(sceneId, sceneSnrDb);
+    } finally {
+      setSceneBusy(false);
+    }
+  }, [sceneId, sceneSnrDb, onLoadSyntheticScene]);
+
+  const handleSnapshotRefA = () => {
+    const snap: GroundTruthEvent[] = hits.map((h) => ({
+      start_sec: h.tStart,
+      end_sec: h.tEnd,
+      low_freq_hz: h.fLow,
+      high_freq_hz: h.fHigh,
+      peak_freq_hz: h.peakFreqHz ?? (h.fLow + h.fHigh) * 0.5,
+      label: h.label,
+      onset_sec: h.tStart,
+      contour: [],
+    }));
+    setSnapshotRefEvents(snap);
+  };
+
+  return (
+    <div data-testid="glassbox-view" className="flex-1 min-h-0 flex flex-col overflow-hidden bg-[var(--bg-app)]">
+      {/* Compact Glass-Box Proof, Split Curtain & Live Visual Diff Bar */}
+      <div className="shrink-0 px-2.5 py-1.5 border-b border-[var(--border)] bg-[var(--bg-surface)] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="flex items-center gap-1 font-semibold text-[var(--accent)]">
+            <FlaskConical className="w-3.5 h-3.5" />
+            Proof Scene
+          </span>
+          <select
+            aria-label="Synthetic Proof Scene"
+            value={sceneId}
+            onChange={(e) => setSceneId(e.target.value)}
+            className="bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1.5 py-0.5 text-[11px] text-[var(--text-primary)] max-w-[210px]"
+          >
+            {SYNTHETIC_SCENES.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.label}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="Scene SNR dB"
+            value={sceneSnrDb}
+            onChange={(e) => setSceneSnrDb(Number(e.target.value))}
+            className="bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1.5 py-0.5 font-mono-num text-[11px] text-[var(--text-primary)]"
+          >
+            {[0, 6, 12, 20].map((v) => (
+              <option key={v} value={v}>
+                +{v} dB
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            disabled={sceneBusy}
+            onClick={() => void handleLoadSceneClick()}
+            className="px-2 py-0.5 rounded-sm bg-[var(--accent)] text-[var(--accent-text)] font-semibold hover:opacity-90 disabled:opacity-50 flex items-center gap-1"
+          >
+            {sceneBusy && <Loader2 className="w-3 h-3 animate-spin" />}
+            Load Scene
+          </button>
+
+          {/* GPU Split Curtain Switcher */}
+          <div className="flex items-center gap-1 border-l border-[var(--border)] pl-2 ml-0.5">
+            <SplitSquareHorizontal className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+            <span className="text-[10px] text-[var(--text-muted)]">Curtain</span>
+            {(
+              [
+                ['off', 'Off'],
+                ['wmd_denoised', '4-Stage WMD'],
+                ['pcen', 'PCEN'],
+              ] as const
+            ).map(([m, lbl]) => (
+              <button
+                key={m}
+                type="button"
+                onClick={() => setSplitMode(m)}
+                className={`px-1.5 py-0.5 rounded-xs text-[10px] font-mono-num border transition-colors ${
+                  splitMode === m
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent)]/50'
+                    : 'bg-[var(--bg-elevated)] text-[var(--text-muted)] border-[var(--border)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
+            {altBusy && <Loader2 className="w-3 h-3 animate-spin text-[var(--accent)]" />}
+          </div>
+        </div>
+
+        {/* Visual Diff Reference & Live TP/FP/FN/F1/IoU/RMSE Strip */}
+        <div className="flex flex-wrap items-center gap-1.5 font-mono-num text-[10.5px]">
+          {diffMetrics ? (
+            <div
+              data-testid="glassbox-diff-metrics"
+              className="flex items-center gap-2 px-2 py-0.5 rounded-sm bg-[var(--bg-elevated)] border border-[var(--border-strong)]"
+            >
+              <span className="text-[var(--ok)]">TP {diffMetrics.tp}</span>
+              <span className="text-[var(--err)]">FP {diffMetrics.fp}</span>
+              <span className="text-[var(--warn)]">FN {diffMetrics.fn}</span>
+              <span className="text-[var(--text-muted)]">|</span>
+              <span className="text-[var(--text-primary)]">
+                P {(diffMetrics.precision * 100).toFixed(0)}%
+              </span>
+              <span className="text-[var(--text-primary)]">
+                R {(diffMetrics.recall * 100).toFixed(0)}%
+              </span>
+              <span className="text-[var(--accent)] font-semibold">
+                F1 {diffMetrics.f1.toFixed(3)}
+              </span>
+              <span className="text-[var(--text-muted)] hidden xl:inline">
+                IoU {diffMetrics.meanIoU.toFixed(2)} · RMSE {diffMetrics.timingRmseMs.toFixed(1)}ms
+              </span>
+            </div>
+          ) : (
+            <span className="text-[10px] text-[var(--text-muted)]">
+              No GT/Ref — load Proof Scene or Snapshot Ref A
+            </span>
+          )}
+
+          <button
+            type="button"
+            onClick={handleSnapshotRefA}
+            disabled={hits.length === 0}
+            title="Snapshot current detections as Reference A for visual diff"
+            className="px-1.5 py-0.5 rounded-xs bg-[var(--bg-elevated)] border border-[var(--border)] hover:border-[var(--accent)] disabled:opacity-40 text-[var(--text-secondary)] flex items-center gap-1"
+          >
+            <Camera className="w-3 h-3" />
+            Snap Ref A
+          </button>
+          {activeRefEvents.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setSnapshotRefEvents([]);
+                onClearGroundTruth();
+              }}
+              title="Clear Ground Truth / Reference A"
+              className="p-1 rounded-xs bg-[var(--bg-elevated)] border border-[var(--border)] hover:text-[var(--err)] text-[var(--text-muted)]"
+            >
+              <Trash2 className="w-3 h-3" />
+            </button>
+          )}
+          {hits.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                const first = hits[0];
+                onInspectDetection({
+                  tStart: first.tStart,
+                  tEnd: first.tEnd,
+                  fLow: first.fLow,
+                  fHigh: first.fHigh,
+                  label: first.label,
+                  detector: first.detector,
+                  snrDb: first.snrDb,
+                });
+              }}
+              title="Open 4-Quadrant Detection Microscope on active detection"
+              className="px-2 py-0.5 rounded-xs bg-[var(--accent-soft)] border border-[var(--accent)]/40 text-[var(--accent)] font-medium flex items-center gap-1"
+            >
+              <Microscope className="w-3 h-3" />
+              Microscope
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Synthetic Scene Physics Note Banner (if active) */}
+      {(syntheticSceneMeta || (telemetry?.nyquist_warnings && telemetry.nyquist_warnings.length > 0) || (telemetry?.clipping_report && telemetry.clipping_report.clipped_samples > 0)) && (
+        <div className="shrink-0 px-3 py-1 border-b border-[var(--border)] bg-[var(--bg-elevated)]/70 flex flex-wrap items-center justify-between gap-2 text-[10.5px]">
+          {syntheticSceneMeta && (
+            <span className="text-[var(--text-secondary)]">
+              <strong className="text-[var(--accent)]">{syntheticSceneMeta.title}</strong> (+
+              {syntheticSceneMeta.snr_db} dB): {syntheticSceneMeta.expected_physics_note}
+            </span>
+          )}
+          <div className="flex items-center gap-2 font-mono-num">
+            {telemetry?.clipping_report && telemetry.clipping_report.clipped_samples > 0 && (
+              <span className="px-1.5 py-0.2 rounded-xs bg-[var(--err)]/15 text-[var(--err)] border border-[var(--err)]/40">
+                CLIPPING: {telemetry.clipping_report.clipped_samples} smps (
+                {(telemetry.clipping_report.clipped_fraction * 100).toFixed(2)}%)
+              </span>
+            )}
+            {telemetry?.nyquist_warnings?.map((w, idx) => (
+              <span
+                key={idx}
+                className="px-1.5 py-0.2 rounded-xs bg-[var(--warn-soft)] text-[var(--warn)]"
+              >
+                {w}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Track 1: Spectrogram with GPU Split Curtain, Contours, Veto Badges & Visual Diff */}
+      <div className="flex-1 min-h-[160px] border-b border-[var(--border)]">
+        <SpectrogramCanvas
+          tile={tile}
+          underlayTile={ltsaTile}
+          altTile={splitMode === 'off' ? null : altTile}
+          splitX={splitMode === 'off' ? -1 : splitX}
+          onChangeSplitX={setSplitX}
+          altLabel={splitMode === 'pcen' ? 'PCEN (Lostanlen 2018)' : '4-Stage WMD Denoised'}
+          params={params}
+          totalDurationSec={summary.durationSec}
+          viewStartSec={viewStartSec}
+          viewEndSec={viewEndSec}
+          freqMinHz={freqMinHz}
+          freqMaxHz={freqMaxHz}
+          activeTool={activeTool}
+          playheadSec={playheadSec}
+          selections={selections}
+          selectedRowId={selectedRowId}
+          hits={effectiveHits}
+          contours={telemetry?.accepted_contours}
+          vetoedCandidates={telemetry?.vetoed_candidates}
+          groundTruth={activeRefEvents}
+          diffStatusByHitId={diffMetrics?.statusByHitId}
+          matchedGtIndices={diffMetrics?.matchedGtIndices}
+          densityHistogram={densityHistogram}
+          showOverlays={showOverlays}
+          activeProgress={activeProgress}
+          title={`${summary.name} (Glass-Box)`}
+          onChangeParams={onChangeParams}
+          onChangeViewRange={onChangeViewRange}
+          onChangeFreqRange={onChangeFreqRange}
+          onAutoDb={onAutoDb}
+          onScrubbingChange={onScrubbingChange}
+          onSeek={onSeek}
+          onAddSelection={onAddSelection}
+          onSelectSelection={onSelectSelection}
+          onTriageSelection={onTriageSelection}
+          onDeleteSelection={onDeleteSelection}
+          onPlaySelection={onPlaySelection}
+          onPlaySelectionLoop={onPlaySelectionLoop}
+          onInspectDetection={onInspectDetection}
+        />
+      </div>
+
+      {/* Track 2: Synchronized Waveform Strip */}
+      <div className="h-[52px] shrink-0 border-b border-[var(--border)] bg-[var(--bg-surface)]">
+        <WaveformStrip
+          waveform={waveform}
+          playheadSec={playheadSec}
+          onSeek={onSeek}
+          height={50}
+          globalPeak={globalWaveformPeak}
+          viewStartSec={viewStartSec}
+          viewEndSec={viewEndSec}
+          totalDurationSec={summary.durationSec}
+          onChangeViewRange={onChangeViewRange}
+        />
+      </div>
+
+      {/* Track 3: "Why It Fired" Decision Statistic + OS-CFAR Floor + Draggable Threshold Line */}
+      <div className="h-[104px] shrink-0 border-b border-[var(--border)] bg-[var(--bg-surface)] flex flex-col">
+        <div className="h-5 shrink-0 px-2.5 border-b border-[var(--border)] flex items-center justify-between text-[10px] font-mono-num">
+          <span className="text-[var(--text-primary)] font-semibold">
+            Track 3 · Why It Fired ({telemetry?.method ?? 'Idle'}) · Drag vertically to test threshold Δ
+          </span>
+          <div className="flex items-center gap-2">
+            {telemetry && (
+              <span className="text-[var(--text-muted)]">
+                Vetoed: {telemetry.vetoed_candidates.length} · Contours:{' '}
+                {telemetry.accepted_contours.length}
+              </span>
+            )}
+            {Math.abs(thresholdOffset) >= 0.05 && (
+              <>
+                <span className="text-[var(--warn)]">
+                  ΔThresh {thresholdOffset >= 0 ? '+' : ''}
+                  {thresholdOffset.toFixed(1)} {telemetry?.stat_unit ?? 'dB'} ({effectiveHits.length} preview)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setThresholdOffset(0)}
+                  className="px-1 rounded-xs bg-[var(--bg-elevated)] border border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center gap-0.5"
+                >
+                  <RotateCcw className="w-2.5 h-2.5" />
+                  Reset
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const base = decisionBoundsRef.current.baseThresh;
+                    onRunDetectorQuick(undefined, Math.max(1, Number((base + thresholdOffset).toFixed(1))));
+                    setThresholdOffset(0);
+                  }}
+                  className="px-1.5 rounded-xs bg-[var(--accent-soft)] border border-[var(--accent)]/40 text-[var(--accent)]"
+                >
+                  Commit to Rust
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+        <div
+          data-testid="glassbox-decision-track"
+          className="flex-1 min-h-0 relative cursor-ns-resize"
+          onMouseDown={(e) => {
+            if (!telemetry || telemetry.times_sec.length === 0) return;
+            e.preventDefault();
+            setDraggingThresh(true);
+          }}
+          title="Drag vertically to shift detection threshold and preview triggers & F1 live (0 Rust IPCs)"
+        >
+          <canvas ref={decisionCanvasRef} className="w-full h-full block" />
+        </div>
+      </div>
+
+      {/* Track 4: Switchable Acoustic Physics Strip (Click any point → 4-Quadrant Microscope) */}
+      <div className="h-[88px] shrink-0 bg-[var(--bg-surface)] flex flex-col">
+        <div className="h-5 shrink-0 px-2.5 border-b border-[var(--border)] flex items-center justify-between text-[10px]">
+          <div className="flex items-center gap-1.5">
+            <span className="font-mono-num font-semibold text-[var(--text-primary)]">
+              Track 4 · Physics
+            </span>
+            {(
+              [
+                ['ici', 'ICI/IPI (ms)'],
+                ['peak_freq', 'Peak Freq (kHz)'],
+                ['bearing', 'Bearing-Time (°)'],
+                ['snr', 'SNR Margin (dB)'],
+              ] as const
+            ).map(([id, lbl]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setPhysicsMode(id)}
+                className={`px-1.5 py-0 rounded-xs font-mono-num border transition-colors ${
+                  physicsMode === id
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent)]/40'
+                    : 'text-[var(--text-muted)] border-transparent hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+          <span className="font-mono-num text-[var(--text-muted)]">
+            Click any dot → 4-Quadrant Microscope
+          </span>
+        </div>
+        <div
+          className="flex-1 min-h-0 relative cursor-pointer"
+          onClick={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            const mx = e.clientX - rect.left;
+            const my = e.clientY - rect.top;
+            let best: DetectorHit | null = null;
+            let bestDist = 18;
+            for (const p of physicsPointsRef.current) {
+              const d = Math.hypot(p.xPx - mx, p.yPx - my);
+              if (d < bestDist) {
+                bestDist = d;
+                best = p.hit;
+              }
+            }
+            if (best) {
+              onInspectDetection({
+                tStart: best.tStart,
+                tEnd: best.tEnd,
+                fLow: best.fLow,
+                fHigh: best.fHigh,
+                label: best.label,
+                detector: best.detector,
+                snrDb: best.snrDb,
+              });
+            }
+          }}
+        >
+          <canvas ref={physicsCanvasRef} className="w-full h-full block" />
+        </div>
+      </div>
+    </div>
+  );
+};

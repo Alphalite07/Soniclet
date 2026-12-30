@@ -229,8 +229,34 @@ pub fn compute_welch_psd(
     )
 }
 
-/// Compute Welch Power Spectral Density using either classical `Mean` or unbiased `RobustMedian`
-/// (`median / ln(2)`, +1.591747 dB analytical correction for exponential $\chi^2_2$ periodograms).
+/// Exact finite-sample order-statistic expected median of `m` i.i.d. `Exp(1)` (`chi^2_2 / 2`) periodograms.
+///
+/// Reduces cleanly to `1.0` for `m <= 2` and converges monotonically to `ln(2)` (`0.69314718`) as `m -> inf`.
+pub fn median_bias_chi2_2(m: usize) -> f64 {
+    if m <= 2 {
+        return 1.0;
+    }
+    let r = m / 2;
+    let harmonic_tail: f64 = ((r + 1)..=m).map(|j| 1.0 / j as f64).sum();
+    if m % 2 == 1 {
+        harmonic_tail
+    } else {
+        harmonic_tail + 0.5 / (r as f64)
+    }
+}
+
+/// Finite-sample expected median of `m` i.i.d. `chi^2_1` (1 DOF, purely real DC & even-N Nyquist bins).
+///
+/// Exact `1.0` for `m <= 2`, converging to `(Phi^-1(0.75))^2 = 0.454936423119572` as `m -> inf`.
+pub fn median_bias_chi2_1(m: usize) -> f64 {
+    if m <= 2 {
+        return 1.0;
+    }
+    0.454936423119572 + 0.735 / (m as f64 + 0.35)
+}
+
+/// Compute Welch Power Spectral Density using either classical `Mean` or exact finite-sample unbiased
+/// `RobustMedian` (harmonic `chi^2_2` correction for interior bins, `chi^2_1` correction for real DC/Nyquist).
 pub fn compute_welch_psd_with_mode(
     samples: &[f64],
     sample_rate: f64,
@@ -248,6 +274,7 @@ pub fn compute_welch_psd_with_mode(
     )?;
     let nfreq = spec.nfreq;
     let ntime = spec.ntime;
+    let is_even = cfg.nfft.is_multiple_of(2);
     let mut avg_linear = vec![0.0f64; nfreq];
 
     match mode {
@@ -264,6 +291,8 @@ pub fn compute_welch_psd_with_mode(
             }
         }
         WelchAveraging::RobustMedian => {
+            let beta_interior = median_bias_chi2_2(ntime);
+            let beta_real_bin = median_bias_chi2_1(ntime);
             let mut vals = vec![0.0f64; ntime];
             for k in 0..nfreq {
                 for col in 0..ntime {
@@ -275,7 +304,13 @@ pub fn compute_welch_psd_with_mode(
                 } else {
                     0.5 * (vals[ntime / 2 - 1] + vals[ntime / 2])
                 };
-                avg_linear[k] = med / std::f64::consts::LN_2;
+                let is_real_bin = k == 0 || (is_even && k == nfreq - 1);
+                let beta = if is_real_bin {
+                    beta_real_bin
+                } else {
+                    beta_interior
+                };
+                avg_linear[k] = med / beta;
             }
         }
     }
@@ -455,6 +490,11 @@ pub fn compute_mel_spectrogram(
     if n_mels == 0 || spec.psd_linear.len() < spec.ntime.saturating_mul(spec.nfreq) {
         return Vec::new();
     }
+    let df = if spec.freqs_hz.len() > 1 {
+        (spec.freqs_hz[1] - spec.freqs_hz[0]).max(1e-12)
+    } else {
+        1.0
+    };
     let mut mel_db = vec![0.0f32; spec.ntime * n_mels];
     for col in 0..spec.ntime {
         let base = col * spec.nfreq;
@@ -463,7 +503,7 @@ pub fn compute_mel_spectrogram(
             for k in 0..spec.nfreq {
                 let w = fb[m][k];
                 if w > 0.0 {
-                    sum += w * spec.psd_linear[base + k];
+                    sum += w * spec.psd_linear[base + k] * df;
                 }
             }
             mel_db[col * n_mels + m] = (10.0 * sum.max(PSD_FLOOR).log10()) as f32;
@@ -581,6 +621,55 @@ mod tests {
             mean_bias > 15.0,
             "Expected classical Mean Welch to be biased upward by > 15 dB under 10% shrimp spikes, got {:.2} dB",
             mean_bias
+        );
+    }
+
+    #[test]
+    fn median_welch_dc_nyquist_and_small_m_exact_and_mel_nfft_invariant() {
+        assert!((median_bias_chi2_2(1) - 1.0).abs() < 1e-12);
+        assert!((median_bias_chi2_2(2) - 1.0).abs() < 1e-12);
+        assert!((median_bias_chi2_2(3) - 5.0 / 6.0).abs() < 1e-12);
+        assert!((median_bias_chi2_1(1) - 1.0).abs() < 1e-12);
+        assert!((median_bias_chi2_1(2) - 1.0).abs() < 1e-12);
+
+        let fs = 16_000.0;
+        let mut rng: u64 = 0x9988_7766_5544;
+        let mut next_g = || -> f64 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u1 = (((rng >> 11) as f64) / ((1u64 << 53) as f64)).clamp(1e-12, 1.0 - 1e-12);
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u2 = ((rng >> 11) as f64) / ((1u64 << 53) as f64);
+            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+        };
+        let noise: Vec<f64> = (0..16_384).map(|_| next_g()).collect();
+        let cal = CalibrationMode::Uncalibrated;
+        let repr = SampleRepresentation::NormalizedFullScale;
+
+        // M=1 RobustMedian must equal Mean to machine precision
+        let cfg1 = SpectrogramConfig {
+            nfft: 256,
+            overlap_pct: 0.0,
+            window: WindowKind::Rectangular,
+            detrend_mean: false,
+            window_len: None,
+        };
+        let wm1 = compute_welch_psd_with_mode(&noise[..256], fs, &cfg1, &cal, repr, WelchAveraging::Mean).unwrap();
+        let wmed1 = compute_welch_psd_with_mode(&noise[..256], fs, &cfg1, &cal, repr, WelchAveraging::RobustMedian).unwrap();
+        for k in 0..wm1.psd_db.len() {
+            assert!((wm1.psd_db[k] - wmed1.psd_db[k]).abs() < 1e-12);
+        }
+
+        // Mel NFFT invariance: nfft=512 vs nfft=2048 must agree within < 0.5 dB
+        let sp512 = compute_spectrogram(&noise, fs, &SpectrogramConfig { nfft: 512, ..Default::default() }, &cal, repr).unwrap();
+        let sp2048 = compute_spectrogram(&noise, fs, &SpectrogramConfig { nfft: 2048, ..Default::default() }, &cal, repr).unwrap();
+        let m512 = compute_mel_spectrogram(&sp512, 32, 100.0, 7500.0);
+        let m2048 = compute_mel_spectrogram(&sp2048, 32, 100.0, 7500.0);
+        let avg512 = m512.iter().map(|&v| v as f64).sum::<f64>() / m512.len() as f64;
+        let avg2048 = m2048.iter().map(|&v| v as f64).sum::<f64>() / m2048.len() as f64;
+        assert!(
+            (avg2048 - avg512).abs() < 0.5,
+            "Mel NFFT drift too large: {:.3} dB",
+            avg2048 - avg512
         );
     }
 }

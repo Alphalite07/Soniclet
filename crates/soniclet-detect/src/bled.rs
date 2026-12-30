@@ -92,9 +92,30 @@ pub fn run_bled(spec: &SpectrogramResult, cfg: &BledConfig) -> Vec<DetectionEven
         col_peak_hz.push(spec.freqs_hz[best_k]);
     }
 
-    // Rolling median background tracker (immune to bright signals skewing the mean!)
+    // Split-window guard-band OS-CFAR anchored by bimodal-aware global lower floor
+    // (eliminates self-masking on long 8+ s baleen calls without false-positive inflation on noise).
+    let k_bins = (k_hi - k_lo).max(1);
+    let mut global_sorted = band_db.clone();
+    global_sorted.sort_by(|a, b| a.total_cmp(b));
+    let g_len = global_sorted.len();
+    let global_q10 = global_sorted[(g_len / 10).min(g_len - 1)];
+    let global_q50 = global_sorted[g_len / 2];
+    let expected_spread_db = if k_bins == 1 {
+        8.18
+    } else {
+        (1.2816 * 4.3429 / (k_bins as f64).sqrt()).min(8.18)
+    };
+    let high_occupancy = (global_q50 - global_q10) > (expected_spread_db + 2.5);
+    let global_anchor = if high_occupancy {
+        global_q10 + 0.5
+    } else {
+        global_q50
+    };
+
     let half_win =
-        (((cfg.background_window_sec / dt) * 0.5).round().max(2.0) as usize).min(spec.ntime);
+        (((cfg.background_window_sec / dt) * 0.5).round().max(4.0) as usize).min(spec.ntime);
+    let guard_half = (((cfg.min_duration_sec.max(0.5) / dt) * 0.5).round() as usize)
+        .min(half_win / 2);
     let mut snr_series = Vec::with_capacity(spec.ntime);
     let mut scratch = Vec::with_capacity((2 * half_win + 1).min(spec.ntime));
 
@@ -102,28 +123,46 @@ pub fn run_bled(spec: &SpectrogramResult, cfg: &BledConfig) -> Vec<DetectionEven
         let lo = t.saturating_sub(half_win);
         let hi = (t + half_win + 1).min(spec.ntime);
         scratch.clear();
-        scratch.extend_from_slice(&band_db[lo..hi]);
+        let g_lo = t.saturating_sub(guard_half);
+        let g_hi = (t + guard_half + 1).min(spec.ntime);
+        if g_lo > lo {
+            scratch.extend_from_slice(&band_db[lo..g_lo]);
+        }
+        if hi > g_hi {
+            scratch.extend_from_slice(&band_db[g_hi..hi]);
+        }
+        if scratch.len() < 4 {
+            scratch.clear();
+            scratch.extend_from_slice(&band_db[lo..hi]);
+        }
         scratch.sort_by(|a, b| a.total_cmp(b));
-        let bg_median = scratch[scratch.len() / 2];
-        snr_series.push(band_db[t] - bg_median);
+        let local_ref = if high_occupancy {
+            scratch[scratch.len() / 5]
+        } else {
+            scratch[scratch.len() / 2]
+        };
+        let bg = local_ref.min(global_anchor + 1.5);
+        snr_series.push(band_db[t] - bg);
     }
 
-    // Extract active spans above SNR threshold
+    // Schmitt-trigger hysteresis extraction (prevents mid-call dropout on fading whale calls)
+    let on_thresh = cfg.snr_threshold_db;
+    let off_thresh = (cfg.snr_threshold_db - 2.0).max(0.5 * cfg.snr_threshold_db);
     let mut raw_spans = Vec::new();
     let mut in_event = false;
     let mut start_idx = 0usize;
     let mut peak_snr = 0.0f64;
 
     for t in 0..spec.ntime {
-        if snr_series[t] >= cfg.snr_threshold_db {
-            if !in_event {
+        if !in_event {
+            if snr_series[t] >= on_thresh {
                 in_event = true;
                 start_idx = t;
                 peak_snr = snr_series[t];
-            } else {
-                peak_snr = peak_snr.max(snr_series[t]);
             }
-        } else if in_event {
+        } else if snr_series[t] >= off_thresh {
+            peak_snr = peak_snr.max(snr_series[t]);
+        } else {
             let s = (spec.times_sec[start_idx] - 0.5 * dt).max(0.0);
             let e = spec.times_sec[t - 1] + 0.5 * dt;
             raw_spans.push((s, e, peak_snr));

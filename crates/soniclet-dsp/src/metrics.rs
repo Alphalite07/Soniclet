@@ -1,5 +1,10 @@
+use crate::filter::{design_butterworth_sos, sosfiltfilt, FilterBand};
 use crate::spectral::{compute_welch_psd, SpectrogramConfig, SpectrogramResult};
-use soniclet_core::{SonicResult, CalibrationMode, SampleRepresentation};
+use realfft::RealFftPlanner;
+use soniclet_core::{
+    detect_clipping, CalibrationMode, ClippingReport, SampleRepresentation, SonicResult,
+    TransferFunction,
+};
 use serde::{Deserialize, Serialize};
 
 /// Raven Pro Peak Frequency Contour (PFC) & Cortopassi (2006) robust 5%/95% energy bounds.
@@ -46,6 +51,9 @@ pub struct SelectionMetrics {
     /// Raven Pro Peak Frequency Contour & Cortopassi (2006) 5%/95% robust energy bounds.
     #[serde(default)]
     pub pfc: Option<PfcMetrics>,
+    /// Pre-DSP ADC saturation / clipping diagnostics.
+    #[serde(default)]
+    pub clipping: Option<ClippingReport>,
 }
 
 /// One IEC 61260 / ISO 18405 Decidecade (1/3-octave base-10) band level.
@@ -56,6 +64,10 @@ pub struct DecidecadeBand {
     pub low_hz: f64,
     pub high_hz: f64,
     pub level_db: f64,
+    /// True when the decidecade width `high_hz - low_hz` is narrower than the FFT bin spacing `df`
+    /// (fractional-bin integration was used; consider a larger NFFT for finer low-frequency resolution).
+    #[serde(default)]
+    pub is_fractional_bin: bool,
 }
 
 /// Ecoacoustic biodiversity & soundscape indices (Bioacoustics-Suite parity).
@@ -122,22 +134,47 @@ pub fn compute_selection_metrics(
         .collect();
     let total_power_cal: f64 = cal_lin.iter().sum::<f64>() * df;
 
+    // Pre-DSP ADC clipping check
+    let clipping = Some(detect_clipping(samples, repr));
+
     // For flat calibrations (Uncalibrated / SensorChain), time-domain RMS and Parseval PSD match to <1e-5 dB;
-    // for frequency-dependent Triton `.tf` curves, Parseval integration gives the true calibrated broadband SPL!
-    let (spl_rms_db, broadband_cal_shift_db) = match calibration {
-        CalibrationMode::TritonTf { .. } => {
+    // for frequency-dependent Triton `.tf` curves, Parseval integration gives the true calibrated broadband SPL,
+    // and zero-phase FFT `.tf` equalization gives exact frequency-weighted zero-to-peak and peak-to-peak SPL!
+    let (spl_rms_db, spl_peak_db, spl_pk_pk_db) = match calibration {
+        CalibrationMode::TritonTf { tf, .. } => {
             let spl_cal = 10.0 * total_power_cal.max(1e-300).log10();
-            let raw_rms_db = 10.0 * rms_sq.log10();
-            (spl_cal, spl_cal - raw_rms_db)
+            if samples.len() >= 16 && samples.len() <= 262_144 {
+                let eq = equalize_waveform_tf(samples, sample_rate, tf);
+                let eq_mean = eq.iter().sum::<f64>() / eq.len().max(1) as f64;
+                let mut eq_max_abs = 0.0_f64;
+                let mut eq_min = f64::INFINITY;
+                let mut eq_max = f64::NEG_INFINITY;
+                for &v in &eq {
+                    let dv = v - eq_mean;
+                    eq_max_abs = eq_max_abs.max(dv.abs());
+                    eq_min = eq_min.min(dv);
+                    eq_max = eq_max.max(dv);
+                }
+                (
+                    spl_cal,
+                    20.0 * eq_max_abs.max(1e-150).log10(),
+                    20.0 * (eq_max - eq_min).max(1e-150).log10(),
+                )
+            } else {
+                let shift = spl_cal - 10.0 * rms_sq.log10();
+                (spl_cal, 20.0 * pk.log10() + shift, 20.0 * pk_pk.log10() + shift)
+            }
         }
         _ => {
             let offset = calibration.psd_db_offset_at(1000.0, repr);
-            (10.0 * rms_sq.log10() + offset, offset)
+            (
+                10.0 * rms_sq.log10() + offset,
+                20.0 * pk.log10() + offset,
+                20.0 * pk_pk.log10() + offset,
+            )
         }
     };
 
-    let spl_peak_db = 20.0 * pk.log10() + broadband_cal_shift_db;
-    let spl_pk_pk_db = 20.0 * pk_pk.log10() + broadband_cal_shift_db;
     let sel_db = spl_rms_db + 10.0 * duration_sec.max(1e-12).log10();
     let crest_factor_db = spl_peak_db - spl_rms_db;
 
@@ -223,57 +260,88 @@ pub fn compute_selection_metrics(
         zero_crossing_rate: zcr_count as f64 / duration_sec.max(1e-12),
         excess_kurtosis_2_20khz,
         pfc,
+        clipping,
     })
 }
 
+/// Apply zero-phase frequency-domain transfer-function equalization (`10^(tf_db(f)/20)`)
+/// to convert raw ADC counts into calibrated physical pressure waveforms (in uPa).
+pub fn equalize_waveform_tf(samples: &[f64], sample_rate: f64, tf: &TransferFunction) -> Vec<f64> {
+    let n = samples.len();
+    if n < 4 || !sample_rate.is_finite() || sample_rate <= 0.0 {
+        return samples.to_vec();
+    }
+    let nfft = n.next_power_of_two().clamp(16, 524_288);
+    let mut planner = RealFftPlanner::<f64>::new();
+    let r2c = planner.plan_fft_forward(nfft);
+    let c2r = planner.plan_fft_inverse(nfft);
+    let mean = samples.iter().sum::<f64>() / n as f64;
+    let mut input = r2c.make_input_vec();
+    for i in 0..n {
+        input[i] = samples[i] - mean;
+    }
+    let mut spec = r2c.make_output_vec();
+    let mut sf = r2c.make_scratch_vec();
+    if r2c.process_with_scratch(&mut input, &mut spec, &mut sf).is_err() {
+        return samples.to_vec();
+    }
+    let df = sample_rate / nfft as f64;
+    for (k, bin) in spec.iter_mut().enumerate() {
+        let f_hz = k as f64 * df;
+        let gain_db = tf.interpolate_db(f_hz).clamp(-200.0, 200.0);
+        let gain_lin = 10.0_f64.powf(gain_db / 20.0);
+        *bin *= gain_lin;
+    }
+    spec[0].im = 0.0;
+    if let Some(last) = spec.last_mut() {
+        last.im = 0.0;
+    }
+    let mut out = c2r.make_output_vec();
+    let mut si = c2r.make_scratch_vec();
+    if c2r.process_with_scratch(&mut spec, &mut out, &mut si).is_err() {
+        return samples.to_vec();
+    }
+    let inv_n = 1.0 / nfft as f64;
+    out.into_iter().take(n).map(|v| v * inv_n).collect()
+}
+
 /// Compute time-domain excess kurtosis `(mu_4 / mu_2^2) - 3.0` in the `2–20 kHz` reef band
-/// using a lightweight 2nd-order Butterworth biquad HP (2 kHz) + LP (min(20 kHz, 0.45*sr)).
+/// using DC removal + zero-phase 4th-order Butterworth `sosfiltfilt` (steady-state `zi` + reflection
+/// padding) so DC start-up transients never bias kurtosis.
 fn compute_excess_kurtosis_2_20khz(samples: &[f64], sample_rate: f64) -> f64 {
     if samples.len() < 16 || !sample_rate.is_finite() || sample_rate <= 0.0 {
         return 0.0;
     }
-    let biquad_pass = |input: &[f64], cutoff_hz: f64, is_hp: bool| -> Vec<f64> {
-        let fc = cutoff_hz.clamp(1.0, 0.49 * sample_rate);
-        let w0 = 2.0 * std::f64::consts::PI * fc / sample_rate;
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / std::f64::consts::SQRT_2;
-        let a0 = 1.0 + alpha;
-        let (b0, b1, b2) = if is_hp {
-            (
-                ((1.0 + cos_w0) * 0.5) / a0,
-                -(1.0 + cos_w0) / a0,
-                ((1.0 + cos_w0) * 0.5) / a0,
-            )
-        } else {
-            (
-                ((1.0 - cos_w0) * 0.5) / a0,
-                (1.0 - cos_w0) / a0,
-                ((1.0 - cos_w0) * 0.5) / a0,
-            )
-        };
-        let a1 = (-2.0 * cos_w0) / a0;
-        let a2 = (1.0 - alpha) / a0;
-        let (mut z1, mut z2) = (0.0_f64, 0.0_f64);
-        let mut out = Vec::with_capacity(input.len());
-        for &x in input {
-            let y = b0 * x + z1;
-            z1 = b1 * x - a1 * y + z2;
-            z2 = b2 * x - a2 * y;
-            out.push(y);
-        }
-        out
-    };
+    let mean0 = samples.iter().copied().filter(|v| v.is_finite()).sum::<f64>()
+        / samples.len().max(1) as f64;
+    let detrended: Vec<f64> = samples
+        .iter()
+        .map(|&v| if v.is_finite() { v - mean0 } else { 0.0 })
+        .collect();
 
     let lp_cut = 20_000.0_f64.min(0.45 * sample_rate);
     let filtered = if 2_000.0 < 0.42 * sample_rate {
-        let hp = biquad_pass(samples, 2_000.0, true);
         if lp_cut > 2_300.0 && lp_cut < 0.48 * sample_rate {
-            biquad_pass(&hp, lp_cut, false)
+            match design_butterworth_sos(
+                FilterBand::Bandpass {
+                    low_hz: 2_000.0,
+                    high_hz: lp_cut,
+                },
+                sample_rate,
+                4,
+            ) {
+                Ok(sos) => sosfiltfilt(&sos, &detrended),
+                Err(_) => detrended,
+            }
         } else {
-            hp
+            match design_butterworth_sos(FilterBand::Highpass { cutoff_hz: 2_000.0 }, sample_rate, 4)
+            {
+                Ok(sos) => sosfiltfilt(&sos, &detrended),
+                Err(_) => detrended,
+            }
         }
     } else {
-        samples.to_vec()
+        detrended
     };
 
     let n = filtered.len() as f64;
@@ -442,22 +510,22 @@ pub fn compute_decidecade_bands(freqs_hz: &[f64], psd_db: &[f64]) -> Vec<Decidec
     }
     let mut bands = Vec::new();
 
-    // Cover standard marine & terrestrial range from ~10 Hz (m = -20) up to Nyquist
-    for m in -20..=30 {
+    // Cover infrasonic baleen through ultrasonic marine/terrestrial range: ~5 Hz (m = -23) up to Nyquist
+    for m in -23..=30 {
         let center_hz = 1000.0 * 10.0_f64.powf(m as f64 / 10.0);
         let low_hz = center_hz * 10.0_f64.powf(-0.05);
         let high_hz = center_hz * 10.0_f64.powf(0.05);
         if high_hz > f_max {
             break;
         }
-        if low_hz < df {
+        if low_hz < 0.5 * df {
             continue;
         }
-        // Integrate linear PSD across bins overlapping [low_hz, high_hz)
+        // Exact fractional-bin integration of linear PSD across [low_hz, high_hz), clamped at Nyquist
         let mut band_power = 0.0;
         for (k, &f) in freqs_hz.iter().enumerate() {
             let bin_lo = (f - 0.5 * df).max(0.0);
-            let bin_hi = f + 0.5 * df;
+            let bin_hi = (f + 0.5 * df).min(f_max);
             let overlap = (bin_hi.min(high_hz) - bin_lo.max(low_hz)).max(0.0);
             if overlap > 0.0 {
                 let lin = 10.0_f64.powf(psd_db[k] / 10.0);
@@ -471,6 +539,7 @@ pub fn compute_decidecade_bands(freqs_hz: &[f64], psd_db: &[f64]) -> Vec<Decidec
                 low_hz,
                 high_hz,
                 level_db: 10.0 * band_power.log10(),
+                is_fractional_bin: (high_hz - low_hz) < df,
             });
         }
     }

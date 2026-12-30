@@ -784,6 +784,56 @@ fn compute_presence_bouts(
     )
 }
 
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn inspect_detection_microscope(
+    state: State<'_, AppState>,
+    channel: Option<usize>,
+    start_sec: f64,
+    end_sec: f64,
+    low_hz: f64,
+    high_hz: f64,
+    label: String,
+    detector: String,
+    snr_db: f64,
+) -> Result<String, String> {
+    let ch = channel.unwrap_or(0);
+    run_engine_blocking(&state, move |eng| {
+        eng.inspect_detection_microscope(
+            ch, start_sec, end_sec, low_hz, high_hz, label, detector, snr_db,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn load_synthetic_proof_scene(
+    state: State<'_, AppState>,
+    scene_id: String,
+    snr_db: f64,
+) -> Result<String, String> {
+    let fast_mip = Arc::clone(&state.fast_mipmap);
+    let fast_tele = Arc::clone(&state.fast_telemetry);
+    run_engine_blocking(&state, move |eng| {
+        let out = eng.load_synthetic_proof_scene(scene_id, snr_db)?;
+        sync_fast_snapshots(eng, &fast_mip, &fast_tele);
+        Ok(out)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn reclassify_clicks_offline(
+    state: State<'_, AppState>,
+    mode: String,
+    params_json: Option<String>,
+) -> Result<String, String> {
+    run_engine_blocking(&state, move |eng| {
+        eng.reclassify_clicks_offline(mode, params_json)
+    })
+    .await
+}
+
 fn resolve_crash_log_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -1427,6 +1477,9 @@ fn main() {
             estimate_multipath_range,
             compute_sonar_range,
             compute_presence_bouts,
+            inspect_detection_microscope,
+            load_synthetic_proof_scene,
+            reclassify_clicks_offline,
             get_storage_stats,
             clear_crash_logs,
             save_user_settings_file,

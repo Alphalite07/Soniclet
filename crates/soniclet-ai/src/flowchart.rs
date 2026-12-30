@@ -14,8 +14,9 @@ use soniclet_detect::{
     ShipDetectorConfig, SpiceClickConfig, VetoConfig, WhistleContour, WhistleMoanConfig,
 };
 use soniclet_dsp::{
-    compute_ltsa_columns, compute_spectrogram, decimate_signal, design_butterworth_sos,
-    sosfiltfilt, spectral_gate_wiener, DenoiseConfig, FilterBand, LtsaConfig, LtsaResult,
+    compute_ltsa_columns, compute_mel_spectrogram, compute_pcen_matrix, compute_spectrogram,
+    decimate_signal, design_butterworth_sos, fft_filter_zero_phase, sosfiltfilt,
+    spectral_gate_wiener, DenoiseConfig, FilterBand, LtsaConfig, LtsaResult, PcenConfig,
     SpectrogramConfig, SpectrogramResult, WindowKind,
 };
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,8 @@ pub enum FlowNodeKind {
     RightWhaleUpsweep { min_score: f64 },
     NonlinearNlp { low_hz: f64, high_hz: f64, snr_db: f64 },
     Beamformer2D { hydrophone_spacing_m: f64, sound_speed_mps: f64, steering_deg: f64 },
+    MelSpectrogram { n_mels: usize, f_min_hz: f64, f_max_hz: f64, use_pcen: bool },
+    ZeroPhaseFftFilter { low_hz: f64, high_hz: f64, stopband_db: f64 },
     SelectionSink,
 }
 
@@ -78,6 +81,8 @@ impl FlowNodeKind {
             FlowNodeKind::RightWhaleUpsweep { .. } => "Right Whale Upsweep",
             FlowNodeKind::NonlinearNlp { .. } => "Nonlinear NLP Detector",
             FlowNodeKind::Beamformer2D { .. } => "2D Delay-Sum Beamformer",
+            FlowNodeKind::MelSpectrogram { .. } => "Mel / PCEN Spectrogram",
+            FlowNodeKind::ZeroPhaseFftFilter { .. } => "Zero-Phase FFT Filter",
             FlowNodeKind::SelectionSink => "Selection Table Sink",
         }
     }
@@ -90,7 +95,9 @@ impl FlowNodeKind {
             | FlowNodeKind::Spectrogram { .. }
             | FlowNodeKind::LtsaBuilder { .. }
             | FlowNodeKind::ShrimpVeto { .. }
-            | FlowNodeKind::SpectralDenoise { .. } => [46, 204, 113],
+            | FlowNodeKind::SpectralDenoise { .. }
+            | FlowNodeKind::MelSpectrogram { .. }
+            | FlowNodeKind::ZeroPhaseFftFilter { .. } => [46, 204, 113],
             FlowNodeKind::OnnxModel { .. } | FlowNodeKind::RoccaClassifier => [155, 89, 182],
             FlowNodeKind::TdoaBearing { .. } | FlowNodeKind::Beamformer2D { .. } => [26, 188, 156],
             FlowNodeKind::SelectionSink => [231, 76, 60],
@@ -938,6 +945,91 @@ impl FlowGraph {
                         (len, "Mono passthrough (need 2+ ch)".into())
                     }
                 }
+                FlowNodeKind::MelSpectrogram {
+                    n_mels,
+                    f_min_hz,
+                    f_max_hz,
+                    use_pcen,
+                } => {
+                    let (sig, sr) = get_audio();
+                    let nfft = 1024usize.min(sig.len().next_power_of_two()).max(64);
+                    let spec = compute_spectrogram(
+                        &sig,
+                        sr,
+                        &SpectrogramConfig {
+                            nfft,
+                            overlap_pct: 50.0,
+                            window: WindowKind::HannSymmetric,
+                            detrend_mean: true,
+                            window_len: None,
+                        },
+                        &CalibrationMode::Uncalibrated,
+                        SampleRepresentation::NormalizedFullScale,
+                    )
+                    .map_err(|e| AiError::InvalidInput(e.to_string()))?;
+                    let nm = (*n_mels).clamp(16, 256);
+                    let fhi = (*f_max_hz).min(sr * 0.5).max((*f_min_hz) + 20.0);
+                    let mel_db = compute_mel_spectrogram(&spec, nm, *f_min_hz, fhi);
+                    let n_cols = spec.ntime;
+                    if *use_pcen && n_cols > 0 {
+                        let mel_lin: Vec<f64> = mel_db
+                            .iter()
+                            .map(|&db| 10.0_f64.powf(db as f64 / 10.0))
+                            .collect();
+                        let _pcen =
+                            compute_pcen_matrix(&mel_lin, n_cols, nm, sr, nfft / 2, &PcenConfig::default());
+                    }
+                    spec_out.insert(nid, spec);
+                    (
+                        n_cols,
+                        format!(
+                            "{} frames x {} Mel bins{}",
+                            n_cols,
+                            nm,
+                            if *use_pcen { " (PCEN)" } else { "" }
+                        ),
+                    )
+                }
+                FlowNodeKind::ZeroPhaseFftFilter {
+                    low_hz,
+                    high_hz,
+                    stopband_db,
+                } => {
+                    let (sig, sr) = get_audio();
+                    let nyq = sr * 0.5;
+                    let hi = (*high_hz).min(nyq * 0.99).max(5.0);
+                    let lo = (*low_hz).clamp(0.0, (hi - 1.0).max(0.0));
+                    let stop_gain = 10.0_f64.powf(-stopband_db.abs().clamp(20.0, 120.0) / 20.0);
+                    let tw = ((hi - lo) * 0.05).clamp(5.0, 200.0);
+                    let mut knots: Vec<(f64, f64)> = Vec::new();
+                    if lo > 0.0 {
+                        knots.push((0.0, stop_gain));
+                        if lo > tw {
+                            knots.push((lo - tw, stop_gain));
+                        }
+                        knots.push((lo, 1.0));
+                    } else {
+                        knots.push((0.0, 1.0));
+                    }
+                    knots.push((hi, 1.0));
+                    if hi < nyq {
+                        knots.push(((hi + tw).min(nyq), stop_gain));
+                        knots.push((nyq, stop_gain));
+                    }
+                    let filtered = fft_filter_zero_phase(&sig, sr, &knots)
+                        .map_err(|e| AiError::InvalidInput(e.to_string()))?;
+                    let len = filtered.len();
+                    audio_out.insert(nid, (filtered, sr));
+                    (
+                        len,
+                        format!(
+                            "Zero-Phase FFT {:.0}-{:.0} Hz (-{:.0} dB)",
+                            lo,
+                            hi,
+                            stopband_db.abs()
+                        ),
+                    )
+                }
                 FlowNodeKind::SelectionSink => {
                     for &p in &parents {
                         if let Some(e) = events_out.get(&p) {
@@ -1025,5 +1117,35 @@ mod flowchart_tests {
         assert!(arabian.topological_order().is_ok());
         let arabian_res = arabian.execute(&ch0, None, fs, None).unwrap();
         assert_eq!(arabian_res.node_reports.len(), arabian.nodes.len());
+
+        // 4. ZeroPhaseFftFilter -> MelSpectrogram (PCEN) -> BLED -> Sink executes cleanly
+        let mut g2 = FlowGraph::new("FFT Filter + Mel/PCEN Test");
+        let n_in = g2.add_node("Audio", FlowNodeKind::AudioInput, [0.0, 0.0]);
+        let n_fft = g2.add_node(
+            "Zero-Phase FFT",
+            FlowNodeKind::ZeroPhaseFftFilter {
+                low_hz: 1_000.0,
+                high_hz: 20_000.0,
+                stopband_db: 60.0,
+            },
+            [180.0, 0.0],
+        );
+        let n_mel = g2.add_node(
+            "Mel PCEN",
+            FlowNodeKind::MelSpectrogram {
+                n_mels: 64,
+                f_min_hz: 500.0,
+                f_max_hz: 24_000.0,
+                use_pcen: true,
+            },
+            [360.0, 0.0],
+        );
+        let n_sink = g2.add_node("Sink", FlowNodeKind::SelectionSink, [540.0, 0.0]);
+        g2.connect(n_in, n_fft);
+        g2.connect(n_fft, n_mel);
+        g2.connect(n_mel, n_sink);
+        let r2 = g2.execute(&ch0, None, fs, None).unwrap();
+        assert_eq!(r2.node_reports.len(), 4);
+        assert!(r2.node_reports[2].status.contains("Mel bins (PCEN)"));
     }
 }

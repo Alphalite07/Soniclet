@@ -116,6 +116,158 @@ impl Default for SpiceBatchConfig {
     }
 }
 
+/// Au (1993) canonical odontocete click physical metrics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuClickMetrics {
+    pub peak_freq_hz: f64,
+    pub centroid_freq_hz: f64,
+    pub rms_bandwidth_hz: f64,
+    pub bw_3db_hz: f64,
+    pub bw_10db_hz: f64,
+    pub q_rms: f64,
+    pub duration_95_us: f64,
+    pub duration_97_us: f64,
+    pub excess_kurtosis: f64,
+}
+
+/// Compute Au (1993) click metrics from a bandpass-filtered click waveform and its power spectrum.
+pub fn compute_au_click_metrics(
+    click: &[f64],
+    sr: f64,
+    f_khz: &[f64],
+    msp_db: &[f64],
+) -> AuClickMetrics {
+    let mut peak_f = 0.0_f64;
+    let mut centroid_f = 0.0_f64;
+    let mut rms_bw = 0.0_f64;
+    let mut bw_3db = 0.0_f64;
+    let mut bw_10db = 0.0_f64;
+
+    if !f_khz.is_empty() && f_khz.len() == msp_db.len() {
+        let mut max_db = f64::NEG_INFINITY;
+        let mut max_idx = 0usize;
+        for (i, &db) in msp_db.iter().enumerate() {
+            if db > max_db {
+                max_db = db;
+                max_idx = i;
+            }
+        }
+        peak_f = f_khz[max_idx] * 1000.0;
+
+        // Linear power weights (shift by max_db for overflow-free f64 precision)
+        let mut p_sum = 0.0_f64;
+        let mut fp_sum = 0.0_f64;
+        let mut lin_p = Vec::with_capacity(msp_db.len());
+        for (&fk, &db) in f_khz.iter().zip(msp_db.iter()) {
+            let p = 10.0_f64.powf((db - max_db).max(-120.0) / 10.0);
+            let f_hz = fk * 1000.0;
+            lin_p.push(p);
+            p_sum += p;
+            fp_sum += f_hz * p;
+        }
+        if p_sum > 0.0 {
+            centroid_f = fp_sum / p_sum;
+            let var_f: f64 = f_khz
+                .iter()
+                .zip(lin_p.iter())
+                .map(|(&fk, &p)| {
+                    let df = fk * 1000.0 - centroid_f;
+                    df * df * p
+                })
+                .sum::<f64>()
+                / p_sum;
+            rms_bw = var_f.max(0.0).sqrt();
+        }
+
+        // -3 dB and -10 dB contiguous bandwidths around peak
+        let span_below = |drop_db: f64| -> f64 {
+            let thr = max_db - drop_db;
+            let mut lo = max_idx;
+            while lo > 0 && msp_db[lo - 1] >= thr {
+                lo -= 1;
+            }
+            let mut hi = max_idx;
+            while hi + 1 < msp_db.len() && msp_db[hi + 1] >= thr {
+                hi += 1;
+            }
+            ((f_khz[hi] - f_khz[lo]).max(0.0)) * 1000.0
+        };
+        bw_3db = span_below(3.0);
+        bw_10db = span_below(10.0);
+    }
+
+    let q_rms = if rms_bw > 1e-6 {
+        centroid_f / rms_bw
+    } else {
+        0.0
+    };
+
+    // 95% and 97% cumulative energy durations (D_95, D_97) + excess kurtosis
+    let mut dur_95_us = 0.0_f64;
+    let mut dur_97_us = 0.0_f64;
+    let mut kurt = 0.0_f64;
+    if !click.is_empty() && sr > 0.0 {
+        let total_e: f64 = click.iter().map(|&v| v * v).sum();
+        if total_e > 1e-30 {
+            let mut cum = 0.0_f64;
+            let (mut i025, mut i975) = (0usize, click.len() - 1);
+            let (mut i015, mut i985) = (0usize, click.len() - 1);
+            let (mut f025, mut f975, mut f015, mut f985) = (false, false, false, false);
+            for (i, &v) in click.iter().enumerate() {
+                cum += v * v;
+                let frac = cum / total_e;
+                if !f015 && frac >= 0.015 {
+                    i015 = i;
+                    f015 = true;
+                }
+                if !f025 && frac >= 0.025 {
+                    i025 = i;
+                    f025 = true;
+                }
+                if !f975 && frac >= 0.975 {
+                    i975 = i;
+                    f975 = true;
+                }
+                if !f985 && frac >= 0.985 {
+                    i985 = i;
+                    f985 = true;
+                }
+            }
+            dur_95_us = (i975.saturating_sub(i025) as f64 / sr) * 1e6;
+            dur_97_us = (i985.saturating_sub(i015) as f64 / sr) * 1e6;
+        }
+        let n = click.len() as f64;
+        let mean = click.iter().sum::<f64>() / n;
+        let mut m2 = 0.0_f64;
+        let mut m4 = 0.0_f64;
+        for &v in click {
+            let d = v - mean;
+            let d2 = d * d;
+            m2 += d2;
+            m4 += d2 * d2;
+        }
+        let var = m2 / n;
+        if var > 1e-30 {
+            let k = (m4 / n) / (var * var) - 3.0;
+            if k.is_finite() {
+                kurt = k;
+            }
+        }
+    }
+
+    AuClickMetrics {
+        peak_freq_hz: peak_f,
+        centroid_freq_hz: centroid_f,
+        rms_bandwidth_hz: rms_bw,
+        bw_3db_hz: bw_3db,
+        bw_10db_hz: bw_10db,
+        q_rms,
+        duration_95_us: dur_95_us,
+        duration_97_us: dur_97_us,
+        excess_kurtosis: kurt,
+    }
+}
+
 /// Complete Frasier (2020) SPICE click record matching Triton `cParams` & `TPWS1.mat` fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpiceClickFull {
@@ -132,6 +284,8 @@ pub struct SpiceClickFull {
     pub ici_ms: Option<f64>,
     pub msn_waveform: Vec<f64>,
     pub msp_spectrum_db: Vec<f64>,
+    #[serde(default)]
+    pub au_metrics: Option<AuClickMetrics>,
     pub event: DetectionEvent,
 }
 
@@ -425,11 +579,14 @@ pub fn run_spice_batch_detector(
         let stride = (n / 16_384).max(1);
         let mut samp_e: Vec<f64> = energy.iter().step_by(stride).copied().collect();
         samp_e.sort_by(|a, b| a.total_cmp(b));
-        // Median amplitude scaled by 1.15 accounts for dense click-bout inflation (~2 dB) while remaining scale-invariant
+        // For Gaussian noise N(0, sigma^2), median(x^2) = chi2_1(0.5) * sigma^2 = 0.454936423119572 * sigma^2.
+        // Dividing by chi2_1(0.5) yields an exact unbiased noise RMS estimator, and the 5-sigma Gaussian
+        // tail guard prevents false-positive floods at high sample rates (96–192 kHz).
+        const CHI2_1_MEDIAN: f64 = 0.454_936_423_119_572;
         let med_e = samp_e[samp_e.len() / 2].max(1e-24);
-        let rms_noise = med_e.sqrt() * 1.15;
+        let rms_noise = (med_e / CHI2_1_MEDIAN).sqrt();
         let lin_ratio = 10.0_f64.powf(cfg.snr_threshold_db / 20.0);
-        let ct = rms_noise * lin_ratio.max(2.0);
+        let ct = rms_noise * lin_ratio.max(5.0);
         (ct * ct, rms_noise, lin_ratio)
     };
 
@@ -461,10 +618,11 @@ pub fn run_spice_batch_detector(
         if seg_len < 12 {
             continue;
         }
-        let seg_smooth = fast_smooth(seg_e, 15);
-        let mut sorted_e = seg_e.to_vec();
-        sorted_e.sort_by(|a, b| a.total_cmp(b));
-        let exp_thresh = percentile(&sorted_e, cfg.energy_prctile);
+        let smooth_w = ((sample_rate * 75e-6).round() as usize).clamp(5, 15);
+        let seg_smooth = fast_smooth(seg_e, smooth_w);
+        let mut sorted_smooth = seg_smooth.clone();
+        sorted_smooth.sort_by(|a, b| a.total_cmp(b));
+        let exp_thresh = percentile(&sorted_smooth, cfg.energy_prctile).max(count_thresh_sq * 0.02);
 
         let mut cand_indices: Vec<usize> = Vec::new();
         for (k, &ev) in seg_e.iter().enumerate() {
@@ -489,10 +647,11 @@ pub fn run_spice_batch_detector(
         }
         raw_cands.push((g_start, g_prev));
 
-        // `sp_dt_HR_expandRegion.m`
+        // `sp_dt_HR_expandRegion.m` with sample-rate-scaled lookback window
         let mut expanded: Vec<(usize, usize)> = Vec::with_capacity(raw_cands.len());
-        let leftmost = 5usize.min(seg_len.saturating_sub(1));
-        let rightmost = seg_len.saturating_sub(6);
+        let lookback = ((sample_rate * 25e-6).round() as usize).clamp(1, 4);
+        let leftmost = lookback.min(seg_len.saturating_sub(1));
+        let rightmost = seg_len.saturating_sub(lookback + 1);
         for (cs, ce) in raw_cands {
             let max_e = seg_e[cs..=ce].iter().copied().fold(0.0f64, f64::max);
             let midx = (cs..=ce)
@@ -500,7 +659,7 @@ pub fn run_spice_batch_detector(
                 .unwrap_or(cs);
             let mut left_idx = midx.saturating_sub(1).max(leftmost);
             while left_idx > leftmost
-                && seg_smooth[left_idx - 4..=left_idx]
+                && seg_smooth[left_idx.saturating_sub(lookback)..=left_idx]
                     .iter()
                     .any(|&v| v > exp_thresh)
             {
@@ -508,7 +667,7 @@ pub fn run_spice_batch_detector(
             }
             let mut right_idx = (midx + 1).min(rightmost);
             while right_idx < rightmost
-                && seg_smooth[right_idx..=(right_idx + 4).min(seg_len - 1)]
+                && seg_smooth[right_idx..=(right_idx + lookback).min(seg_len - 1)]
                     .iter()
                     .any(|&v| v > exp_thresh)
             {
@@ -518,17 +677,14 @@ pub fn run_spice_batch_detector(
                 expanded.push((left_idx, right_idx));
             }
         }
-        // `sp_dt_HR_expandRegion.m`: merges expanded regions within `p.mergeThr` samples (line 44)
-        // and filters expanded sample span directly against `p.delphClickDurLims` (lines 51-53)
-        let expand_merge_samps = (cfg.merge_thr_us.round() as usize).max(1);
-        let merged_local = merge_intervals(expanded, expand_merge_samps);
-        let raw_dur_min = (cfg.min_dur_us.round() as usize).max(2);
-        let raw_dur_max = (cfg.max_dur_us.round() as usize).max(raw_dur_min + 1);
+        // Merge expanded regions using sample-rate-scaled `merge_gap_samps` and filter
+        // against sample-rate-scaled `min_dur_samps..=max_dur_samps` (unit-consistent across all Fs).
+        let merged_local = merge_intervals(expanded, merge_gap_samps);
         for (ls, le) in merged_local {
             let dur_samps = le.saturating_sub(ls);
             if le < seg_len.saturating_sub(2)
-                && dur_samps >= raw_dur_min
-                && dur_samps <= raw_dur_max
+                && dur_samps >= min_dur_samps
+                && dur_samps <= max_dur_samps
             {
                 hr_clicks.push((reg_s + ls, reg_s + le));
             }
@@ -562,21 +718,17 @@ pub fn run_spice_batch_detector(
         }
     }
     bg_sq_samples.sort_by(|a, b| a.total_cmp(b));
-    let est_noise = if use_snr_mode {
-        bg_sq_samples
+    let est_noise = {
+        let med_bg = bg_sq_samples
             .get(bg_sq_samples.len() / 2)
             .copied()
             .unwrap_or(1e-24)
-            .max(1e-24)
-            .sqrt()
-            * 1.15
-    } else {
-        bg_sq_samples
-            .get(bg_sq_samples.len() / 2)
-            .copied()
-            .unwrap_or(1e-24)
-            .max(1e-24)
-            .sqrt()
+            .max(1e-24);
+        if use_snr_mode {
+            (med_bg / 0.454_936_423_119_572).sqrt()
+        } else {
+            med_bg.sqrt()
+        }
     };
 
     let sub_db = 10.0 * (sample_rate / fft_size as f64).log10();
@@ -702,7 +854,7 @@ pub fn run_spice_batch_detector(
             let nd = high_i.saturating_sub(low_i) + 1;
             let halves = nd.div_ceil(2);
             let h1_end = (low_i + halves).min(env.len() - 1);
-            let h2_start = (low_i + halves + 1).min(env.len() - 1);
+            let h2_start = (low_i + halves).min(env.len() - 1);
             let env1max = env[low_i..=h1_end].iter().copied().fold(0.0f64, f64::max);
             let env2max = env[h2_start..].iter().copied().fold(0.0f64, f64::max);
             (nd, env1max - env2max)
@@ -733,6 +885,7 @@ pub fn run_spice_batch_detector(
         };
         if fails_thresh
             || delta_env < cfg.d_ev_min
+            || delta_env > cfg.d_ev_max
             || peak_freq_khz < cfg.cut_peak_below_khz
             || peak_freq_khz > cfg.cut_peak_above_khz
             || n_dur_samps < min_dur_samps
@@ -741,15 +894,28 @@ pub fn run_spice_batch_detector(
             continue;
         }
 
-        // Peak sample index for centered `MSN` waveform snippet (`ts_win` samples)
-        let peak_rel = click
+        // Sub-sample peak timing via parabolic interpolation on the Hilbert analytic envelope
+        let env_peak_rel = env
             .iter()
             .enumerate()
-            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .max_by(|a, b| a.1.total_cmp(b.1))
             .map(|(i, _)| i)
             .unwrap_or(click.len() / 2);
-        let peak_idx = cs + peak_rel;
-        let peak_time_sec = peak_idx as f64 / sample_rate;
+        let sub_off = if env_peak_rel > 0 && env_peak_rel + 1 < env.len() {
+            let yl = env[env_peak_rel - 1];
+            let yc = env[env_peak_rel];
+            let yr = env[env_peak_rel + 1];
+            let denom = 2.0 * (yl - 2.0 * yc + yr);
+            if denom.abs() > 1e-12 {
+                ((yl - yr) / denom).clamp(-0.5, 0.5)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let peak_idx = cs + env_peak_rel;
+        let peak_time_sec = (cs as f64 + env_peak_rel as f64 + sub_off) / sample_rate;
         let start_sec = cs as f64 / sample_rate;
         let end_sec = ce as f64 / sample_rate;
 
@@ -762,6 +928,8 @@ pub fn run_spice_batch_detector(
             }
         }
 
+        let au_metrics = compute_au_click_metrics(click, sample_rate, &f_khz, &msp);
+
         let event = DetectionEvent {
             start_sec,
             end_sec,
@@ -773,8 +941,12 @@ pub fn run_spice_batch_detector(
             label: cfg.label.clone(),
             detector: "SPICE_v1.0".into(),
             notes: format!(
-                "RLpp={:.1} dB, fpk={:.1} kHz, dur={:.0} us, dEnv={:.2}",
-                pp_signal_db, peak_freq_khz, env_dur_us, delta_env
+                "RLpp={:.1} dB, fpk={:.1} kHz, fc={:.1} kHz, dur={:.0} us, dEnv={:.2}",
+                pp_signal_db,
+                peak_freq_khz,
+                au_metrics.centroid_freq_hz / 1000.0,
+                env_dur_us,
+                delta_env
             ),
         };
 
@@ -792,6 +964,7 @@ pub fn run_spice_batch_detector(
             ici_ms: None,
             msn_waveform: msn,
             msp_spectrum_db: msp,
+            au_metrics: Some(au_metrics),
             event,
         });
     }
@@ -1108,7 +1281,7 @@ pub fn run_spice_click_detector(
                 overlap_pct: 0.0,
                 window: WindowKind::HannSymmetric,
                 detrend_mean: true,
-                window_len: None,
+                window_len: Some(copy_n),
             },
             &CalibrationMode::Uncalibrated,
             SampleRepresentation::NormalizedFullScale,

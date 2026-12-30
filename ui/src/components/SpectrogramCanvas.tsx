@@ -3,6 +3,7 @@ import {
   Check,
   Copy,
   Download,
+  Microscope,
   Play,
   Repeat,
   RotateCcw,
@@ -16,11 +17,14 @@ import {
 import type {
   DetectorHit,
   DspParams,
+  GroundTruthEvent,
   PitchContourResult,
   ProgressEventPayload,
   SegmentationScanResult,
   SelectionRow,
   SpectrogramTile,
+  TrackedContourOverlay,
+  VetoedCandidate,
   WorkspaceTool,
 } from '../types/soniclet';
 import {
@@ -34,6 +38,10 @@ import {
 interface SpectrogramCanvasProps {
   tile: SpectrogramTile | null;
   underlayTile?: SpectrogramTile | null;
+  altTile?: SpectrogramTile | null;
+  splitX?: number;
+  onChangeSplitX?: (x: number) => void;
+  altLabel?: string;
   params: DspParams;
   totalDurationSec: number;
   viewStartSec: number;
@@ -46,6 +54,11 @@ interface SpectrogramCanvasProps {
   selections: SelectionRow[];
   selectedRowId?: string | null;
   hits: DetectorHit[];
+  contours?: TrackedContourOverlay[];
+  vetoedCandidates?: VetoedCandidate[];
+  groundTruth?: GroundTruthEvent[];
+  diffStatusByHitId?: Record<string, 'tp' | 'fp'>;
+  matchedGtIndices?: Set<number>;
   densityHistogram?: number[];
   segmentationMask?: SegmentationScanResult | null;
   title: string;
@@ -73,11 +86,25 @@ interface SpectrogramCanvasProps {
   onPlaySelection?: (sel: SelectionRow) => void;
   onPlaySelectionLoop?: (sel: SelectionRow) => void;
   onRunQuickDetector?: () => void;
+  onInspectDetection?: (target: {
+    tStart: number;
+    tEnd: number;
+    fLow: number;
+    fHigh: number;
+    label: string;
+    detector?: string;
+    snrDb?: number;
+    selectionId?: string;
+  }) => void;
 }
 
 export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
   tile,
   underlayTile = null,
+  altTile = null,
+  splitX,
+  onChangeSplitX,
+  altLabel = '4-Stage WMD',
   params,
   totalDurationSec,
   viewStartSec,
@@ -90,6 +117,11 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
   selections,
   selectedRowId,
   hits,
+  contours,
+  vetoedCandidates,
+  groundTruth,
+  diffStatusByHitId,
+  matchedGtIndices,
   densityHistogram,
   segmentationMask = null,
   title,
@@ -117,6 +149,7 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
   onPlaySelection,
   onPlaySelectionLoop,
   onRunQuickDetector,
+  onInspectDetection,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const boxCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -143,9 +176,11 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
     t: number;
     f: number;
     selection?: SelectionRow;
+    hit?: DetectorHit;
   } | null>(null);
   const [draggingHandle, setDraggingHandle] = useState<'min' | 'max' | null>(null);
   const [minimapDrag, setMinimapDrag] = useState<'move' | 'left' | 'right' | null>(null);
+  const [draggingSplit, setDraggingSplit] = useState(false);
 
   const minimapGrabOffsetRef = useRef<number>(0);
   const dragBarBoundsRef = useRef<{ min: number; max: number } | null>(null);
@@ -201,6 +236,17 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
   const underlayUvOffsetX = underlayTile
     ? (viewStartSec - underlayTile.tStart) / Math.max(1e-6, underlayTile.tEnd - underlayTile.tStart)
     : 0;
+  const altUvScaleX = altTile
+    ? (viewEndSec - viewStartSec) / Math.max(1e-6, altTile.tEnd - altTile.tStart)
+    : uvScaleX;
+  const altUvOffsetX = altTile
+    ? (viewStartSec - altTile.tStart) / Math.max(1e-6, altTile.tEnd - altTile.tStart)
+    : uvOffsetX;
+
+  const activeSplitX =
+    altTile && splitX !== undefined && Number.isFinite(splitX) && splitX >= 0
+      ? Math.max(0.02, Math.min(0.98, splitX))
+      : -1;
 
   const uniformsRef = useRef<SpectrogramRenderUniforms>({
     minDb: params.minDb,
@@ -213,8 +259,11 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
     uvScale: [uvScaleX, 1],
     underlayUvOffset: [underlayUvOffsetX, 0],
     underlayUvScale: [underlayUvScaleX, 1],
+    altUvOffset: [altUvOffsetX, 0],
+    altUvScale: [altUvScaleX, 1],
     freqMinNorm,
     freqMaxNorm,
+    splitX: activeSplitX,
   });
   uniformsRef.current = {
     minDb: params.minDb,
@@ -227,8 +276,11 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
     uvScale: [uvScaleX, 1],
     underlayUvOffset: [underlayUvOffsetX, 0],
     underlayUvScale: [underlayUvScaleX, 1],
+    altUvOffset: [altUvOffsetX, 0],
+    altUvScale: [altUvScaleX, 1],
     freqMinNorm,
     freqMaxNorm,
+    splitX: activeSplitX,
   };
 
   useEffect(() => {
@@ -256,7 +308,14 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
     }
   }, [underlayTile]);
 
-  // Pure-GPU uniform render (instant 120 FPS UV pan/zoom preview + GPU frequency zoom + zero-upload sliders)
+  // Upload alternate Split-Curtain tile ONLY when altTile reference changes (0 texUploadCount on split drag!)
+  useEffect(() => {
+    if (rendererRef.current) {
+      rendererRef.current.uploadAltTile(altTile ?? null);
+    }
+  }, [altTile]);
+
+  // Pure-GPU uniform render (instant 120 FPS UV pan/zoom preview + GPU frequency zoom + Split Curtain + zero-upload sliders)
   useEffect(() => {
     if (tile && rendererRef.current) {
       rendererRef.current.render(uniformsRef.current);
@@ -264,6 +323,8 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
   }, [
     tile,
     underlayTile,
+    altTile,
+    activeSplitX,
     viewStartSec,
     viewEndSec,
     freqMinNorm,
@@ -275,6 +336,25 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
     params.colormap,
     params.logFreq,
   ]);
+
+  // Draggable GPU Split Curtain handle (0 IPC, 0 texImage2D uploads!)
+  useEffect(() => {
+    if (!draggingSplit || !onChangeSplitX) return;
+    const onMove = (ev: MouseEvent) => {
+      const el = overlayRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const frac = Math.max(0.02, Math.min(0.98, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+      onChangeSplitX(frac);
+    };
+    const onUp = () => setDraggingSplit(false);
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [draggingSplit, onChangeSplitX]);
 
   // Mount ResizeObserver ONCE and read latest uniforms from ref (never tears down on params change!)
   useEffect(() => {
@@ -471,6 +551,24 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
     [showOverlays, selections, viewStartSec, viewEndSec, freqToYNormFromTop],
   );
 
+  const findHitAtPoint = useCallback(
+    (xPx: number, yPx: number, rectW: number, rectH: number): DetectorHit | null => {
+      if (!showOverlays || rectW <= 0 || rectH <= 0 || hits.length === 0) return null;
+      const spanT = Math.max(1e-6, viewEndSec - viewStartSec);
+      for (let i = hits.length - 1; i >= 0; i--) {
+        const h = hits[i];
+        const x0 = ((h.tStart - viewStartSec) / spanT) * rectW;
+        const x1 = Math.max(x0 + 8, ((h.tEnd - viewStartSec) / spanT) * rectW);
+        if (xPx < x0 - 4 || xPx > x1 + 4) continue;
+        const y0 = freqToYNormFromTop(h.fHigh) * rectH;
+        const y1 = Math.max(y0 + 8, freqToYNormFromTop(h.fLow) * rectH);
+        if (yPx >= y0 - 4 && yPx <= y1 + 4) return h;
+      }
+      return null;
+    },
+    [showOverlays, hits, viewStartSec, viewEndSec, freqToYNormFromTop],
+  );
+
   // Hardware-accelerated 2D <canvas> overlay for 50,000+ selections & detector hits (zero DOM thrashing on mousemove!)
   useEffect(() => {
     const c = boxCanvasRef.current;
@@ -571,21 +669,156 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
       }
     }
 
-    // Draw detector hits (dashed amber)
+    // Draw Ground Truth boxes (dashed emerald when matched TP, dashed amber with FN tag when missed)
+    if (groundTruth && groundTruth.length > 0 && yAxisUnit === 'Hz') {
+      ctx.save();
+      ctx.lineWidth = 1.5 * dpr;
+      ctx.setLineDash([5 * dpr, 3 * dpr]);
+      ctx.font = `${Math.round(9.5 * dpr)}px "JetBrains Mono", monospace`;
+      for (let i = 0; i < groundTruth.length; i++) {
+        const gt = groundTruth[i];
+        if (gt.end_sec < viewStartSec || gt.start_sec > viewEndSec) continue;
+        const matched = matchedGtIndices ? matchedGtIndices.has(i) : false;
+        const x = ((gt.start_sec - viewStartSec) / spanT) * w;
+        const bw = Math.max(4 * dpr, ((gt.end_sec - gt.start_sec) / spanT) * w);
+        const yTop = freqToYNormFromTop(gt.high_freq_hz) * h;
+        const yBot = freqToYNormFromTop(gt.low_freq_hz) * h;
+        const bh = Math.max(5 * dpr, yBot - yTop);
+        ctx.strokeStyle = matched ? colOk : colWarn;
+        ctx.strokeRect(x, yTop, bw, bh);
+        if (gt.contour && gt.contour.length >= 2) {
+          ctx.beginPath();
+          let started = false;
+          for (let k = 0; k < gt.contour.length; k++) {
+            const [ct, cf] = gt.contour[k];
+            if (ct < viewStartSec || ct > viewEndSec) continue;
+            const cx = ((ct - viewStartSec) / spanT) * w;
+            const cy = freqToYNormFromTop(cf) * h;
+            if (!started) {
+              ctx.moveTo(cx, cy);
+              started = true;
+            } else {
+              ctx.lineTo(cx, cy);
+            }
+          }
+          if (started) ctx.stroke();
+        }
+        if (!matched) {
+          const tag = `FN · ${gt.label}`;
+          const tw = ctx.measureText(tag).width + 6 * dpr;
+          const th = 12 * dpr;
+          const ly = Math.max(th, yTop - 2 * dpr);
+          ctx.fillStyle = colSurface;
+          ctx.fillRect(x, ly - th, tw, th);
+          ctx.fillStyle = colWarn;
+          ctx.fillText(tag, x + 3 * dpr, ly - 2.5 * dpr);
+        }
+      }
+      ctx.restore();
+    }
+
+    // Draw Vetoed Candidates (dashed slate/amber outlines with veto reason badge)
+    if (vetoedCandidates && vetoedCandidates.length > 0 && yAxisUnit === 'Hz') {
+      ctx.save();
+      ctx.lineWidth = Math.max(1, dpr);
+      ctx.setLineDash([2 * dpr, 3 * dpr]);
+      ctx.font = `${Math.round(9 * dpr)}px "JetBrains Mono", monospace`;
+      const showVetoLabels = vetoedCandidates.length <= 40;
+      const bwHalfHz = Math.max(250, (activeFMax - activeFMin) * 0.04);
+      for (let i = 0; i < vetoedCandidates.length; i++) {
+        const vc = vetoedCandidates[i];
+        if (vc.end_sec < viewStartSec || vc.start_sec > viewEndSec) continue;
+        const x = ((vc.start_sec - viewStartSec) / spanT) * w;
+        const bw = Math.max(4 * dpr, ((vc.end_sec - vc.start_sec) / spanT) * w);
+        const fHi = Math.min(activeFMax, vc.peak_freq_hz + bwHalfHz);
+        const fLo = Math.max(activeFMin, vc.peak_freq_hz - bwHalfHz);
+        const yTop = freqToYNormFromTop(fHi) * h;
+        const yBot = freqToYNormFromTop(fLo) * h;
+        const bh = Math.max(6 * dpr, yBot - yTop);
+        const isShrimp = vc.veto_reason === 'shrimp_cavitation';
+        ctx.strokeStyle = isShrimp ? 'rgba(245, 158, 11, 0.78)' : 'rgba(148, 163, 184, 0.75)';
+        ctx.strokeRect(x, yTop, bw, bh);
+        if (showVetoLabels) {
+          const shortReason =
+            vc.veto_reason === 'shrimp_cavitation'
+              ? 'Veto:Shrimp'
+              : vc.veto_reason === 'echo_lockout'
+                ? 'Veto:Echo'
+                : vc.veto_reason === 'clipped'
+                  ? 'Veto:Clip'
+                  : vc.veto_reason === 'harmonic_rejected'
+                    ? 'Veto:Harmonic'
+                    : vc.veto_reason === 'loner_click'
+                      ? 'Veto:Loner'
+                      : 'Veto';
+          ctx.fillStyle = isShrimp ? 'rgba(245, 158, 11, 0.92)' : 'rgba(148, 163, 184, 0.9)';
+          ctx.fillText(shortReason, x + 2 * dpr, Math.max(10 * dpr, yTop - 2 * dpr));
+        }
+      }
+      ctx.restore();
+    }
+
+    // Draw detector hits (TP green / FP red when diffStatusByHitId provided, else dashed amber)
     if (hits.length > 0) {
       ctx.save();
-      ctx.strokeStyle = colWarn;
-      ctx.lineWidth = Math.max(1, dpr);
-      ctx.setLineDash([4 * dpr, 3 * dpr]);
+      ctx.lineWidth = Math.max(1.25, 1.25 * dpr);
       for (let i = 0; i < hits.length; i++) {
         const hit = hits[i];
         if (hit.tEnd < viewStartSec || hit.tStart > viewEndSec) continue;
+        const diffState = diffStatusByHitId?.[hit.id];
+        ctx.strokeStyle =
+          diffState === 'tp' ? colOk : diffState === 'fp' ? colErr : colWarn;
+        ctx.setLineDash(diffState ? [] : [4 * dpr, 3 * dpr]);
         const x = ((hit.tStart - viewStartSec) / spanT) * w;
         const bw = Math.max(2 * dpr, ((hit.tEnd - hit.tStart) / spanT) * w);
         const yTop = freqToYNormFromTop(hit.fHigh) * h;
         const yBot = freqToYNormFromTop(hit.fLow) * h;
         const bh = Math.max(3 * dpr, yBot - yTop);
         ctx.strokeRect(x, yTop, bw, bh);
+      }
+      ctx.restore();
+    }
+
+    // Draw Exact Rust Tracked Whistle/Contour Polylines (emerald/cyan glow)
+    if (contours && contours.length > 0 && yAxisUnit === 'Hz') {
+      ctx.save();
+      const palette = ['#22d3ee', '#34d399', '#a78bfa', '#f472b6', '#fbbf24'];
+      ctx.lineWidth = 2.2 * dpr;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.font = `${Math.round(9.5 * dpr)}px "JetBrains Mono", monospace`;
+      for (let cIdx = 0; cIdx < contours.length; cIdx++) {
+        const ct = contours[cIdx];
+        if (!ct.points_t_f || ct.points_t_f.length < 2) continue;
+        const col = palette[cIdx % palette.length];
+        ctx.strokeStyle = col;
+        ctx.beginPath();
+        let started = false;
+        let firstX = 0;
+        let firstY = 0;
+        for (let k = 0; k < ct.points_t_f.length; k++) {
+          const [t, f] = ct.points_t_f[k];
+          if (t < viewStartSec || t > viewEndSec || !Number.isFinite(f)) continue;
+          const x = ((t - viewStartSec) / spanT) * w;
+          const y = freqToYNormFromTop(f) * h;
+          if (!started) {
+            ctx.moveTo(x, y);
+            firstX = x;
+            firstY = y;
+            started = true;
+          } else {
+            ctx.lineTo(x, y);
+          }
+        }
+        if (started) {
+          ctx.stroke();
+          ctx.fillStyle = colSurface;
+          const lbl = ct.train_id != null ? `T${ct.train_id}` : `C${ct.detection_index + 1}`;
+          const tw = ctx.measureText(lbl).width + 4 * dpr;
+          ctx.fillRect(firstX, Math.max(0, firstY - 12 * dpr), tw, 11 * dpr);
+          ctx.fillStyle = col;
+          ctx.fillText(lbl, firstX + 2 * dpr, Math.max(9 * dpr, firstY - 3 * dpr));
+        }
       }
       ctx.restore();
     }
@@ -696,6 +929,11 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
     showOverlays,
     selections,
     hits,
+    contours,
+    vetoedCandidates,
+    groundTruth,
+    diffStatusByHitId,
+    matchedGtIndices,
     selectedRowId,
     viewStartSec,
     viewEndSec,
@@ -1398,6 +1636,40 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
             if (effectiveTool === 'trace' && onFinishTrace) {
               e.stopPropagation();
               onFinishTrace();
+              return;
+            }
+            if (onInspectDetection) {
+              const rect = e.currentTarget.getBoundingClientRect();
+              const rx = e.clientX - rect.left;
+              const ry = e.clientY - rect.top;
+              const sel = findSelectionAtPoint(rx, ry, rect.width, rect.height);
+              if (sel) {
+                e.stopPropagation();
+                onInspectDetection({
+                  tStart: sel.beginTimeSec,
+                  tEnd: sel.endTimeSec,
+                  fLow: sel.lowFreqHz,
+                  fHigh: sel.highFreqHz,
+                  label: sel.species !== 'Unassigned' ? sel.species : sel.label,
+                  detector: sel.label,
+                  snrDb: sel.snrDb,
+                  selectionId: sel.id,
+                });
+                return;
+              }
+              const hit = findHitAtPoint(rx, ry, rect.width, rect.height);
+              if (hit) {
+                e.stopPropagation();
+                onInspectDetection({
+                  tStart: hit.tStart,
+                  tEnd: hit.tEnd,
+                  fLow: hit.fLow,
+                  fHigh: hit.fHigh,
+                  label: hit.label,
+                  detector: hit.detector,
+                  snrDb: hit.snrDb,
+                });
+              }
             }
           }}
           onContextMenu={(e) => {
@@ -1408,9 +1680,12 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
             const tAt = viewStartSec + (rx / Math.max(1, rect.width)) * (viewEndSec - viewStartSec);
             const fAt = yNormToFreq(1 - ry / Math.max(1, rect.height));
             const hitSel = findSelectionAtPoint(rx, ry, rect.width, rect.height);
+            const detHit = hitSel ? null : findHitAtPoint(rx, ry, rect.width, rect.height);
             if (hitSel) {
               onSelectSelection?.(hitSel.id);
               setCtxMenu({ x: e.clientX, y: e.clientY, t: tAt, f: fAt, selection: hitSel });
+            } else if (detHit) {
+              setCtxMenu({ x: e.clientX, y: e.clientY, t: tAt, f: fAt, hit: detHit });
             } else {
               setCtxMenu({ x: e.clientX, y: e.clientY, t: tAt, f: fAt });
             }
@@ -1421,6 +1696,44 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
             ref={boxCanvasRef}
             className="absolute inset-0 w-full h-full pointer-events-none"
           />
+
+          {/* Pure-GPU Split Curtain Handle & Comparison Labels (0 IPC, 0 texImage2D) */}
+          {activeSplitX >= 0 && (
+            <>
+              <div className="absolute bottom-2 left-2 px-1.5 py-0.5 rounded-xs bg-[var(--bg-surface)]/90 border border-[var(--border)] text-[9.5px] font-mono-num text-[var(--text-primary)] pointer-events-none">
+                Raw STFT
+              </div>
+              <div className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded-xs bg-[var(--bg-surface)]/90 border border-[var(--accent)]/50 text-[9.5px] font-mono-num text-[var(--accent)] pointer-events-none">
+                {altLabel}
+              </div>
+              <div
+                data-testid="split-curtain-handle"
+                role="slider"
+                aria-label="Split Curtain Position"
+                aria-valuemin={2}
+                aria-valuemax={98}
+                aria-valuenow={Math.round(activeSplitX * 100)}
+                tabIndex={0}
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  e.preventDefault();
+                  setDraggingSplit(true);
+                }}
+                onKeyDown={(e) => {
+                  if (!onChangeSplitX) return;
+                  if (e.key === 'ArrowLeft') onChangeSplitX(Math.max(0.02, activeSplitX - 0.03));
+                  if (e.key === 'ArrowRight') onChangeSplitX(Math.min(0.98, activeSplitX + 0.03));
+                }}
+                className="absolute top-0 bottom-0 w-4 -ml-2 cursor-ew-resize z-20 flex items-center justify-center group"
+                style={{ left: `${activeSplitX * 100}%` }}
+                title="Drag GPU Split Curtain to compare Raw STFT vs Denoised / PCEN (0 IPC)"
+              >
+                <div className="w-5 h-7 rounded-sm bg-[var(--bg-elevated)] border border-[var(--accent)] shadow-md flex items-center justify-center text-[9px] font-mono-num text-[var(--accent)] group-hover:scale-105 transition-transform">
+                  ⇔
+                </div>
+              </div>
+            </>
+          )}
 
           {/* Playhead Line */}
           {playheadPct >= 0 && playheadPct <= 100 && (
@@ -1606,6 +1919,29 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
               <div className="px-3 py-1 text-[10px] uppercase font-mono-num text-[var(--accent)] truncate">
                 Selection: {ctxMenu.selection.species !== 'Unassigned' ? ctxMenu.selection.species : ctxMenu.selection.label}
               </div>
+              {onInspectDetection && (
+                <button
+                  type="button"
+                  className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] flex items-center gap-2 text-[var(--accent)] font-medium"
+                  onClick={() => {
+                    const s = ctxMenu.selection!;
+                    onInspectDetection({
+                      tStart: s.beginTimeSec,
+                      tEnd: s.endTimeSec,
+                      fLow: s.lowFreqHz,
+                      fHigh: s.highFreqHz,
+                      label: s.species !== 'Unassigned' ? s.species : s.label,
+                      detector: s.label,
+                      snrDb: s.snrDb,
+                      selectionId: s.id,
+                    });
+                    setCtxMenu(null);
+                  }}
+                >
+                  <Microscope className="w-3.5 h-3.5 text-[var(--accent)]" />
+                  Inspect in Detection Microscope
+                </button>
+              )}
               {onPlaySelection && (
                 <button
                   type="button"
@@ -1696,6 +2032,34 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
                   Delete Selection (Del)
                 </button>
               )}
+              <div className="my-1 border-t border-[var(--border)]" />
+            </>
+          )}
+          {!ctxMenu.selection && ctxMenu.hit && onInspectDetection && (
+            <>
+              <div className="px-3 py-1 text-[10px] uppercase font-mono-num text-[var(--accent)] truncate">
+                Detection: {ctxMenu.hit.label}
+              </div>
+              <button
+                type="button"
+                className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] flex items-center gap-2 text-[var(--accent)] font-medium"
+                onClick={() => {
+                  const h = ctxMenu.hit!;
+                  onInspectDetection({
+                    tStart: h.tStart,
+                    tEnd: h.tEnd,
+                    fLow: h.fLow,
+                    fHigh: h.fHigh,
+                    label: h.label,
+                    detector: h.detector,
+                    snrDb: h.snrDb,
+                  });
+                  setCtxMenu(null);
+                }}
+              >
+                <Microscope className="w-3.5 h-3.5 text-[var(--accent)]" />
+                Inspect in Detection Microscope
+              </button>
               <div className="my-1 border-t border-[var(--border)]" />
             </>
           )}

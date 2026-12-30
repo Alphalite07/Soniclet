@@ -25,7 +25,8 @@ export type SubModeId =
   | 'triton'
   | 'raven'
   | 'compare'
-  | 'pcen';
+  | 'pcen'
+  | 'glassbox';
 
 export type WorkspaceTool = 'select' | 'pan' | 'zoom' | 'trace';
 
@@ -241,6 +242,7 @@ export interface DetectorRunOutput {
   densityHistogram?: number[];
   totalDetectionsFound?: number;
   downsampledForDisplay?: boolean;
+  telemetry?: DetectorTelemetryBundle | null;
 }
 
 export interface SpeciesPreset {
@@ -619,4 +621,152 @@ export interface PresenceBoutsResult {
   mean_bout_dur_sec: number;
   bins: PresenceBin[];
   bouts: CallBout[];
+}
+
+export type VetoReason =
+  | 'below_threshold'
+  | 'shrimp_cavitation'
+  | 'duration_out_of_bounds'
+  | 'frequency_out_of_bounds'
+  | 'clipped'
+  | 'harmonic_rejected'
+  | 'echo_lockout'
+  | 'loner_click'
+  | 'low_consistency';
+
+export interface VetoedCandidate {
+  start_sec: number;
+  end_sec: number;
+  peak_freq_hz: number;
+  stat_value: number;
+  veto_reason: VetoReason;
+  detail: string;
+}
+
+export interface TrackedContourOverlay {
+  detection_index: number;
+  points_t_f: [number, number][];
+  train_id?: number | null;
+  bearing_deg?: number | null;
+  bearing_err_deg?: number | null;
+}
+
+export interface ClippingReport {
+  clipped_samples: number;
+  total_samples: number;
+  clipped_fraction: number;
+  peak_abs: number;
+}
+
+export interface DetectorTelemetryBundle {
+  method: string;
+  stat_unit: string;
+  times_sec: number[];
+  decision_curve: number[];
+  noise_floor_curve: number[];
+  threshold_curve: number[];
+  hysteresis_off_curve: number[];
+  accepted_contours: TrackedContourOverlay[];
+  vetoed_candidates: VetoedCandidate[];
+  nyquist_warnings: string[];
+  clipping_report?: ClippingReport | null;
+}
+
+export interface AuClickMetrics {
+  peak_freq_hz: number;
+  centroid_freq_hz: number;
+  rms_bandwidth_hz: number;
+  bw_3db_hz: number;
+  bw_10db_hz: number;
+  q_rms: number;
+  duration_95_us: number;
+  duration_97_us: number;
+  excess_kurtosis: number;
+}
+
+export interface PhysicsMetricEntry {
+  name: string;
+  value: string;
+  unit: string;
+  threshold: string;
+  status: 'pass' | 'warn' | 'fail' | 'info' | string;
+}
+
+export interface DetectionMicroscopeBundle {
+  start_sec: number;
+  end_sec: number;
+  sample_rate: number;
+  times_ms: number[];
+  raw_waveform: number[];
+  filtered_waveform: number[];
+  hilbert_envelope: number[];
+  d95_start_ms: number;
+  d95_end_ms: number;
+  onset_ms: number;
+  peak_ms: number;
+  precursor_ms: number | null;
+  psd_freqs_khz: number[];
+  psd_db: number[];
+  template_db: number[] | null;
+  au_metrics: AuClickMetrics;
+  spwvd_cols: number;
+  spwvd_rows: number;
+  spwvd_times_ms: number[];
+  spwvd_freqs_khz: number[];
+  spwvd_db: number[];
+  scorecard: PhysicsMetricEntry[];
+}
+
+export interface GroundTruthEvent {
+  start_sec: number;
+  end_sec: number;
+  low_freq_hz: number;
+  high_freq_hz: number;
+  peak_freq_hz: number;
+  label: string;
+  onset_sec?: number | null;
+  contour: [number, number][];
+}
+
+export interface SyntheticSceneMeta {
+  id: string;
+  title: string;
+  description: string;
+  snr_db: number;
+  sample_rate: number;
+  channels: number;
+  duration_sec: number;
+  recommended_detector: string;
+  expected_physics_note: string;
+}
+
+export interface SyntheticProofLoadResult {
+  summary: AudioSummary;
+  scene: SyntheticSceneMeta;
+  ground_truth: GroundTruthEvent[];
+}
+
+export interface OfflineReclassifyResult {
+  mode: string;
+  summary: string;
+  accepted_count?: number;
+  total_clicks?: number;
+  mht?: {
+    trains: Array<{
+      train_id: number;
+      click_indices: number[];
+      start_sec: number;
+      end_sec: number;
+      mean_ici_ms: number;
+      ici_cv: number;
+      mean_peak_freq_khz: number;
+      mean_bearing_deg?: number | null;
+      species_class: string;
+      confidence: number;
+      chi2_score: number;
+    }>;
+    rejected_shrimp_indices: number[];
+    rejected_echo_indices: number[];
+    summary: string;
+  };
 }

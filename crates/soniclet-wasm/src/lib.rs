@@ -630,4 +630,50 @@ impl SonicletWasmEngine {
             .compute_presence_bouts(times_json, total_duration_sec, bin_sec, max_bout_gap_sec)
             .map_err(|e| JsValue::from_str(&e))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn inspect_detection_microscope(
+        &mut self,
+        channel: Option<usize>,
+        start_sec: f64,
+        end_sec: f64,
+        low_hz: f64,
+        high_hz: f64,
+        label: String,
+        detector: String,
+        snr_db: f64,
+    ) -> Result<String, JsValue> {
+        self.inner
+            .inspect_detection_microscope(
+                channel.unwrap_or(0),
+                start_sec,
+                end_sec,
+                low_hz,
+                high_hz,
+                label,
+                detector,
+                snr_db,
+            )
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn load_synthetic_proof_scene(
+        &mut self,
+        scene_id: String,
+        snr_db: f64,
+    ) -> Result<String, JsValue> {
+        self.inner
+            .load_synthetic_proof_scene(scene_id, snr_db)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn reclassify_clicks_offline(
+        &mut self,
+        mode: String,
+        params_json: Option<String>,
+    ) -> Result<String, JsValue> {
+        self.inner
+            .reclassify_clicks_offline(mode, params_json)
+            .map_err(|e| JsValue::from_str(&e))
+    }
 }

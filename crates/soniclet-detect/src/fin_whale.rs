@@ -102,17 +102,47 @@ pub fn run_fin_whale_index(ltsa: &LtsaResult, cfg: &FinWhaleConfig) -> FinWhaleI
 
     let bouts = merge_spans(spans, cfg.min_bout_sec, 86_400.0, dt * 3.0)
         .into_iter()
-        .map(|(start_sec, end_sec, snr_db)| DetectionEvent {
-            start_sec,
-            end_sec,
-            low_freq_hz: cfg.call_low_hz,
-            high_freq_hz: cfg.call_high_hz,
-            peak_freq_hz: Some(20.0),
-            snr_db,
-            confidence: (snr_db / (cfg.threshold_db + 8.0)).clamp(0.0, 1.0),
-            label: "FinWhale_20Hz".into(),
-            detector: "FinWhaleIndex".into(),
-            notes: format!("FinWhaleIndex peak +{:.2} dB", snr_db),
+        .map(|(start_sec, end_sec, snr_db)| {
+            // Measure actual in-band peak frequency inside the detected bout
+            let t0 = ltsa
+                .times_sec
+                .partition_point(|&t| t < start_sec)
+                .min(ltsa.ntime - 1);
+            let t1 = ltsa
+                .times_sec
+                .partition_point(|&t| t <= end_sec)
+                .clamp(t0 + 1, ltsa.ntime);
+            let peak_col = (t0..t1)
+                .max_by(|&a, &b| index_db[a].total_cmp(&index_db[b]))
+                .unwrap_or(t0);
+            let base = peak_col * ltsa.nfreq;
+            let peak_freq_hz = ltsa
+                .freqs_hz
+                .iter()
+                .enumerate()
+                .filter(|&(_, &f)| f >= cfg.call_low_hz && f <= cfg.call_high_hz)
+                .max_by(|&(ka, _), &(kb, _)| {
+                    (ltsa.data_db_f32[base + ka] as f64)
+                        .total_cmp(&(ltsa.data_db_f32[base + kb] as f64))
+                })
+                .map(|(_, &f)| f)
+                .unwrap_or(0.5 * (cfg.call_low_hz + cfg.call_high_hz));
+
+            DetectionEvent {
+                start_sec,
+                end_sec,
+                low_freq_hz: cfg.call_low_hz,
+                high_freq_hz: cfg.call_high_hz,
+                peak_freq_hz: Some(peak_freq_hz),
+                snr_db,
+                confidence: (snr_db / (cfg.threshold_db + 8.0)).clamp(0.0, 1.0),
+                label: "FinWhale_20Hz".into(),
+                detector: "FinWhaleIndex".into(),
+                notes: format!(
+                    "FinWhaleIndex peak +{:.2} dB (fpk={:.1} Hz)",
+                    snr_db, peak_freq_hz
+                ),
+            }
         })
         .collect();
 

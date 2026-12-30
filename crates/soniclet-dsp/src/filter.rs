@@ -1,3 +1,4 @@
+use realfft::RealFftPlanner;
 use soniclet_core::{SonicError, SonicResult};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
@@ -424,25 +425,89 @@ pub fn design_butterworth_sos(
             Ok(sections)
         }
         FilterBand::Bandstop { low_hz, high_hz } => {
-            // 2nd-order resonant notch centered at geometric mean
             if low_hz <= 0.0 || low_hz >= high_hz || high_hz >= nyq {
                 return Err(SonicError::InvalidDspParam {
                     param: "bandstop".into(),
-                    reason: "Invalid bandstop frequencies".into(),
+                    reason: format!(
+                        "Bandstop [{}, {}] Hz must satisfy 0 < low < high < {} Hz",
+                        low_hz, high_hz, nyq
+                    ),
                 });
             }
-            let f0 = (low_hz * high_hz).sqrt();
-            let bw = high_hz - low_hz;
-            let w0 = 2.0 * PI * f0 / sample_rate;
-            let alpha = w0.sin() * (bw / (2.0 * f0));
-            let a0 = 1.0 + alpha;
-            Ok(vec![SecondOrderSection {
-                b0: 1.0 / a0,
-                b1: (-2.0 * w0.cos()) / a0,
-                b2: 1.0 / a0,
-                a1: (-2.0 * w0.cos()) / a0,
-                a2: (1.0 - alpha) / a0,
-            }])
+            // Exact analog LP -> BS transformation (MATLAB/SciPy `lp2bs_zpk` + `bilinear_zpk`):
+            // Produces EXACTLY `ord` second-order biquad sections (2*ord digital poles) with
+            // transmission zeros on the unit circle at cos(w_c) = (4 - w0^2)/(4 + w0^2).
+            let w1 = 2.0 * (PI * low_hz / sample_rate).tan();
+            let w2 = 2.0 * (PI * high_hz / sample_rate).tan();
+            let bw = w2 - w1;
+            let w0_sq = w1 * w2;
+            let two = (2.0, 0.0);
+            let b1_zero = -2.0 * (4.0 - w0_sq) / (4.0 + w0_sq);
+
+            let mut upper_z_poles: Vec<(f64, f64)> = Vec::with_capacity(ord);
+            let mut real_z_poles: Vec<f64> = Vec::new();
+
+            for k in 0..ord {
+                let angle = PI * (2.0 * k as f64 + ord as f64 + 1.0) / (2.0 * ord as f64);
+                let pk = (angle.cos(), angle.sin());
+                if pk.1 < -1e-12 {
+                    continue;
+                }
+                // s^2 - (bw / p_k) s + w0^2 = 0
+                let bw_over_p = c_div((bw, 0.0), pk);
+                let disc = c_sub(c_mul(bw_over_p, bw_over_p), (4.0 * w0_sq, 0.0));
+                let root = c_sqrt(disc);
+                let s1 = (0.5 * (bw_over_p.0 + root.0), 0.5 * (bw_over_p.1 + root.1));
+                let s2 = (0.5 * (bw_over_p.0 - root.0), 0.5 * (bw_over_p.1 - root.1));
+                for s in [s1, s2] {
+                    let z = c_div(c_add(two, s), c_sub(two, s));
+                    if pk.1.abs() <= 1e-12 {
+                        if z.1 > 1e-12 {
+                            upper_z_poles.push(z);
+                        } else if z.1.abs() <= 1e-12 {
+                            real_z_poles.push(z.0);
+                        }
+                    } else {
+                        upper_z_poles.push(z);
+                    }
+                }
+            }
+
+            let mut sections: Vec<SecondOrderSection> = Vec::with_capacity(ord);
+            for zp in upper_z_poles {
+                let a1 = -2.0 * zp.0;
+                let a2 = zp.0 * zp.0 + zp.1 * zp.1;
+                sections.push(SecondOrderSection {
+                    b0: 1.0,
+                    b1: b1_zero,
+                    b2: 1.0,
+                    a1,
+                    a2,
+                });
+            }
+            for [p0, p1] in real_z_poles.as_chunks::<2>().0 {
+                let a1 = -(p0 + p1);
+                let a2 = p0 * p1;
+                sections.push(SecondOrderSection {
+                    b0: 1.0,
+                    b1: b1_zero,
+                    b2: 1.0,
+                    a1,
+                    a2,
+                });
+            }
+
+            // Normalize exact unity gain at DC (omega = 0)
+            let dc_mag = sos_magnitude_at(&sections, 0.0);
+            if dc_mag.is_finite() && dc_mag > 1e-300 && !sections.is_empty() {
+                let per_sec = dc_mag.powf(1.0 / sections.len() as f64);
+                for sec in &mut sections {
+                    sec.b0 /= per_sec;
+                    sec.b1 /= per_sec;
+                    sec.b2 /= per_sec;
+                }
+            }
+            Ok(sections)
         }
     }
 }
@@ -481,6 +546,137 @@ pub fn sosfiltfilt(sections: &[SecondOrderSection], x: &[f64]) -> Vec<f64> {
     buf.reverse();
 
     buf[pad..pad + n].to_vec()
+}
+
+/// Zero-phase arbitrary frequency-response FFT filter (PAMGuard 2.02.18+ Arbitrary FFT Filter parity).
+///
+/// `gain_points_hz` specifies `(frequency_hz, linear_gain)` knots (sorted internally; gains clamped to
+/// `[0.0, 10.0]`). Uses linear-phase zero-delay Hann overlap-add with symmetric real magnitude response,
+/// guaranteeing exact `0.0`-sample group delay and exact output length preservation.
+pub fn fft_filter_zero_phase(
+    samples: &[f64],
+    sample_rate: f64,
+    gain_points_hz: &[(f64, f64)],
+) -> SonicResult<Vec<f64>> {
+    if !sample_rate.is_finite() || sample_rate <= 0.0 {
+        return Err(SonicError::InvalidDspParam {
+            param: "sample_rate".into(),
+            reason: "sample_rate must be finite and > 0".into(),
+        });
+    }
+    if samples.is_empty() || gain_points_hz.is_empty() {
+        return Ok(samples.to_vec());
+    }
+    let mut knots: Vec<(f64, f64)> = gain_points_hz
+        .iter()
+        .copied()
+        .filter(|(f, g)| f.is_finite() && g.is_finite() && *f >= 0.0)
+        .map(|(f, g)| (f, g.clamp(0.0, 10.0)))
+        .collect();
+    if knots.is_empty() {
+        return Ok(samples.to_vec());
+    }
+    knots.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let n = samples.len();
+    let nfft = n.clamp(256, 4096).next_power_of_two();
+    let hop = nfft / 4; // 75% overlap for exact Hann COLA
+    let nfreq = nfft / 2 + 1;
+    let df = sample_rate / nfft as f64;
+
+    // Build real symmetric zero-phase gain response across bins
+    let mut gain_bins = vec![1.0_f64; nfreq];
+    for (k, g_slot) in gain_bins.iter_mut().enumerate() {
+        let f = k as f64 * df;
+        let g = if f <= knots[0].0 {
+            knots[0].1
+        } else if f >= knots[knots.len() - 1].0 {
+            knots[knots.len() - 1].1
+        } else {
+            let idx = knots.partition_point(|p| p.0 < f).clamp(1, knots.len() - 1);
+            let (f0, g0) = knots[idx - 1];
+            let (f1, g1) = knots[idx];
+            let frac = if (f1 - f0).abs() > 1e-12 {
+                (f - f0) / (f1 - f0)
+            } else {
+                0.0
+            };
+            // Smooth raised-cosine interpolation between gain knots to minimize time-domain ringing
+            let w_cos = 0.5 * (1.0 - (PI * frac).cos());
+            g0 + (g1 - g0) * w_cos
+        };
+        *g_slot = g;
+    }
+
+    // Odd-reflection pad by nfft/2 on both sides so edges have zero boundary drop
+    let pad = (nfft / 2).min(n.saturating_sub(1));
+    let mut padded = Vec::with_capacity(n + 2 * pad);
+    for i in (1..=pad).rev() {
+        padded.push(2.0 * samples[0] - samples[i]);
+    }
+    padded.extend_from_slice(samples);
+    for i in 1..=pad {
+        padded.push(2.0 * samples[n - 1] - samples[n - 1 - i]);
+    }
+    let plen = padded.len();
+
+    let win: Vec<f64> = (0..nfft)
+        .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f64 / nfft as f64).cos()))
+        .collect();
+
+    let mut planner = RealFftPlanner::<f64>::new();
+    let r2c = planner.plan_fft_forward(nfft);
+    let c2r = planner.plan_fft_inverse(nfft);
+    let mut input = r2c.make_input_vec();
+    let mut spec = r2c.make_output_vec();
+    let mut sf = r2c.make_scratch_vec();
+    let mut time_out = c2r.make_output_vec();
+    let mut si = c2r.make_scratch_vec();
+
+    let mut out_pad = vec![0.0_f64; plen];
+    let mut w_sum = vec![0.0_f64; plen];
+    let inv_n = 1.0 / nfft as f64;
+
+    let mut pos = 0usize;
+    loop {
+        let start = pos.min(plen.saturating_sub(nfft));
+        for i in 0..nfft {
+            let s = padded.get(start + i).copied().unwrap_or(0.0);
+            input[i] = if s.is_finite() { s * win[i] } else { 0.0 };
+        }
+        let _ = r2c.process_with_scratch(&mut input, &mut spec, &mut sf);
+        for k in 0..nfreq {
+            spec[k] *= gain_bins[k];
+        }
+        spec[0].im = 0.0;
+        if let Some(last) = spec.last_mut() {
+            last.im = 0.0;
+        }
+        let _ = c2r.process_with_scratch(&mut spec, &mut time_out, &mut si);
+        for i in 0..nfft {
+            let idx = start + i;
+            if idx < plen {
+                out_pad[idx] += time_out[i] * inv_n * win[i];
+                w_sum[idx] += win[i] * win[i];
+            }
+        }
+        if start + nfft >= plen || pos + nfft >= plen {
+            break;
+        }
+        pos += hop;
+    }
+
+    let mut out = Vec::with_capacity(n);
+    for (i, &orig) in samples.iter().enumerate() {
+        let idx = pad + i;
+        let v = if w_sum[idx] > 1e-12 {
+            out_pad[idx] / w_sum[idx]
+        } else {
+            orig
+        };
+        out.push(if v.is_finite() { v } else { 0.0 });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -523,5 +719,58 @@ mod butter_order_tests {
             (hi_db - (-3.0102999566)).abs() < 1e-6,
             "BP5 high cutoff must be -3.0103 dB, got {hi_db}"
         );
+
+        // 4th-order Butterworth Bandstop [1000, 3000] Hz @ 16 kHz: 4 biquads, 0 dB DC/Nyq, -3.01 dB cutoffs
+        let bs4 = design_butterworth_sos(
+            FilterBand::Bandstop {
+                low_hz: 1_000.0,
+                high_hz: 3_000.0,
+            },
+            16_000.0,
+            4,
+        )
+        .expect("bs4");
+        assert_eq!(bs4.len(), 4, "4th-order BS must have 4 biquads");
+        let bs_dc = 20.0 * sos_magnitude_at(&bs4, 0.0).log10();
+        let bs_lo = 20.0 * sos_magnitude_at(&bs4, 2.0 * PI * 1_000.0 / 16_000.0).log10();
+        let bs_hi = 20.0 * sos_magnitude_at(&bs4, 2.0 * PI * 3_000.0 / 16_000.0).log10();
+        let bs_mid = 20.0 * sos_magnitude_at(&bs4, 2.0 * PI * (1000.0_f64 * 3000.0).sqrt() / 16_000.0).log10();
+        assert!(bs_dc.abs() < 1e-9, "BS4 DC gain must be 0 dB, got {bs_dc}");
+        assert!((bs_lo - (-3.0102999566)).abs() < 1e-5, "BS4 low -3dB mismatch: {bs_lo}");
+        assert!((bs_hi - (-3.0102999566)).abs() < 1e-5, "BS4 high -3dB mismatch: {bs_hi}");
+        assert!(bs_mid < -80.0, "BS4 center notch must attenuate > 80 dB, got {bs_mid}");
+
+        // Zero-phase arbitrary FFT filter: exact 0-sample group delay & > 40 dB stopband rejection
+        let n_fft_t = 4096usize;
+        let mut imp = vec![0.0_f64; n_fft_t];
+        imp[2048] = 1.0;
+        let knots = [(0.0, 0.0), (900.0, 0.0), (1100.0, 1.0), (3000.0, 1.0), (3200.0, 0.0), (8000.0, 0.0)];
+        let y_imp = fft_filter_zero_phase(&imp, 16_000.0, &knots).unwrap();
+        let pk_idx = y_imp
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .unwrap()
+            .0;
+        assert_eq!(pk_idx, 2048, "Zero-phase FFT filter must preserve exact 0-sample peak delay");
+
+        let tone_mix: Vec<f64> = (0..n_fft_t)
+            .map(|i| {
+                let t = i as f64 / 16_000.0;
+                (2.0 * PI * 2000.0 * t).sin() + (2.0 * PI * 5000.0 * t).sin()
+            })
+            .collect();
+        let y_mix = fft_filter_zero_phase(&tone_mix, 16_000.0, &knots).unwrap();
+        let pass_only: Vec<f64> = (0..n_fft_t)
+            .map(|i| (2.0 * PI * 2000.0 * i as f64 / 16_000.0).sin())
+            .collect();
+        let err_rms = (y_mix[512..3584]
+            .iter()
+            .zip(&pass_only[512..3584])
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f64>()
+            / 3072.0)
+            .sqrt();
+        assert!(err_rms < 0.02, "FFT filter stopband/passband residual too high: {err_rms}");
     }
 }

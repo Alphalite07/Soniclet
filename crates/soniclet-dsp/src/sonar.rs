@@ -68,6 +68,11 @@ pub struct SonarRangeRequest {
     /// Depth in meters.
     #[serde(default = "default_depth_m")]
     pub depth_m: f64,
+    /// Optional shallow-water spherical-to-cylindrical spreading transition range `R_t` (meters).
+    /// When `Some(r_t)` with `r_t > 1.0`, TL uses `20*log10(R)` for `R <= r_t` and
+    /// `20*log10(r_t) + 10*log10(R / r_t)` for `R > r_t` (Marsh-Schulkin / coastal waveguide).
+    #[serde(default)]
+    pub transition_range_m: Option<f64>,
 }
 
 impl Default for SonarRangeRequest {
@@ -83,6 +88,7 @@ impl Default for SonarRangeRequest {
             salinity_psu: default_salinity_psu(),
             ph: default_ph(),
             depth_m: default_depth_m(),
+            transition_range_m: None,
         }
     }
 }
@@ -106,6 +112,24 @@ fn sanitize(v: f64) -> f64 {
     } else {
         0.0
     }
+}
+
+/// Mackenzie (1981) 9-term seawater sound-speed equation `c(T, S, z)` in m/s
+/// (valid for `T in [-2, 30] C`, `S in [25, 40] PSU`, `z in [0, 8000] m`, accuracy `±0.07 m/s`).
+pub fn mackenzie_sound_speed_mps(temp_c: f64, salinity_psu: f64, depth_m: f64) -> f64 {
+    let t = sanitize(temp_c).clamp(-2.0, 40.0);
+    let s = sanitize(salinity_psu).clamp(0.0, 45.0);
+    let d = sanitize(depth_m).max(0.0);
+    let c = 1448.96
+        + 4.591 * t
+        - 5.304e-2 * t * t
+        + 2.374e-4 * t * t * t
+        + 1.340 * (s - 35.0)
+        + 1.630e-2 * d
+        + 1.675e-7 * d * d
+        - 1.025e-2 * t * (s - 35.0)
+        - 7.139e-13 * t * d * d * d;
+    sanitize(c)
 }
 
 /// Exact Francois & Garrison (1982) seawater acoustic absorption `α` in dB/km
@@ -161,20 +185,29 @@ pub fn compute_sonar_range(req: &SonarRangeRequest) -> SonarRangeResult {
     let dt = sanitize(req.detection_threshold_db);
     let fom_db = sl - nl + di - dt;
 
-    let (alpha_db_per_km, sound_speed_mps) = francois_garrison_absorption(
+    let (alpha_db_per_km, _fg_c) = francois_garrison_absorption(
         sanitize(req.freq_khz).max(0.001),
         sanitize(req.temp_c),
         sanitize(req.salinity_psu),
         sanitize(req.ph),
         sanitize(req.depth_m),
     );
+    let sound_speed_mps = mackenzie_sound_speed_mps(req.temp_c, req.salinity_psu, req.depth_m);
 
     let k_raw = sanitize(req.spreading_k).max(0.1);
     let spread_coeff = if k_raw > 4.0 { k_raw } else { k_raw * 10.0 };
+    let r_trans = req
+        .transition_range_m
+        .filter(|v| v.is_finite() && *v > 1.0);
 
     let tl_at_m = |r_m: f64| -> f64 {
         let r = r_m.max(1.0);
-        spread_coeff * r.log10() + alpha_db_per_km * (r * 0.001)
+        let spread = match r_trans {
+            Some(rt) if r > rt => 20.0 * rt.log10() + 10.0 * (r / rt).log10(),
+            Some(_) => 20.0 * r.log10(),
+            None => spread_coeff * r.log10(),
+        };
+        spread + alpha_db_per_km * (r * 0.001)
     };
 
     let max_range_m = if fom_db <= 0.0 {
@@ -387,11 +420,21 @@ mod tests {
             salinity_psu: 35.0,
             ph: 8.0,
             depth_m: 100.0,
+            transition_range_m: None,
         };
         let res = compute_sonar_range(&req);
         assert_eq!(res.range_curve_km.len(), 60);
         assert_eq!(res.tl_curve_db.len(), 60);
         assert!((res.fom_db - 100.0).abs() < 1e-9);
+        // Verify Mackenzie sound speed at T=15 C, S=35 PSU, D=100 m (~1508.3 m/s)
+        assert!((res.sound_speed_mps - 1508.3).abs() < 0.5);
+        // Verify two-regime spreading gives longer range than pure spherical when R > R_t
+        let req_tr = SonarRangeRequest {
+            transition_range_m: Some(100.0),
+            ..req
+        };
+        let res_tr = compute_sonar_range(&req_tr);
+        assert!(res_tr.max_range_m > res.max_range_m);
         // Verify TL(max_range_m) == FOM to high precision
         let tl_check = 20.0 * res.max_range_m.log10() + res.absorption_db_per_km * res.max_range_km;
         assert!(

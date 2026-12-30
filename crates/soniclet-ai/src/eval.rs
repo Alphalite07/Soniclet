@@ -643,6 +643,232 @@ mod ai_end_to_end_tests {
     }
 }
 
+/// Event-level detection evaluation report (IoU-matched Precision, Recall, F1, Timing & Freq MAE).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventIoUReport {
+    pub tp: usize,
+    pub fp: usize,
+    pub fn_count: usize,
+    pub precision: f64,
+    pub recall: f64,
+    pub f1: f64,
+    pub mean_iou: f64,
+    pub onset_mae_ms: f64,
+    pub offset_mae_ms: f64,
+}
+
+/// Evaluate event-level predictions `(start_sec, end_sec, low_freq_hz, high_freq_hz)` against
+/// ground truth using greedy 1-to-1 temporal (or 2D time-frequency when `use_2d_iou` is true) IoU matching.
+pub fn evaluate_event_detections(
+    truth: &[(f64, f64, f64, f64)],
+    preds: &[(f64, f64, f64, f64)],
+    iou_thresh: f64,
+    use_2d_iou: bool,
+) -> EventIoUReport {
+    let mut pairs: Vec<(usize, usize, f64)> = Vec::new();
+    for (ti, &(ts0, ts1, tf0, tf1)) in truth.iter().enumerate() {
+        for (pi, &(ps0, ps1, pf0, pf1)) in preds.iter().enumerate() {
+            let t_inter = (ts1.min(ps1) - ts0.max(ps0)).max(0.0);
+            let t_union = (ts1.max(ps1) - ts0.min(ps0)).max(1e-12);
+            let t_iou = t_inter / t_union;
+            let iou = if use_2d_iou {
+                let f_inter = (tf1.min(pf1) - tf0.max(pf0)).max(0.0);
+                let a_inter = t_inter * f_inter;
+                let a_t = (ts1 - ts0).max(0.0) * (tf1 - tf0).max(0.0);
+                let a_p = (ps1 - ps0).max(0.0) * (pf1 - pf0).max(0.0);
+                a_inter / (a_t + a_p - a_inter).max(1e-12)
+            } else {
+                t_iou
+            };
+            if iou >= iou_thresh {
+                pairs.push((ti, pi, iou));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| b.2.total_cmp(&a.2));
+
+    let mut t_used = vec![false; truth.len()];
+    let mut p_used = vec![false; preds.len()];
+    let mut tp = 0usize;
+    let mut iou_sum = 0.0_f64;
+    let mut onset_err_sum = 0.0_f64;
+    let mut offset_err_sum = 0.0_f64;
+
+    for (ti, pi, iou) in pairs {
+        if !t_used[ti] && !p_used[pi] {
+            t_used[ti] = true;
+            p_used[pi] = true;
+            tp += 1;
+            iou_sum += iou;
+            onset_err_sum += (preds[pi].0 - truth[ti].0).abs() * 1000.0;
+            offset_err_sum += (preds[pi].1 - truth[ti].1).abs() * 1000.0;
+        }
+    }
+
+    let fp = preds.len().saturating_sub(tp);
+    let fn_count = truth.len().saturating_sub(tp);
+    let precision = if tp + fp > 0 {
+        tp as f64 / (tp + fp) as f64
+    } else {
+        0.0
+    };
+    let recall = if tp + fn_count > 0 {
+        tp as f64 / (tp + fn_count) as f64
+    } else {
+        0.0
+    };
+    let f1 = if precision + recall > 0.0 {
+        2.0 * precision * recall / (precision + recall)
+    } else {
+        0.0
+    };
+
+    EventIoUReport {
+        tp,
+        fp,
+        fn_count,
+        precision,
+        recall,
+        f1,
+        mean_iou: if tp > 0 { iou_sum / tp as f64 } else { 0.0 },
+        onset_mae_ms: if tp > 0 {
+            onset_err_sum / tp as f64
+        } else {
+            0.0
+        },
+        offset_mae_ms: if tp > 0 {
+            offset_err_sum / tp as f64
+        } else {
+            0.0
+        },
+    }
+}
+
+/// Apply temperature-scaled softmax `softmax(logits / T)` safely in f64 precision.
+pub fn apply_temperature_softmax(logits: &[f32], temperature: f32) -> Vec<f32> {
+    if logits.is_empty() {
+        return Vec::new();
+    }
+    let t = (temperature as f64).clamp(0.05, 50.0);
+    let max_z = logits
+        .iter()
+        .map(|&v| if v.is_finite() { v as f64 / t } else { f64::NEG_INFINITY })
+        .fold(f64::NEG_INFINITY, f64::max);
+    let mut exps: Vec<f64> = logits
+        .iter()
+        .map(|&v| {
+            if v.is_finite() {
+                ((v as f64 / t) - max_z).exp()
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let sum: f64 = exps.iter().sum();
+    if sum <= 0.0 {
+        return vec![1.0 / logits.len() as f32; logits.len()];
+    }
+    for e in &mut exps {
+        *e /= sum;
+    }
+    exps.into_iter().map(|v| v as f32).collect()
+}
+
+/// Fit post-hoc temperature scaling scalar `T > 0` minimizing validation Negative Log-Likelihood
+/// (Guo et al. 2017) via golden-section search on `log(T)`.
+pub fn fit_temperature_scaling(val_logits: &[Vec<f32>], val_labels: &[usize]) -> f32 {
+    let n = val_logits.len().min(val_labels.len());
+    if n == 0 {
+        return 1.0;
+    }
+    let nll = |log_t: f64| -> f64 {
+        let t = log_t.exp() as f32;
+        let mut loss = 0.0_f64;
+        let mut cnt = 0usize;
+        for i in 0..n {
+            let y = val_labels[i];
+            if y < val_logits[i].len() {
+                let probs = apply_temperature_softmax(&val_logits[i], t);
+                loss -= (probs[y] as f64).max(1e-12).ln();
+                cnt += 1;
+            }
+        }
+        if cnt > 0 {
+            loss / cnt as f64
+        } else {
+            f64::INFINITY
+        }
+    };
+
+    // Golden-section search over log(T) in [ln(0.1), ln(15.0)]
+    let phi = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let mut a = 0.1_f64.ln();
+    let mut b = 15.0_f64.ln();
+    let mut c = b - phi * (b - a);
+    let mut d = a + phi * (b - a);
+    let mut fc = nll(c);
+    let mut fd = nll(d);
+    for _ in 0..48 {
+        if fc < fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - phi * (b - a);
+            fc = nll(c);
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + phi * (b - a);
+            fd = nll(d);
+        }
+    }
+    (0.5 * (a + b)).exp().clamp(0.1, 15.0) as f32
+}
+
+/// Compute Expected Calibration Error (ECE) over `n_bins` equal-width confidence bins.
+pub fn compute_ece(y_true: &[usize], y_probs: &[Vec<f32>], n_bins: usize) -> f32 {
+    let n = y_true.len().min(y_probs.len());
+    let bins = n_bins.clamp(2, 50);
+    if n == 0 {
+        return 0.0;
+    }
+    let mut bin_cnt = vec![0usize; bins];
+    let mut bin_conf = vec![0.0_f64; bins];
+    let mut bin_acc = vec![0.0_f64; bins];
+
+    for i in 0..n {
+        let p = &y_probs[i];
+        if p.is_empty() {
+            continue;
+        }
+        let (pred_cls, &conf) = p
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap_or((0, &0.0));
+        let c = (conf as f64).clamp(0.0, 1.0);
+        let b = ((c * bins as f64).floor() as usize).min(bins - 1);
+        bin_cnt[b] += 1;
+        bin_conf[b] += c;
+        if pred_cls == y_true[i] {
+            bin_acc[b] += 1.0;
+        }
+    }
+
+    let total = bin_cnt.iter().sum::<usize>().max(1) as f64;
+    let mut ece = 0.0_f64;
+    for b in 0..bins {
+        if bin_cnt[b] > 0 {
+            let cnt = bin_cnt[b] as f64;
+            let avg_conf = bin_conf[b] / cnt;
+            let avg_acc = bin_acc[b] / cnt;
+            ece += (cnt / total) * (avg_acc - avg_conf).abs();
+        }
+    }
+    ece as f32
+}
+
 #[cfg(test)]
 mod eval_metric_tests {
     use super::*;
@@ -733,5 +959,42 @@ mod eval_metric_tests {
         let py = std::fs::read_to_string(dir.join("train_soniclet_pytorch.py")).unwrap();
         assert!(py.contains("pretrained=False"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn event_iou_and_temperature_scaling_improve_ece() {
+        let truth = vec![(1.0, 2.0, 100.0, 500.0), (5.0, 6.0, 100.0, 500.0)];
+        let preds = vec![(1.05, 1.95, 120.0, 480.0), (8.0, 9.0, 100.0, 500.0)];
+        let rep = evaluate_event_detections(&truth, &preds, 0.5, true);
+        assert_eq!(rep.tp, 1);
+        assert_eq!(rep.fp, 1);
+        assert_eq!(rep.fn_count, 1);
+        assert!((rep.f1 - 0.5).abs() < 1e-6);
+        assert!((rep.onset_mae_ms - 50.0).abs() < 1e-6);
+
+        // Overconfident logits (75% actual accuracy, but logits scaled by 5x -> ~99.3% confidence!)
+        let mut logits = Vec::new();
+        let mut labels = Vec::new();
+        for i in 0..40 {
+            let correct = i % 4 != 0;
+            logits.push(vec![5.0_f32, 0.0_f32]);
+            labels.push(if correct { 0 } else { 1 });
+        }
+        let raw_probs: Vec<Vec<f32>> = logits
+            .iter()
+            .map(|l| apply_temperature_softmax(l, 1.0))
+            .collect();
+        let ece_before = compute_ece(&labels, &raw_probs, 10);
+        let t_opt = fit_temperature_scaling(&logits, &labels);
+        assert!(t_opt > 2.0, "Overconfident model should yield T > 2, got {t_opt}");
+        let cal_probs: Vec<Vec<f32>> = logits
+            .iter()
+            .map(|l| apply_temperature_softmax(l, t_opt))
+            .collect();
+        let ece_after = compute_ece(&labels, &cal_probs, 10);
+        assert!(
+            ece_after < ece_before * 0.2,
+            "Temperature scaling must slash ECE: before={ece_before:.4}, after={ece_after:.4}"
+        );
     }
 }

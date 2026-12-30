@@ -85,6 +85,100 @@ impl SensorCalibrationChain {
     }
 }
 
+/// Interpolation & out-of-band handling mode for hydrophone transfer function (`.tf`) tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TfInterpMode {
+    /// Exact Scripps Triton / MATLAB `interp1(freq, uppc, F, 'linear', 'extrap')`.
+    #[default]
+    LinearTritonExtrap,
+    /// Log-frequency interpolation with flat clamping outside calibrated table bounds (prevents runaway rolloff extrapolation).
+    LogFreqClamped,
+}
+
+/// Diagnostic warnings surfaced for an active calibration configuration & frequency span.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalibrationDiagnostics {
+    pub warnings: Vec<String>,
+    pub extrapolated_low: bool,
+    pub extrapolated_high: bool,
+    pub float_tf_scale_warning: bool,
+}
+
+/// Pre-DSP ADC saturation & clipping detection report.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClippingReport {
+    pub clipped_samples: usize,
+    pub total_samples: usize,
+    pub clipped_fraction: f64,
+    pub peak_abs: f64,
+    pub is_clipped: bool,
+    pub asymmetric_neg_fullscale_count: usize,
+}
+
+/// Detect ADC saturation/clipping prior to spectral or dB calculation.
+///
+/// For `NormalizedFullScale` checks `|x| >= 0.999`; for `RawAdcCounts { bits_per_sample }`
+/// checks signed two's-complement saturation rails (`x <= -2^(B-1)` or `x >= 2^(B-1) - 1`).
+pub fn detect_clipping(samples: &[f64], repr: SampleRepresentation) -> ClippingReport {
+    let total_samples = samples.len();
+    if total_samples == 0 {
+        return ClippingReport::default();
+    }
+    let mut clipped_samples = 0usize;
+    let mut asymmetric_neg_fullscale_count = 0usize;
+    let mut peak_abs = 0.0_f64;
+
+    match repr {
+        SampleRepresentation::NormalizedFullScale => {
+            for &s in samples {
+                if !s.is_finite() {
+                    continue;
+                }
+                let a = s.abs();
+                if a > peak_abs {
+                    peak_abs = a;
+                }
+                if a >= 0.999 {
+                    clipped_samples += 1;
+                }
+                if s <= -0.9999 {
+                    asymmetric_neg_fullscale_count += 1;
+                }
+            }
+        }
+        SampleRepresentation::RawAdcCounts { bits_per_sample } => {
+            let bits = i32::from(bits_per_sample.clamp(2, 32) - 1);
+            let neg_rail = -(2.0_f64.powi(bits));
+            let pos_rail = 2.0_f64.powi(bits) - 1.0;
+            for &s in samples {
+                if !s.is_finite() {
+                    continue;
+                }
+                let a = s.abs();
+                if a > peak_abs {
+                    peak_abs = a;
+                }
+                if s <= neg_rail + 0.5 {
+                    clipped_samples += 1;
+                    asymmetric_neg_fullscale_count += 1;
+                } else if s >= pos_rail - 0.5 {
+                    clipped_samples += 1;
+                }
+            }
+        }
+    }
+
+    let clipped_fraction = clipped_samples as f64 / total_samples as f64;
+    ClippingReport {
+        clipped_samples,
+        total_samples,
+        clipped_fraction,
+        peak_abs,
+        is_clipped: clipped_samples > 0,
+        asymmetric_neg_fullscale_count,
+    }
+}
+
 /// Scripps Triton `.tf` frequency-dependent transfer function table.
 /// Columns: `(freq_hz, inv_sens_db_re_upa2_per_counts2)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -215,6 +309,42 @@ impl TransferFunction {
         )
     }
 
+    /// Interpolate transfer function with configurable linear/extrap or log-frequency/clamped mode.
+    pub fn interpolate_db_with_mode(&self, freq_hz: f64, mode: TfInterpMode) -> f64 {
+        match mode {
+            TfInterpMode::LinearTritonExtrap => self.interpolate_db(freq_hz),
+            TfInterpMode::LogFreqClamped => {
+                let n = self.freqs_hz.len().min(self.db_offsets.len());
+                if n == 0 {
+                    return 0.0;
+                }
+                if n == 1 || freq_hz <= self.freqs_hz[0] {
+                    return self.db_offsets[0];
+                }
+                if freq_hz >= self.freqs_hz[n - 1] {
+                    return self.db_offsets[n - 1];
+                }
+                let idx = self
+                    .freqs_hz
+                    .partition_point(|&f| f < freq_hz)
+                    .clamp(1, n - 1);
+                let f0 = self.freqs_hz[idx - 1];
+                let f1 = self.freqs_hz[idx];
+                if f0 > 0.0 && f1 > 0.0 && freq_hz > 0.0 {
+                    Self::lerp(
+                        f0.ln(),
+                        self.db_offsets[idx - 1],
+                        f1.ln(),
+                        self.db_offsets[idx],
+                        freq_hz.ln(),
+                    )
+                } else {
+                    Self::lerp(f0, self.db_offsets[idx - 1], f1, self.db_offsets[idx], freq_hz)
+                }
+            }
+        }
+    }
+
     /// True if `freq_hz` lies outside the calibrated frequency range (triggers UI/Console note).
     pub fn is_extrapolated(&self, freq_hz: f64) -> bool {
         match (self.freqs_hz.first(), self.freqs_hz.last()) {
@@ -257,6 +387,42 @@ impl CalibrationMode {
             CalibrationMode::TritonTf { medium, .. } => medium.psd_unit_label(),
             CalibrationMode::SensorChain(chain) => chain.medium.psd_unit_label(),
         }
+    }
+
+    /// Inspect calibration configuration against active frequency span and sample representation,
+    /// surfacing out-of-band `.tf` extrapolation and float32-vs-counts reference mismatches transparently.
+    pub fn diagnose(
+        &self,
+        f_min_hz: f64,
+        f_max_hz: f64,
+        repr: SampleRepresentation,
+    ) -> CalibrationDiagnostics {
+        let mut diag = CalibrationDiagnostics::default();
+        if let CalibrationMode::TritonTf { tf, .. } = self {
+            if matches!(repr, SampleRepresentation::NormalizedFullScale) {
+                diag.float_tf_scale_warning = true;
+                diag.warnings.push(
+                    "Triton .tf table expects signed 16-bit ADC counts; NormalizedFullScale float audio differs by -90.31 dB unless count-scaled or calibrated via ISO 18405 SensorChain.".into(),
+                );
+            }
+            if let (Some(&lo), Some(&hi)) = (tf.freqs_hz.first(), tf.freqs_hz.last()) {
+                if f_min_hz < lo {
+                    diag.extrapolated_low = true;
+                    diag.warnings.push(format!(
+                        "Transfer function '{}' extrapolated below lowest calibrated frequency ({:.1} Hz < {:.1} Hz).",
+                        tf.name, f_min_hz, lo
+                    ));
+                }
+                if f_max_hz > hi {
+                    diag.extrapolated_high = true;
+                    diag.warnings.push(format!(
+                        "Transfer function '{}' extrapolated above highest calibrated frequency ({:.1} Hz > {:.1} Hz).",
+                        tf.name, f_max_hz, hi
+                    ));
+                }
+            }
+        }
+        diag
     }
 
     /// Returns the additive dB calibration term at frequency `freq_hz` given the sample representation.
@@ -314,5 +480,38 @@ mod tests {
             TransferFunction::from_str_table("dup.tf", "1000 60.0\n100 70.0\n1000 62.0\n").unwrap();
         assert_eq!(tf.freqs_hz, vec![100.0, 1000.0]);
         assert!((tf.interpolate_db(1000.0) - 61.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn tf_log_freq_clamped_diagnostics_and_clipping_detection_work() {
+        let tf = TransferFunction::from_str_table("cal.tf", "100 80.0\n10000 60.0\n").unwrap();
+        // Geometric midpoint sqrt(100 * 10000) = 1000 Hz -> exact midpoint 70.0 dB in log-freq mode
+        let mid_log = tf.interpolate_db_with_mode(1000.0, TfInterpMode::LogFreqClamped);
+        assert!((mid_log - 70.0).abs() < 1e-9);
+        // Out-of-band clamped flat
+        assert!((tf.interpolate_db_with_mode(10.0, TfInterpMode::LogFreqClamped) - 80.0).abs() < 1e-12);
+        assert!((tf.interpolate_db_with_mode(50_000.0, TfInterpMode::LogFreqClamped) - 60.0).abs() < 1e-12);
+
+        let cal = CalibrationMode::TritonTf {
+            tf,
+            medium: AcousticMedium::Water,
+        };
+        let diag = cal.diagnose(20.0, 24_000.0, SampleRepresentation::NormalizedFullScale);
+        assert!(diag.float_tf_scale_warning);
+        assert!(diag.extrapolated_low);
+        assert!(diag.extrapolated_high);
+        assert_eq!(diag.warnings.len(), 3);
+
+        // Clipping detection on 16-bit raw counts & float32
+        let raw16 = [0.0, 12000.0, 32767.0, -32768.0, -100.0];
+        let rep16 = detect_clipping(&raw16, SampleRepresentation::RawAdcCounts { bits_per_sample: 16 });
+        assert!(rep16.is_clipped);
+        assert_eq!(rep16.clipped_samples, 2);
+        assert_eq!(rep16.asymmetric_neg_fullscale_count, 1);
+
+        let clean_fs = [0.0, 0.5, -0.75, 0.9];
+        let rep_clean = detect_clipping(&clean_fs, SampleRepresentation::NormalizedFullScale);
+        assert!(!rep_clean.is_clipped);
+        assert_eq!(rep_clean.clipped_samples, 0);
     }
 }

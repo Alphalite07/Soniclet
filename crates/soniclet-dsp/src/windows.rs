@@ -54,3 +54,57 @@ pub fn generate_window(kind: WindowKind, n: usize) -> (Vec<f64>, f64) {
     let energy: f64 = w.iter().map(|&v| v * v).sum();
     (w, energy)
 }
+
+/// Exact spectral scaling metrics of a window function (ISO 18405 / Harris 1978).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindowMetrics {
+    /// Coherent amplitude gain `S1 / N = (1/N) * sum(w[n])`.
+    pub coherent_gain: f64,
+    /// Incoherent power gain `S2 / N = (1/N) * sum(w[n]^2)`.
+    pub power_gain: f64,
+    /// Equivalent Noise Bandwidth in FFT bins: `ENBW = N * sum(w^2) / (sum(w))^2`.
+    pub enbw_bins: f64,
+}
+
+/// Compute exact Coherent Gain, Power Gain, and Equivalent Noise Bandwidth (ENBW in bins) for a window.
+pub fn window_metrics(kind: WindowKind, n: usize) -> WindowMetrics {
+    if n == 0 {
+        return WindowMetrics {
+            coherent_gain: 0.0,
+            power_gain: 0.0,
+            enbw_bins: 0.0,
+        };
+    }
+    let (w, s2) = generate_window(kind, n);
+    let s1: f64 = w.iter().sum();
+    let nf = n as f64;
+    let enbw_bins = if s1.abs() > 1e-30 {
+        (nf * s2) / (s1 * s1)
+    } else {
+        0.0
+    };
+    WindowMetrics {
+        coherent_gain: s1 / nf,
+        power_gain: s2 / nf,
+        enbw_bins,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_enbw_matches_harris_1978() {
+        let rect = window_metrics(WindowKind::Rectangular, 1024);
+        assert!((rect.enbw_bins - 1.0).abs() < 1e-12);
+        assert!((rect.coherent_gain - 1.0).abs() < 1e-12);
+
+        let hann = window_metrics(WindowKind::HannPeriodic, 1024);
+        assert!((hann.enbw_bins - 1.5).abs() < 1e-6);
+        assert!((hann.coherent_gain - 0.5).abs() < 1e-6);
+
+        let bh = window_metrics(WindowKind::BlackmanHarris, 1024);
+        assert!((bh.enbw_bins - 2.0044).abs() < 0.01);
+    }
+}

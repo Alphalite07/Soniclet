@@ -535,6 +535,7 @@ mod store_tests {
                 zero_crossing_rate: 840.0,
                 excess_kurtosis_2_20khz: 0.0,
                 pfc: None,
+                clipping: None,
             }),
             eco_indices: Some(EcoacousticIndices {
                 aci: 214.5,

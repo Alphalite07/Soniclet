@@ -36,6 +36,8 @@ pub use repro_pack::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use sqlite::{DeploymentSplit, ProjectDatabase};
-pub use tethys::{export_tethys_xml, lookup_itis_tsn};
+pub use tethys::{
+    export_tethys_xml, export_tethys_xml_chunked, lookup_itis_tsn, DEFAULT_TETHYS_CHUNK_LIMIT,
+};
 pub use tpws::{encode_tpws_mat_bytes, export_tpws_mat, TpwsPayload};
 pub use workspace::{load_workspace, save_workspace, SonicletWorkspace};

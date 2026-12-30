@@ -24,6 +24,9 @@ pub const BACKGROUND_DATA: i32 = -6;
 // PAMGuard data object type IDs
 pub const CLICK_DETECTOR_CLICK: i32 = 1000;
 pub const WHISTLE_MOAN_DETECTION: i32 = 2000;
+pub const CLICK_TRAIN_DETECTION: i32 = 3000;
+pub const GPL_DETECTION: i32 = 4000;
+pub const DL_CLASSIFICATION_DETECTION: i32 = 5000;
 
 // DataUnitBaseData s1Contents flags
 pub const S1_TIMEMILLISECONDS: u16 = 0x0001;
@@ -670,7 +673,14 @@ pub fn parse_pgdf_bytes(bytes: &[u8], fallback_sr: Option<u32>) -> SonicResult<P
     )
     .to_ascii_lowercase();
     let module_is_whistle = mod_lc.contains("whistle") || mod_lc.contains("moan");
-    let module_is_click = mod_lc.contains("click");
+    let module_is_click_train =
+        mod_lc.contains("click train") || mod_lc.contains("clicktrain") || mod_lc.contains("ctd");
+    let module_is_gpl = mod_lc.contains("gpl") || mod_lc.contains("generalized power");
+    let module_is_dl = mod_lc.contains("deep learning")
+        || mod_lc.contains("dl classification")
+        || mod_lc.contains("rawdl")
+        || mod_lc.contains("delphinid");
+    let module_is_click = mod_lc.contains("click") && !module_is_click_train;
 
     while r.remaining() >= 8 {
         let Some(mut object_length) = r.read_i32() else {
@@ -767,6 +777,124 @@ pub fn parse_pgdf_bytes(bytes: &[u8], fallback_sr: Option<u32>) -> SonicResult<P
                         sr_f64,
                         object_type,
                     )
+                } else if object_type == CLICK_TRAIN_DETECTION || module_is_click_train {
+                    let start_sec = resolve_start_sec(&header, &base, sr_f64);
+                    let dur_sec = base
+                        .millis_duration
+                        .map(|ms| ms / 1000.0)
+                        .or_else(|| base.sample_duration.map(|d| d as f64 / sr_f64))
+                        .unwrap_or(0.5)
+                        .max(0.01);
+                    let (lo, hi) = base
+                        .frequency_limits
+                        .unwrap_or((2_000.0, (sr_f64 * 0.48).max(4_000.0)));
+                    Some(PgdfDetection {
+                        uid: base.uid,
+                        object_type,
+                        time_millis: base.time_millis,
+                        start_sec,
+                        end_sec: start_sec + dur_sec,
+                        low_freq_hz: lo,
+                        high_freq_hz: hi,
+                        peak_freq_hz: Some(0.5 * (lo + hi)),
+                        amplitude_db: base.signal_db.or(base.signal_excess_db).unwrap_or(0.0) as f64,
+                        channel_map: base.sequence_map.unwrap_or(base.channel_map),
+                        detector: "PAMGuard_ClickTrain".into(),
+                        label: format!("ClickTrain_{}", base.uid),
+                        click_type: None,
+                        angles_deg: Vec::new(),
+                        contour_bins: Vec::new(),
+                        notes: format!(
+                            "PGDF ClickTrain UID {} | payload {} B | module '{}'",
+                            base.uid,
+                            payload.len(),
+                            header.module_name
+                        ),
+                    })
+                } else if object_type == GPL_DETECTION || module_is_gpl {
+                    let start_sec = resolve_start_sec(&header, &base, sr_f64);
+                    let dur_sec = base
+                        .millis_duration
+                        .map(|ms| ms / 1000.0)
+                        .or_else(|| base.sample_duration.map(|d| d as f64 / sr_f64))
+                        .unwrap_or(0.5)
+                        .max(0.01);
+                    let (lo, hi) = base
+                        .frequency_limits
+                        .unwrap_or((15.0, (sr_f64 * 0.45).clamp(20.0, 500.0)));
+                    Some(PgdfDetection {
+                        uid: base.uid,
+                        object_type,
+                        time_millis: base.time_millis,
+                        start_sec,
+                        end_sec: start_sec + dur_sec,
+                        low_freq_hz: lo,
+                        high_freq_hz: hi,
+                        peak_freq_hz: Some(0.5 * (lo + hi)),
+                        amplitude_db: base.signal_excess_db.or(base.signal_db).unwrap_or(0.0) as f64,
+                        channel_map: base.sequence_map.unwrap_or(base.channel_map),
+                        detector: "PAMGuard_GPL".into(),
+                        label: "GPL_Detection".into(),
+                        click_type: None,
+                        angles_deg: Vec::new(),
+                        contour_bins: Vec::new(),
+                        notes: format!(
+                            "PGDF GPL UID {} | payload {} B | module '{}'",
+                            base.uid,
+                            payload.len(),
+                            header.module_name
+                        ),
+                    })
+                } else if object_type == DL_CLASSIFICATION_DETECTION || module_is_dl {
+                    let start_sec = resolve_start_sec(&header, &base, sr_f64);
+                    let dur_sec = base
+                        .millis_duration
+                        .map(|ms| ms / 1000.0)
+                        .or_else(|| base.sample_duration.map(|d| d as f64 / sr_f64))
+                        .unwrap_or(1.0)
+                        .max(0.01);
+                    let (lo, hi) = base
+                        .frequency_limits
+                        .unwrap_or((0.0, (sr_f64 * 0.5).max(1.0)));
+                    // Optional leading f32 probability in DL payload if >= 4 bytes and finite in [0, 1]
+                    let prob_note = if payload.len() >= 4 {
+                        let p = f32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                        if p.is_finite() && (0.0..=1.0).contains(&p) {
+                            format!(" | p={:.3}", p)
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
+                    };
+                    Some(PgdfDetection {
+                        uid: base.uid,
+                        object_type,
+                        time_millis: base.time_millis,
+                        start_sec,
+                        end_sec: start_sec + dur_sec,
+                        low_freq_hz: lo,
+                        high_freq_hz: hi,
+                        peak_freq_hz: Some(0.5 * (lo + hi)),
+                        amplitude_db: base.signal_db.or(base.signal_excess_db).unwrap_or(0.0) as f64,
+                        channel_map: base.sequence_map.unwrap_or(base.channel_map),
+                        detector: "PAMGuard_DeepLearning".into(),
+                        label: if header.stream_name.is_empty() {
+                            "DL_Classification".into()
+                        } else {
+                            header.stream_name.clone()
+                        },
+                        click_type: None,
+                        angles_deg: Vec::new(),
+                        contour_bins: Vec::new(),
+                        notes: format!(
+                            "PGDF DeepLearning UID {} | payload {} B{} | module '{}'",
+                            base.uid,
+                            payload.len(),
+                            prob_note,
+                            header.module_name
+                        ),
+                    })
                 } else if object_type == CLICK_DETECTOR_CLICK || module_is_click {
                     parse_click_payload(
                         payload,
@@ -1108,5 +1236,74 @@ mod tests {
         adv.extend_from_slice(&WHISTLE_MOAN_DETECTION.to_be_bytes());
         adv.extend_from_slice(&[0xFF; 64]);
         let _ = parse_pgdf_bytes(&adv, Some(96_000));
+    }
+
+    #[test]
+    fn roundtrip_click_train_gpl_and_deep_learning_pgdf_records() {
+        let build_generic_pgdf = |mod_type: &str, mod_name: &str, stream: &str, obj_type: i32, payload: &[u8]| -> Vec<u8> {
+            let mut b = Vec::new();
+            let mut hdr = Vec::new();
+            hdr.extend_from_slice(&6i32.to_be_bytes());
+            hdr.extend_from_slice(PGDF_MAGIC);
+            for s in ["2.02.19", "CORE"] {
+                hdr.extend_from_slice(&(s.len() as u16).to_be_bytes());
+                hdr.extend_from_slice(s.as_bytes());
+            }
+            hdr.extend_from_slice(&1_700_000_000_000i64.to_be_bytes());
+            hdr.extend_from_slice(&1_700_000_000_000i64.to_be_bytes());
+            hdr.extend_from_slice(&0i64.to_be_bytes());
+            for s in [mod_type, mod_name, stream] {
+                hdr.extend_from_slice(&(s.len() as u16).to_be_bytes());
+                hdr.extend_from_slice(s.as_bytes());
+            }
+            hdr.extend_from_slice(&0i32.to_be_bytes());
+            b.extend_from_slice(&((hdr.len() + 8) as i32).to_be_bytes());
+            b.extend_from_slice(&FILE_HEADER.to_be_bytes());
+            b.extend_from_slice(&hdr);
+
+            // One data unit with UID, StartSample, FreqLimits, MillisDuration
+            let mut du = Vec::new();
+            du.extend_from_slice(&1_700_000_002_000i64.to_be_bytes()); // +2.0 s
+            let s1: u16 = S1_CHANNELMAP | S1_UID | S1_STARTSAMPLE | S1_FREQUENCYLIMITS | S1_MILLISDURATION;
+            du.extend_from_slice(&s1.to_be_bytes());
+            du.extend_from_slice(&1i32.to_be_bytes()); // channel map
+            du.extend_from_slice(&777i64.to_be_bytes()); // uid
+            du.extend_from_slice(&192_000i64.to_be_bytes()); // start_sample = 2.0 s @ 96k
+            du.extend_from_slice(&1200.0f32.to_be_bytes()); // f_lo
+            du.extend_from_slice(&8400.0f32.to_be_bytes()); // f_hi
+            du.extend_from_slice(&1500.0f32.to_be_bytes()); // 1.5 s duration
+            du.extend_from_slice(&(payload.len() as i32).to_be_bytes());
+            du.extend_from_slice(payload);
+            b.extend_from_slice(&((du.len() + 8) as i32).to_be_bytes());
+            b.extend_from_slice(&obj_type.to_be_bytes());
+            b.extend_from_slice(&du);
+            b
+        };
+
+        let ct = parse_pgdf_bytes(
+            &build_generic_pgdf("Click Train Detector", "CTD", "Click Trains", CLICK_TRAIN_DETECTION, &[1, 2, 3, 4]),
+            Some(96_000),
+        )
+        .unwrap();
+        assert_eq!(ct.detections.len(), 1);
+        assert_eq!(ct.detections[0].detector, "PAMGuard_ClickTrain");
+        assert!((ct.detections[0].start_sec - 2.0).abs() < 1e-6);
+
+        let gpl = parse_pgdf_bytes(
+            &build_generic_pgdf("GPL Detector", "GPL", "GPL Detections", GPL_DETECTION, &[0, 0, 0, 0]),
+            Some(96_000),
+        )
+        .unwrap();
+        assert_eq!(gpl.detections.len(), 1);
+        assert_eq!(gpl.detections[0].detector, "PAMGuard_GPL");
+
+        let dl = parse_pgdf_bytes(
+            &build_generic_pgdf("Deep Learning Classifier", "DL", "Delphinid_DL", DL_CLASSIFICATION_DETECTION, &0.91f32.to_be_bytes()),
+            Some(96_000),
+        )
+        .unwrap();
+        assert_eq!(dl.detections.len(), 1);
+        assert_eq!(dl.detections[0].detector, "PAMGuard_DeepLearning");
+        assert!(dl.detections[0].notes.contains("p=0.910"));
     }
 }

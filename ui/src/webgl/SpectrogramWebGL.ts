@@ -26,7 +26,10 @@ out vec4 outColor;
 
 uniform sampler2D u_tex;
 uniform sampler2D u_underlayTex;
+uniform sampler2D u_altTex;
 uniform int u_hasUnderlay;
+uniform int u_hasAltTex;
+uniform float u_splitX;
 uniform float u_minDb;
 uniform float u_maxDb;
 uniform float u_brightness;
@@ -41,6 +44,8 @@ uniform vec2 u_uvOffset;
 uniform vec2 u_uvScale;
 uniform vec2 u_underlayUvOffset;
 uniform vec2 u_underlayUvScale;
+uniform vec2 u_altUvOffset;
+uniform vec2 u_altUvScale;
 
 vec3 viridis(float t) {
   const vec3 c0 = vec3(0.267, 0.005, 0.329);
@@ -126,6 +131,7 @@ void main() {
 
   float ux = v_uv.x * u_uvScale.x + u_uvOffset.x;
   float db;
+  bool useAlt = (u_hasAltTex == 1) && (u_splitX >= 0.0) && (v_uv.x > u_splitX);
   if (ux < 0.0 || ux > 1.0) {
     if (u_hasUnderlay == 1) {
       float uux = v_uv.x * u_underlayUvScale.x + u_underlayUvOffset.x;
@@ -138,6 +144,13 @@ void main() {
       outColor = vec4(0.03, 0.045, 0.07, 1.0);
       return;
     }
+  } else if (useAlt) {
+    float aux = v_uv.x * u_altUvScale.x + u_altUvOffset.x;
+    if (aux >= 0.0 && aux <= 1.0) {
+      db = texture(u_altTex, vec2(aux, y)).r;
+    } else {
+      db = texture(u_tex, vec2(ux, y)).r;
+    }
   } else {
     db = texture(u_tex, vec2(ux, y)).r;
   }
@@ -146,6 +159,9 @@ void main() {
   float norm = (db - u_minDb) / span;
   norm = (norm - 0.5) * u_contrast + 0.5 + u_brightness;
   vec3 rgb = applyColormap(norm, u_colormap);
+  if ((u_hasAltTex == 1) && (u_splitX >= 0.0) && abs(v_uv.x - u_splitX) < 0.0022) {
+    rgb = vec3(0.22, 0.74, 0.97);
+  }
   outColor = vec4(rgb, 1.0);
 }
 `;
@@ -218,8 +234,12 @@ export interface SpectrogramRenderUniforms {
   uvScale?: [number, number];
   underlayUvOffset?: [number, number];
   underlayUvScale?: [number, number];
+  altUvOffset?: [number, number];
+  altUvScale?: [number, number];
   freqMinNorm?: number;
   freqMaxNorm?: number;
+  /** Normalized `[0..1]` horizontal split curtain position (disabled when `< 0` or omitted). */
+  splitX?: number;
 }
 
 /**
@@ -288,7 +308,10 @@ function getSonicletPerf(): SonicletPerfCounters | null {
 interface CachedUniformLocations {
   u_tex: WebGLUniformLocation | null;
   u_underlayTex: WebGLUniformLocation | null;
+  u_altTex: WebGLUniformLocation | null;
   u_hasUnderlay: WebGLUniformLocation | null;
+  u_hasAltTex: WebGLUniformLocation | null;
+  u_splitX: WebGLUniformLocation | null;
   u_minDb: WebGLUniformLocation | null;
   u_maxDb: WebGLUniformLocation | null;
   u_brightness: WebGLUniformLocation | null;
@@ -303,6 +326,8 @@ interface CachedUniformLocations {
   u_uvScale: WebGLUniformLocation | null;
   u_underlayUvOffset: WebGLUniformLocation | null;
   u_underlayUvScale: WebGLUniformLocation | null;
+  u_altUvOffset: WebGLUniformLocation | null;
+  u_altUvScale: WebGLUniformLocation | null;
 }
 
 export class SpectrogramWebGL {
@@ -312,11 +337,14 @@ export class SpectrogramWebGL {
   private uniformsLoc: CachedUniformLocations | null = null;
   private texture: WebGLTexture | null = null;
   private underlayTexture: WebGLTexture | null = null;
+  private altTexture: WebGLTexture | null = null;
   private vao: WebGLVertexArrayObject | null = null;
   private tile: SpectrogramTile | null = null;
   private lastUploadedTile: SpectrogramTile | null = null;
   private underlayTile: SpectrogramTile | null = null;
   private lastUploadedUnderlay: SpectrogramTile | null = null;
+  private altTile: SpectrogramTile | null = null;
+  private lastUploadedAlt: SpectrogramTile | null = null;
   private hasFloatLinear = false;
 
   constructor(canvas: HTMLCanvasElement) {
@@ -354,7 +382,10 @@ export class SpectrogramWebGL {
     this.uniformsLoc = {
       u_tex: gl.getUniformLocation(prog, 'u_tex'),
       u_underlayTex: gl.getUniformLocation(prog, 'u_underlayTex'),
+      u_altTex: gl.getUniformLocation(prog, 'u_altTex'),
       u_hasUnderlay: gl.getUniformLocation(prog, 'u_hasUnderlay'),
+      u_hasAltTex: gl.getUniformLocation(prog, 'u_hasAltTex'),
+      u_splitX: gl.getUniformLocation(prog, 'u_splitX'),
       u_minDb: gl.getUniformLocation(prog, 'u_minDb'),
       u_maxDb: gl.getUniformLocation(prog, 'u_maxDb'),
       u_brightness: gl.getUniformLocation(prog, 'u_brightness'),
@@ -369,6 +400,8 @@ export class SpectrogramWebGL {
       u_uvScale: gl.getUniformLocation(prog, 'u_uvScale'),
       u_underlayUvOffset: gl.getUniformLocation(prog, 'u_underlayUvOffset'),
       u_underlayUvScale: gl.getUniformLocation(prog, 'u_underlayUvScale'),
+      u_altUvOffset: gl.getUniformLocation(prog, 'u_altUvOffset'),
+      u_altUvScale: gl.getUniformLocation(prog, 'u_altUvScale'),
     };
 
     const vao = gl.createVertexArray();
@@ -399,6 +432,14 @@ export class SpectrogramWebGL {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     this.underlayTexture = uTex;
+
+    const aTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, aTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filterMode);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filterMode);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    this.altTexture = aTex;
   }
 
   private compile(gl: WebGL2RenderingContext, type: number, src: string): WebGLShader | null {
@@ -437,6 +478,19 @@ export class SpectrogramWebGL {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, tile.cols, tile.rows, 0, gl.RED, gl.FLOAT, tile.data);
   }
 
+  public uploadAltTile(tile: SpectrogramTile | null): void {
+    if (this.lastUploadedAlt === tile) return;
+    this.altTile = tile;
+    this.lastUploadedAlt = tile;
+    if (!tile || !this.gl || !this.altTexture) return;
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, this.altTexture);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, tile.cols, tile.rows, 0, gl.RED, gl.FLOAT, tile.data);
+    const perf = getSonicletPerf();
+    if (perf) perf.texUploadCount++;
+  }
+
   public render(uniforms: SpectrogramRenderUniforms): void {
     if (!this.tile) return;
     const perf = getSonicletPerf();
@@ -453,6 +507,8 @@ export class SpectrogramWebGL {
     const uvScale = uniforms.uvScale ?? [1, 1];
     const underlayUvOffset = uniforms.underlayUvOffset ?? [0, 0];
     const underlayUvScale = uniforms.underlayUvScale ?? [1, 1];
+    const altUvOffset = uniforms.altUvOffset ?? uvOffset;
+    const altUvScale = uniforms.altUvScale ?? uvScale;
     const freqMinNorm = Math.max(0, Math.min(0.999, uniforms.freqMinNorm ?? 0));
     const freqMaxNorm = Math.max(freqMinNorm + 0.001, Math.min(1, uniforms.freqMaxNorm ?? 1));
 
@@ -470,6 +526,13 @@ export class SpectrogramWebGL {
       gl.uniform1i(loc.u_underlayTex, 1);
       gl.uniform1i(loc.u_hasUnderlay, this.underlayTile && this.underlayTexture ? 1 : 0);
 
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, this.altTexture ?? this.texture);
+      gl.uniform1i(loc.u_altTex, 2);
+      const hasAlt = Boolean(this.altTile && this.altTexture && uniforms.splitX !== undefined && uniforms.splitX >= 0);
+      gl.uniform1i(loc.u_hasAltTex, hasAlt ? 1 : 0);
+      gl.uniform1f(loc.u_splitX, hasAlt ? (uniforms.splitX ?? -1) : -1);
+
       gl.uniform1f(loc.u_minDb, uniforms.minDb);
       gl.uniform1f(loc.u_maxDb, uniforms.maxDb);
       gl.uniform1f(loc.u_brightness, uniforms.brightness);
@@ -484,6 +547,8 @@ export class SpectrogramWebGL {
       gl.uniform2f(loc.u_uvScale, uvScale[0], uvScale[1]);
       gl.uniform2f(loc.u_underlayUvOffset, underlayUvOffset[0], underlayUvOffset[1]);
       gl.uniform2f(loc.u_underlayUvScale, underlayUvScale[0], underlayUvScale[1]);
+      gl.uniform2f(loc.u_altUvOffset, altUvOffset[0], altUvOffset[1]);
+      gl.uniform2f(loc.u_altUvScale, altUvScale[0], altUvScale[1]);
       gl.bindVertexArray(this.vao);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       gl.bindVertexArray(null);
@@ -525,6 +590,7 @@ export class SpectrogramWebGL {
     if (!this.gl) return;
     if (this.texture) this.gl.deleteTexture(this.texture);
     if (this.underlayTexture) this.gl.deleteTexture(this.underlayTexture);
+    if (this.altTexture) this.gl.deleteTexture(this.altTexture);
     if (this.program) this.gl.deleteProgram(this.program);
     if (this.vao) this.gl.deleteVertexArray(this.vao);
     this.gl = null;

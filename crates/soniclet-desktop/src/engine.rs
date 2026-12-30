@@ -19,21 +19,24 @@ use soniclet_core::{
     SensorCalibrationChain, Subsystem, TransferFunction, GOLD_STANDARD_PROVENANCE_JSON,
 };
 use soniclet_detect::{
-    beamform_scan_response, chinese_whispers_cluster_clicks, classify_clicks_pamguard,
-    classify_encounter, compute_reef_snap_ecology, detect_and_mask_impulses,
-    estimate_multipath_range, estimate_sperm_whale_ipi, estimate_tdoa_bearing,
-    extract_rocca_50_features, generate_blue_whale_bcall_template, generate_fish_chorus_template,
-    identify_click_trains, localize_2d_tdoa, localize_3d_tdoa, match_click_waveform_template,
-    predict_whistle, run_airgun_detector, run_bled, run_fin_whale_index,
-    run_fish_chorus_detector, run_gpl_detector, run_nonlinear_detector,
-    run_right_whale_upsweep_detector, run_ship_detector, run_spice_batch_detector,
-    run_spice_click_detector, run_template_match, run_vad_segmenter, run_whistle_and_moan,
-    solve_tma_bearings, train_rocca_rf, AirgunConfig, BledConfig, ClassifiedClick, DetectionEvent,
-    FinWhaleConfig, FinWhaleIndexResult, FishChorusConfig, FishChorusResult, GplConfig,
-    Localization2D, NlpConfig, PamGuardClickPreset, ReefSnapEcology, RoccaFeatures,
+    beamform_scan_response, builtin_matched_template_pairs, chinese_whispers_cluster_clicks,
+    classify_clicks_matched_template, classify_clicks_pamguard, classify_encounter,
+    compute_detection_microscope, compute_detector_telemetry_curves, compute_reef_snap_ecology,
+    denoise_spectrogram_4stage, detect_and_mask_impulses, estimate_multipath_range,
+    estimate_sperm_whale_ipi, estimate_tdoa_bearing, extract_rocca_50_features,
+    generate_blue_whale_bcall_template, generate_fish_chorus_template,
+    generate_synthetic_scene_by_id, identify_click_trains, localize_2d_tdoa, localize_3d_tdoa,
+    match_click_waveform_template, predict_whistle, run_airgun_detector, run_bled,
+    run_fin_whale_index, run_fish_chorus_detector, run_gpl_detector,
+    run_mht_click_train_detector, run_nonlinear_detector, run_right_whale_upsweep_detector,
+    run_ship_detector, run_spice_batch_detector, run_spice_click_detector, run_template_match,
+    run_vad_segmenter, run_whistle_and_moan, solve_tma_bearings, train_rocca_rf, AirgunConfig,
+    BledConfig, ClassifiedClick, DetectionEvent, DetectorTelemetryBundle, FinWhaleConfig,
+    FinWhaleIndexResult, FishChorusConfig, FishChorusResult, GplConfig, Localization2D,
+    MhtClickTrainConfig, NlpConfig, PamGuardClickPreset, ReefSnapEcology, RoccaFeatures,
     RoccaRandomForest, RoccaRfConfig, ShipDetectorConfig, SpermIpiResult, SpiceBatchConfig,
-    SpiceClickConfig, SpiceThresholdMode, TemplateMatchConfig, TmaObservation, VadConfig,
-    VetoConfig, WhistleMoanConfig,
+    SpiceClickConfig, SpiceThresholdMode, TemplateMatchConfig, TmaObservation,
+    TrackedContourOverlay, VadConfig, VetoConfig, WhistleMoanConfig,
 };
 use soniclet_dsp::{
     analyze_traced_contour, compute_cepstrogram, compute_decidecade_bands,
@@ -214,6 +217,8 @@ pub struct DetectorRunResponse {
     pub total_detections_found: usize,
     #[serde(default)]
     pub downsampled_for_display: bool,
+    #[serde(default)]
+    pub telemetry: Option<DetectorTelemetryBundle>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -363,6 +368,7 @@ pub struct DetectorJobState {
     pub seen_for_stride: usize,
     pub downsampled_for_display: bool,
     pub file_duration_sec: f64,
+    pub merged_telemetry: Option<DetectorTelemetryBundle>,
 }
 
 impl DetectorJobState {
@@ -403,6 +409,8 @@ pub struct SonicletEngine {
     pub similarity_index: SimilarityIndex,
     pub last_certificate: Option<SelfTestCertificate>,
     pub last_tpws: Option<TpwsPayload>,
+    pub last_classified_clicks: Vec<ClassifiedClick>,
+    pub last_click_freqs_khz: Vec<f64>,
     pub last_dsp_ms: f64,
     pub renderer: String,
     pub session_name: String,
@@ -431,6 +439,8 @@ impl SonicletEngine {
             similarity_index: SimilarityIndex::new(),
             last_certificate: None,
             last_tpws: None,
+            last_classified_clicks: Vec::new(),
+            last_click_freqs_khz: Vec::new(),
             last_dsp_ms: 0.0,
             renderer: renderer.into(),
             session_name: String::new(),
@@ -1495,9 +1505,42 @@ impl SonicletEngine {
                     &emit_data,
                 )
             }
+            "wmd_denoised" => {
+                let spec = compute_spectrogram(
+                    &samples,
+                    sr,
+                    &SpectrogramConfig {
+                        nfft: nfft_eff,
+                        overlap_pct: 50.0,
+                        window: WindowKind::HannSymmetric,
+                        detrend_mean: true,
+                        window_len: None,
+                    },
+                    &self.calibration,
+                    repr,
+                )
+                .map_err(|e| format!("WMD denoised spectrogram failed: {e}"))?;
+                let snr_f64 = denoise_spectrogram_4stage(&spec, 0, spec.nfreq);
+                let data_f32: Vec<f32> = snr_f64
+                    .into_iter()
+                    .map(|v| sanitize_f32((v - 90.0).clamp(-120.0, 20.0) as f32))
+                    .collect();
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                self.last_dsp_ms = ms;
+                Self::encode_tile_binary(
+                    spec.ntime,
+                    spec.nfreq,
+                    t_start,
+                    t_end,
+                    0.0,
+                    sr * 0.5,
+                    ms,
+                    &data_f32,
+                )
+            }
             other => {
                 return Err(format!(
-                    "Unknown transform kind '{other}' (expected ltsa, mel, wavelet, cepstrogram, or pcen)"
+                    "Unknown transform kind '{other}' (expected ltsa, mel, wavelet, cepstrogram, pcen, or wmd_denoised)"
                 ))
             }
         };
@@ -2075,7 +2118,23 @@ impl SonicletEngine {
         };
         let total_span = (scan_end - scan_start).max(0.05);
         let max_chunk_sec = (MAX_SINGLE_CHUNK_FRAMES as f64 / sr).clamp(5.0, 60.0);
-        let overlap_sec = 0.5_f64.min(max_chunk_sec * 0.15);
+        let is_click_method = matches!(
+            method.as_str(),
+            "spice"
+                | "click_classifier"
+                | "click_train"
+                | "click_sweep"
+                | "click_nbhf"
+                | "click_template"
+                | "click_cluster"
+                | "sperm_ipi"
+                | "shrimp_veto"
+        );
+        let overlap_sec = if is_click_method {
+            0.5_f64.min(max_chunk_sec * 0.15)
+        } else {
+            1.0_f64.min(max_chunk_sec * 0.15)
+        };
         let step_sec = (max_chunk_sec - overlap_sec).max(1.0);
         let total_chunks_est = if total_span <= max_chunk_sec + 1e-3 {
             1
@@ -2126,6 +2185,7 @@ impl SonicletEngine {
             seen_for_stride: 0,
             downsampled_for_display: false,
             file_duration_sec: duration_sec,
+            merged_telemetry: None,
         };
         let init_ev = ProgressEventPayload {
             op: "detector".into(),
@@ -2278,19 +2338,38 @@ impl SonicletEngine {
             }
         }
 
-        // Boundary deduplication across overlapping chunks + 500-bin density histogram + progressive uniform stride-thinning
+        // Boundary deduplication & seam stitching across overlapping chunks + 500-bin density histogram
         for d in r.detections {
             let is_click = (d.end_sec - d.start_sec) < 0.02;
-            let is_dup = job.merged_dets.iter().rev().take(256).any(|prev| {
-                if is_click {
-                    (prev.start_sec - d.start_sec).abs() < 0.002
-                } else {
-                    prev.label == d.label
-                        && (prev.start_sec - d.start_sec).abs() < 0.15
-                        && (prev.end_sec - d.end_sec).abs() < 0.25
+            if is_click {
+                let is_dup = job
+                    .merged_dets
+                    .iter()
+                    .rev()
+                    .take(256)
+                    .any(|prev| (prev.start_sec - d.start_sec).abs() < 0.002);
+                if !is_dup {
+                    job.push_deduped_detection(d);
                 }
-            });
-            if !is_dup {
+            } else if let Some(prev) = job.merged_dets.iter_mut().rev().take(256).find(|prev| {
+                prev.label == d.label
+                    && prev.detector == d.detector
+                    && d.start_sec <= prev.end_sec + 0.15
+                    && d.end_sec >= prev.start_sec - 0.15
+                    && d.low_freq_hz <= prev.high_freq_hz
+                    && d.high_freq_hz >= prev.low_freq_hz
+            }) {
+                // Stitch calls straddling a chunk seam into a single continuous DetectionEvent
+                prev.start_sec = prev.start_sec.min(d.start_sec);
+                prev.end_sec = prev.end_sec.max(d.end_sec);
+                prev.low_freq_hz = prev.low_freq_hz.min(d.low_freq_hz);
+                prev.high_freq_hz = prev.high_freq_hz.max(d.high_freq_hz);
+                if d.snr_db > prev.snr_db {
+                    prev.snr_db = d.snr_db;
+                    prev.peak_freq_hz = d.peak_freq_hz.or(prev.peak_freq_hz);
+                }
+                prev.confidence = prev.confidence.max(d.confidence);
+            } else {
                 job.push_deduped_detection(d);
             }
         }
@@ -2334,6 +2413,57 @@ impl SonicletEngine {
         }
         if r.localization_2d.is_some() {
             job.last_loc = r.localization_2d;
+        }
+        if let Some(t_chunk) = r.telemetry {
+            match job.merged_telemetry.as_mut() {
+                None => job.merged_telemetry = Some(t_chunk),
+                Some(acc) => {
+                    acc.times_sec.extend(t_chunk.times_sec);
+                    acc.decision_curve.extend(t_chunk.decision_curve);
+                    acc.noise_floor_curve.extend(t_chunk.noise_floor_curve);
+                    acc.threshold_curve.extend(t_chunk.threshold_curve);
+                    acc.hysteresis_off_curve.extend(t_chunk.hysteresis_off_curve);
+                    acc.accepted_contours.extend(t_chunk.accepted_contours);
+                    acc.vetoed_candidates.extend(t_chunk.vetoed_candidates);
+                    for w in t_chunk.nyquist_warnings {
+                        if !acc.nyquist_warnings.contains(&w) {
+                            acc.nyquist_warnings.push(w);
+                        }
+                    }
+                    if acc.clipping_report.is_none() {
+                        acc.clipping_report = t_chunk.clipping_report;
+                    }
+                    if acc.times_sec.len() > 1024 {
+                        let target = 512usize;
+                        let n = acc.times_sec.len();
+                        let mut nt = Vec::with_capacity(target);
+                        let mut nd = Vec::with_capacity(target);
+                        let mut nn = Vec::with_capacity(target);
+                        let mut nth = Vec::with_capacity(target);
+                        let mut nhy = Vec::with_capacity(target);
+                        for k in 0..target {
+                            let a = (k * n) / target;
+                            let b = (((k + 1) * n) / target).max(a + 1).min(n);
+                            let mut best_i = a;
+                            for j in (a + 1)..b {
+                                if acc.decision_curve[j] > acc.decision_curve[best_i] {
+                                    best_i = j;
+                                }
+                            }
+                            nt.push(acc.times_sec[best_i]);
+                            nd.push(acc.decision_curve[best_i]);
+                            nn.push(acc.noise_floor_curve[best_i]);
+                            nth.push(acc.threshold_curve[best_i]);
+                            nhy.push(acc.hysteresis_off_curve[best_i]);
+                        }
+                        acc.times_sec = nt;
+                        acc.decision_curve = nd;
+                        acc.noise_floor_curve = nn;
+                        acc.threshold_curve = nth;
+                        acc.hysteresis_off_curve = nhy;
+                    }
+                }
+            }
         }
 
         if chunk_end >= job.scan_end - 1e-3 || job.cursor + job.step_sec >= job.scan_end - 1e-3 {
@@ -2391,6 +2521,10 @@ impl SonicletEngine {
     fn finalize_detector_job(&mut self, job: DetectorJobState) -> DetectorRunResponse {
         if job.merged_tpws.is_some() {
             self.last_tpws = job.merged_tpws;
+        }
+        if !job.merged_clicks.is_empty() {
+            self.last_classified_clicks = job.merged_clicks.clone();
+            self.last_click_freqs_khz = job.click_freqs_khz.clone();
         }
         let compute_ms = job.started_at.elapsed().as_secs_f64() * 1000.0;
         self.last_dsp_ms = compute_ms;
@@ -2483,6 +2617,7 @@ impl SonicletEngine {
             density_histogram: job.density_histogram,
             total_detections_found: job.total_detections_found,
             downsampled_for_display: job.downsampled_for_display,
+            telemetry: job.merged_telemetry,
         }
     }
 
@@ -2972,6 +3107,7 @@ impl SonicletEngine {
         let mut reef_ecology: Option<ReefSnapEcology> = None;
         let mut bearings_deg: Vec<BearingPoint> = Vec::new();
         let mut localization_2d: Option<Localization2D> = None;
+        let mut accepted_contours: Vec<TrackedContourOverlay> = Vec::new();
 
         let start_utc_hour = pager
             .source
@@ -3508,6 +3644,19 @@ impl SonicletEngine {
                 );
                 let mut evs: Vec<DetectionEvent> =
                     contours.iter().map(|c| c.event.clone()).collect();
+                for (ci, c) in contours.iter().enumerate() {
+                    accepted_contours.push(TrackedContourOverlay {
+                        detection_index: ci,
+                        points_t_f: c
+                            .points_time_freq
+                            .iter()
+                            .map(|&(t, f)| [t + t_offset, f])
+                            .collect(),
+                        train_id: None,
+                        bearing_deg: None,
+                        bearing_err_deg: None,
+                    });
+                }
                 if m == "rocca" {
                     let rf = build_default_rocca_reference_rf();
                     let feats: Vec<RoccaFeatures> =
@@ -4125,7 +4274,7 @@ impl SonicletEngine {
                                 best_deg,
                                 best_db,
                                 slices.len(),
-                                if let Some(loc) = localization_2d {
+                                if let Some(ref loc) = localization_2d {
                                     format!(", 2D ({:.1}m, {:.1}m)", loc.x_m, loc.y_m)
                                 } else {
                                     String::new()
@@ -4137,7 +4286,7 @@ impl SonicletEngine {
                         "Delay-and-Sum Beamformer scanned {} angles ({}ch){}",
                         scan.len(),
                         slices.len(),
-                        if let Some(loc) = localization_2d {
+                        if let Some(ref loc) = localization_2d {
                             format!(", 2D pos ({:.1}m, {:.1}m)", loc.x_m, loc.y_m)
                         } else {
                             String::new()
@@ -4236,6 +4385,18 @@ impl SonicletEngine {
         }
         let total_detections_found = detections.len();
 
+        let mut telemetry = compute_detector_telemetry_curves(
+            &samples,
+            sr,
+            method,
+            lo,
+            hi,
+            snr_db,
+            t_offset,
+            repr,
+        );
+        telemetry.accepted_contours = accepted_contours;
+
         Ok((
             DetectorRunResponse {
                 detections,
@@ -4259,6 +4420,7 @@ impl SonicletEngine {
                 density_histogram,
                 total_detections_found,
                 downsampled_for_display: false,
+                telemetry: Some(telemetry),
             },
             sig_peak_db,
             sig_rms_db,
@@ -5865,6 +6027,187 @@ impl SonicletEngine {
             "checks": results
         }))
     }
+
+    /// Inspect any detection or selection in the 4-Quadrant Glass-Box Detection Microscope
+    /// (Waveform + Hilbert Envelope + D95/Precursor + Calibrated PSD + Analytic-Signal SPWVD + Scorecard).
+    #[allow(clippy::too_many_arguments)]
+    pub fn inspect_detection_microscope(
+        &mut self,
+        channel: usize,
+        start_sec: f64,
+        end_sec: f64,
+        low_hz: f64,
+        high_hz: f64,
+        label: String,
+        detector: String,
+        snr_db: f64,
+    ) -> Result<String, String> {
+        let (sr, dur, num_channels, repr) = {
+            let p = self.require_pager()?;
+            (
+                p.source.meta.sample_rate as f64,
+                p.source.meta.duration_sec,
+                p.source.meta.num_channels,
+                p.source.meta.sample_repr,
+            )
+        };
+        let ch = channel.min(num_channels.saturating_sub(1) as usize);
+        let s0 = start_sec.clamp(0.0, dur.max(0.0));
+        let s1 = end_sec.max(s0 + 0.002).min(dur.max(0.002));
+        let pad = ((s1 - s0) * 0.15).clamp(0.001, 0.25);
+        let read_start = (s0 - pad).max(0.0);
+        let read_end = (s1 + pad).min(dur);
+        let start_frame = (read_start * sr).floor() as u64;
+        let max_frames = 32_768usize;
+        let n_frames = (((read_end - read_start) * sr).ceil() as usize).clamp(32, max_frames);
+        let samples = {
+            let p = self.require_pager()?;
+            p.read_cached_window(ch, start_frame, n_frames)
+                .map_err(|e| format!("Microscope audio read failed: {e}"))?
+        };
+
+        let bundle = compute_detection_microscope(
+            &samples,
+            sr,
+            s0,
+            s1,
+            low_hz,
+            high_hz,
+            &self.calibration,
+            repr,
+            &label,
+            &detector,
+            snr_db,
+        );
+        to_safe_json(&bundle)
+    }
+
+    /// Generate any of the 6 pure-Rust Golden Synthetic Physics Proof Scenes, load it as an active
+    /// lossless WAV recording in the workspace pager, and return `{ summary, scene, ground_truth }`.
+    pub fn load_synthetic_proof_scene(
+        &mut self,
+        scene_id: String,
+        snr_db: f64,
+    ) -> Result<String, String> {
+        let proof = generate_synthetic_scene_by_id(&scene_id, snr_db);
+        let n_ch = proof.samples_channels.len().clamp(1, 8) as u16;
+        let n_frames = proof
+            .samples_channels
+            .iter()
+            .map(|c| c.len())
+            .min()
+            .unwrap_or(0);
+        if n_frames == 0 {
+            return Err("Synthetic scene generated 0 samples".into());
+        }
+        let sr_u32 = proof.sample_rate.round().max(100.0) as u32;
+        let peak = proof
+            .samples_channels
+            .iter()
+            .flat_map(|c| c.iter())
+            .map(|v| v.abs())
+            .fold(1.0_f64, f64::max);
+        let norm_scale = if peak > 0.98 { 0.95 / peak } else { 1.0 };
+
+        let block_align = n_ch * 2;
+        let byte_rate = sr_u32 * u32::from(block_align);
+        let data_bytes = (n_frames * block_align as usize) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&n_ch.to_le_bytes());
+        wav.extend_from_slice(&sr_u32.to_le_bytes());
+        wav.extend_from_slice(&byte_rate.to_le_bytes());
+        wav.extend_from_slice(&block_align.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        #[allow(clippy::needless_range_loop)]
+        for i in 0..n_frames {
+            for chan in proof.samples_channels.iter().take(n_ch as usize) {
+                let s = (chan[i] * norm_scale).clamp(-1.0, 1.0);
+                let q = (s * 32767.0).round() as i16;
+                wav.extend_from_slice(&q.to_le_bytes());
+            }
+        }
+
+        let name = format!(
+            "synthetic_{}_{:.0}dB.wav",
+            proof.metadata.id, proof.metadata.snr_db
+        );
+        let summary_json = self.open_audio_bytes(name, wav)?;
+        let summary: serde_json::Value = serde_json::from_str(&summary_json)
+            .map_err(|e| format!("Audio summary decode failed: {e}"))?;
+
+        to_safe_json(&serde_json::json!({
+            "summary": summary,
+            "scene": proof.metadata,
+            "ground_truth": proof.ground_truth,
+        }))
+    }
+
+    /// PAMGuard Offline Click Re-Classifier: re-run Adaptive MHT Click Train Detection or
+    /// Matched Template (Match/Reject pairs) on cached clicks without re-reading raw audio.
+    pub fn reclassify_clicks_offline(
+        &mut self,
+        mode: String,
+        params_json: Option<String>,
+    ) -> Result<String, String> {
+        if self.last_classified_clicks.is_empty() {
+            return Err("No cached clicks available; run a click detector first".into());
+        }
+        let m = mode.trim().to_ascii_lowercase();
+        if m == "matched_template" || m == "template" {
+            let freqs = if self.last_click_freqs_khz.is_empty() {
+                let n = self.last_classified_clicks[0].spectrum_db.len().max(2);
+                let nyq_khz = self
+                    .pager
+                    .as_ref()
+                    .map(|p| p.source.meta.sample_rate as f64 * 0.5 / 1000.0)
+                    .unwrap_or(48.0);
+                (0..n)
+                    .map(|k| k as f64 * nyq_khz / (n - 1).max(1) as f64)
+                    .collect()
+            } else {
+                self.last_click_freqs_khz.clone()
+            };
+            let templates = builtin_matched_template_pairs();
+            let results = classify_clicks_matched_template(
+                &mut self.last_classified_clicks,
+                &freqs,
+                &templates,
+            );
+            let accepted = results.iter().filter(|r| r.accepted).count();
+            return to_safe_json(&serde_json::json!({
+                "mode": "matched_template",
+                "accepted_count": accepted,
+                "total_clicks": self.last_classified_clicks.len(),
+                "results": results,
+                "classified_clicks": self.last_classified_clicks,
+                "summary": format!(
+                    "Offline Matched Template classified {}/{} clicks across {} Match/Reject pairs",
+                    accepted,
+                    self.last_classified_clicks.len(),
+                    templates.len()
+                )
+            }));
+        }
+
+        let cfg: MhtClickTrainConfig = params_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        let mht = run_mht_click_train_detector(&mut self.last_classified_clicks, &cfg);
+        to_safe_json(&serde_json::json!({
+            "mode": "mht_click_train",
+            "mht": mht,
+            "classified_clicks": self.last_classified_clicks,
+            "summary": mht.summary,
+        }))
+    }
 }
 
 /// Deterministic built-in marine odontocete reference Random Forest for live ROCCA whistle classification.
@@ -6448,6 +6791,7 @@ mod tests {
             seen_for_stride: 0,
             downsampled_for_display: false,
             file_duration_sec: 1800.0,
+            merged_telemetry: None,
         };
 
         let total_events = 45_000usize;
@@ -6884,5 +7228,111 @@ mod tests {
                 assert!(spec.iter().all(|v| v.is_finite()));
             }
         }
+    }
+
+    #[test]
+    fn chunked_detector_stitches_seam_straddling_whale_call_without_splitting() {
+        // At 96 kHz, MAX_SINGLE_CHUNK_FRAMES (1_500_000) -> max_chunk_sec = 15.625 s.
+        // Place a 2.5 s whale call at t = 14.5 .. 17.0 s straddling the 15.625 s chunk seam!
+        let sr = 96_000.0_f64;
+        let dur_sec = 20.0_f64;
+        let n = (sr * dur_sec) as usize;
+        let mut pcm = vec![0.0_f64; n];
+        let mut seed: u64 = 0x5EA1_1001;
+        for (i, slot) in pcm.iter_mut().enumerate() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let noise = (((seed >> 33) as f64 / u32::MAX as f64) - 0.5) * 0.02;
+            let t = i as f64 / sr;
+            let call = if (14.5..=17.0).contains(&t) {
+                0.55 * (2.0 * std::f64::consts::PI * 1_200.0 * t).sin()
+            } else {
+                0.0
+            };
+            *slot = noise + call;
+        }
+        let wav = encode_pcm16_wav(sr as u32, &pcm);
+        let mut eng = SonicletEngine::new("test");
+        eng.open_audio_bytes("seam_whale_20s.wav".into(), wav).unwrap();
+        let resp_json = eng
+            .run_detector_chunked(
+                "bled".into(),
+                0,
+                0.0,
+                dur_sec,
+                800.0,
+                1_600.0,
+                8.0,
+                false,
+                false,
+                true,
+                None,
+            )
+            .unwrap();
+        let resp: DetectorRunResponse = serde_json::from_str(&resp_json).unwrap();
+        assert_eq!(
+            resp.detections.len(),
+            1,
+            "Seam-straddling 2.5 s whale call must stitch into 1 continuous event, got {:?}",
+            resp.detections
+        );
+        let d = &resp.detections[0];
+        assert!(
+            (d.start_sec - 14.5).abs() < 0.25 && (d.end_sec - 17.0).abs() < 0.25,
+            "Expected stitched span ~[14.5, 17.0], got [{:.2}, {:.2}]",
+            d.start_sec,
+            d.end_sec
+        );
+    }
+
+    #[test]
+    fn glassbox_synthetic_scene_telemetry_microscope_and_wmd_tile_work() {
+        let mut eng = SonicletEngine::new("test");
+        let loaded_json = eng
+            .load_synthetic_proof_scene("dolphin_whistles_harmonics".into(), 12.0)
+            .unwrap();
+        let loaded: serde_json::Value = serde_json::from_str(&loaded_json).unwrap();
+        assert_eq!(loaded["scene"]["id"], "dolphin_whistles_harmonics");
+        assert_eq!(loaded["ground_truth"].as_array().unwrap().len(), 2);
+
+        let det_json = eng
+            .run_detector(
+                "whistle".into(),
+                0,
+                0.0,
+                3.0,
+                2_500.0,
+                14_000.0,
+                7.0,
+                false,
+                false,
+            )
+            .unwrap();
+        let resp: DetectorRunResponse = serde_json::from_str(&det_json).unwrap();
+        let tele = resp.telemetry.expect("telemetry bundle must be populated");
+        assert!(!tele.times_sec.is_empty());
+        assert_eq!(tele.times_sec.len(), tele.decision_curve.len());
+        assert!(!tele.accepted_contours.is_empty());
+
+        let micro_json = eng
+            .inspect_detection_microscope(
+                0,
+                0.45,
+                0.55,
+                2_500.0,
+                14_000.0,
+                "Whistle_Contour".into(),
+                "PAMGuard_WhistleMoan".into(),
+                15.0,
+            )
+            .unwrap();
+        let micro: serde_json::Value = serde_json::from_str(&micro_json).unwrap();
+        assert!(micro["spwvd_cols"].as_u64().unwrap() >= 16);
+        assert_eq!(micro["spwvd_rows"].as_u64().unwrap(), 128);
+        assert!(!micro["scorecard"].as_array().unwrap().is_empty());
+
+        let wmd_tile = eng
+            .compute_transform_tile("wmd_denoised".into(), 0, 0.0, 2.0, 512)
+            .unwrap();
+        assert!(wmd_tile.len() > 40);
     }
 }

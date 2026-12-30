@@ -19,8 +19,9 @@ pub use birdnet::{scan_audio_with_onnx, BirdNetScanConfig, GeoTemporalFilter};
 pub use cnn::{train_spec_cnn, SpecCnnConfig, SpecCnnModel, SpecCnnOutput};
 pub use error::{AiError, AiResult};
 pub use eval::{
-    compute_binary_average_precision, evaluate_predictions, export_pytorch_training_bundle,
-    ClassMetrics, ClassificationReport,
+    apply_temperature_softmax, compute_binary_average_precision, compute_ece,
+    evaluate_event_detections, evaluate_predictions, export_pytorch_training_bundle,
+    fit_temperature_scaling, ClassMetrics, ClassificationReport, EventIoUReport,
 };
 pub use features::{
     extract_builtin_acoustic_embedding, extract_mel_patch_2d, extract_mel_patch_2d_with_pcen,

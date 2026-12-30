@@ -1,6 +1,9 @@
 use crate::types::DetectionEvent;
-use soniclet_core::SonicResult;
-use soniclet_dsp::{design_butterworth_sos, sosfiltfilt, FilterBand};
+use soniclet_core::{CalibrationMode, SampleRepresentation, SonicResult};
+use soniclet_dsp::{
+    compute_welch_psd, design_butterworth_sos, sosfiltfilt, FilterBand, SpectrogramConfig,
+    WindowKind,
+};
 use serde::{Deserialize, Serialize};
 
 /// Scripps Triton `Airgun-Detector` config: low-frequency broadband pulses + regular IPI cadence check.
@@ -68,23 +71,48 @@ pub fn run_airgun_detector(
         env.push(sq.sqrt());
     }
 
-    // Robust Median + MAD background floor
-    let mut sorted = env.clone();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let median = sorted[sorted.len() / 2];
-    let mut devs: Vec<f64> = sorted.iter().map(|&v| (v - median).abs()).collect();
-    devs.sort_by(|a, b| a.total_cmp(b));
-    let mad = (devs[devs.len() / 2] * 1.4826).max(1e-12);
-    let thresh = median + cfg.mad_multiplier * mad;
+    // Rolling split-window OS-CFAR Median + MAD background floor (±30 s window, ±0.5 s guard)
+    let frame_dt = hop as f64 / sample_rate;
+    let half_bg = ((30.0 / frame_dt).round() as usize).clamp(8, nf);
+    let guard_bg = ((0.5 / frame_dt).round() as usize).min(half_bg / 4);
+    let mut local_med = Vec::with_capacity(nf);
+    let mut local_mad = Vec::with_capacity(nf);
+    let mut scratch = Vec::with_capacity((2 * half_bg + 1).min(nf));
+    let mut devs = Vec::with_capacity((2 * half_bg + 1).min(nf));
+    for f in 0..nf {
+        let a = f.saturating_sub(half_bg);
+        let b = (f + half_bg + 1).min(nf);
+        let ga = f.saturating_sub(guard_bg);
+        let gb = (f + guard_bg + 1).min(nf);
+        scratch.clear();
+        if ga > a {
+            scratch.extend_from_slice(&env[a..ga]);
+        }
+        if b > gb {
+            scratch.extend_from_slice(&env[gb..b]);
+        }
+        if scratch.len() < 6 {
+            scratch.clear();
+            scratch.extend_from_slice(&env[a..b]);
+        }
+        scratch.sort_by(|x, y| x.total_cmp(y));
+        let med = scratch[scratch.len() / 2];
+        devs.clear();
+        devs.extend(scratch.iter().map(|&v| (v - med).abs()));
+        devs.sort_by(|x, y| x.total_cmp(y));
+        let mad = (devs[devs.len() / 2] * 1.4826).max(1e-12);
+        local_med.push(med);
+        local_mad.push(mad);
+    }
 
     // Pick pulse peaks spaced at least `min_ipi_sec * 0.5` apart, rejecting broad non-impulsive swells
-    let min_sep_frames = ((cfg.min_ipi_sec * 0.5) / (hop as f64 / sample_rate)).round().max(2.0) as usize;
-    let flank_frames = ((0.50 / (hop as f64 / sample_rate)).round() as usize).max(2);
+    let min_sep_frames = ((cfg.min_ipi_sec * 0.5) / frame_dt).round().max(2.0) as usize;
+    let flank_frames = ((0.50 / frame_dt).round() as usize).max(2);
     let kurt_half_samps = ((0.50 * sample_rate).round() as usize).max(32);
-    let mut peaks: Vec<(f64, f64)> = Vec::new(); // (time_sec, snr_db)
+    let mut peaks: Vec<(f64, f64, usize)> = Vec::new(); // (time_sec, snr_db, center_samp)
     let mut i = 0usize;
     while i < nf {
-        if env[i] >= thresh {
+        if env[i] >= local_med[i] + cfg.mad_multiplier * local_mad[i] {
             let end = (i + min_sep_frames).min(nf);
             let mut best_i = i;
             let mut best_v = env[i];
@@ -126,8 +154,8 @@ pub fn run_airgun_detector(
 
             if sharpness >= 3.5 && excess_kurt >= 4.0 {
                 let t = center_samp as f64 / sample_rate;
-                let snr_db = 20.0 * (best_v / (median + mad)).max(1.0).log10();
-                peaks.push((t, snr_db));
+                let snr_db = 20.0 * (best_v / (local_med[best_i] + local_mad[best_i])).max(1.0).log10();
+                peaks.push((t, snr_db, center_samp));
             }
             i = best_i + min_sep_frames;
         } else {
@@ -192,10 +220,42 @@ pub fn run_airgun_detector(
     }
 
     let mut events = Vec::new();
-    for (idx, &(t, snr_db)) in peaks.iter().enumerate() {
+    let spec_half = ((0.25 * sample_rate).round() as usize).max(64);
+    for (idx, &(t, snr_db, center_samp)) in peaks.iter().enumerate() {
         if !confirmed_indices[idx] {
             continue;
         }
+        let s0 = center_samp.saturating_sub(spec_half);
+        let s1 = (center_samp + spec_half).min(filt.len());
+        let snip = &filt[s0..s1];
+        let nfft = snip.len().next_power_of_two().clamp(64, 4096);
+        let mut padded = vec![0.0_f64; nfft];
+        let take = snip.len().min(nfft);
+        padded[..take].copy_from_slice(&snip[..take]);
+        let peak_freq_hz = compute_welch_psd(
+            &padded,
+            sample_rate,
+            &SpectrogramConfig {
+                nfft,
+                overlap_pct: 0.0,
+                window: WindowKind::HannSymmetric,
+                detrend_mean: true,
+                window_len: Some(take),
+            },
+            &CalibrationMode::Uncalibrated,
+            SampleRepresentation::NormalizedFullScale,
+        )
+        .ok()
+        .and_then(|w| {
+            w.freqs_hz
+                .iter()
+                .zip(w.psd_linear.iter())
+                .filter(|(&f, _)| f >= lo && f <= hi)
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(&f, _)| f)
+        })
+        .unwrap_or(0.5 * (lo + hi));
+
         let ipi_note = shot_ipis[idx]
             .map(|d| format!("IPI={:.2} s", d))
             .unwrap_or_else(|| "Airgun train start".into());
@@ -204,7 +264,7 @@ pub fn run_airgun_detector(
             end_sec: t + 0.35,
             low_freq_hz: lo,
             high_freq_hz: hi,
-            peak_freq_hz: Some(0.5 * (lo + hi)),
+            peak_freq_hz: Some(peak_freq_hz),
             snr_db,
             confidence: (snr_db / 24.0).clamp(0.0, 1.0),
             label: "Airgun_Pulse".into(),

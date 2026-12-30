@@ -15,5 +15,6 @@ pub use provenance::{
 };
 pub use time::{GapSegment, TimeOrigin, TimelineSegment, VirtualTimeline};
 pub use units::{
-    AcousticMedium, CalibrationMode, SampleRepresentation, SensorCalibrationChain, TransferFunction,
+    detect_clipping, AcousticMedium, CalibrationDiagnostics, CalibrationMode, ClippingReport,
+    SampleRepresentation, SensorCalibrationChain, TfInterpMode, TransferFunction,
 };

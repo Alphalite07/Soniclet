@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 /// 2D acoustic source localization solution from >= 3 hydrophones via TDOA Gauss-Newton solver.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Localization2D {
     pub x_m: f64,
     pub y_m: f64,
@@ -12,6 +12,35 @@ pub struct Localization2D {
     pub residual_ms: f64,
     pub converged: bool,
     pub iterations: usize,
+    /// 95% confidence error ellipse semi-major axis (meters).
+    #[serde(default)]
+    pub ellipse_semi_major_m: f64,
+    /// 95% confidence error ellipse semi-minor axis (meters).
+    #[serde(default)]
+    pub ellipse_semi_minor_m: f64,
+    /// Orientation angle of the 95% error ellipse major axis (degrees from +X).
+    #[serde(default)]
+    pub ellipse_angle_deg: f64,
+    /// Explicit geometric / convergence warning if array conditioning is poor.
+    #[serde(default)]
+    pub uncertainty_warning: Option<String>,
+}
+
+/// Compute 95% confidence error ellipse `(semi_major_m, semi_minor_m, angle_deg)` from a symmetric 2x2 covariance matrix.
+fn ellipse_95_from_cov2(c00: f64, c01: f64, c11: f64) -> (f64, f64, f64) {
+    let tr = c00 + c11;
+    let diff = c00 - c11;
+    let disc = (diff * diff + 4.0 * c01 * c01).max(0.0).sqrt();
+    let lam1 = (0.5 * (tr + disc)).max(0.0);
+    let lam2 = (0.5 * (tr - disc)).max(0.0);
+    // chi2_2(0.95) = 5.9914645
+    let scale = 5.991_464_5_f64.sqrt();
+    let angle_deg = 0.5 * (2.0 * c01).atan2(diff).to_degrees();
+    (
+        sanitize_f64(scale * lam1.sqrt()).min(1e6),
+        sanitize_f64(scale * lam2.sqrt()).min(1e6),
+        sanitize_f64(angle_deg),
+    )
 }
 
 /// Solve 2D acoustic source position `(x, y)` from >= 3 hydrophones using damped Gauss-Newton
@@ -60,7 +89,7 @@ pub fn localize_2d_tdoa(
     let mut best: Option<Localization2D> = None;
     for seed in seeds {
         let sol = gauss_newton_2d(hydrophone_xy, &dt_rel, sound_speed_mps, seed);
-        if best.is_none() || sol.residual_ms < best.unwrap().residual_ms {
+        if best.is_none() || sol.residual_ms < best.as_ref().unwrap().residual_ms {
             best = Some(sol);
         }
     }
@@ -161,12 +190,49 @@ fn gauss_newton_2d(
     }
 
     let rms_sec = (cur_cost / m.max(1) as f64).sqrt();
+    // Compute 2x2 Jacobian covariance (J^T J)^-1 * sigma_tau^2 for 95% confidence ellipse
+    let d0 = ((x - xy[0][0]).powi(2) + (y - xy[0][1]).powi(2))
+        .sqrt()
+        .max(1e-9);
+    let g0x = (x - xy[0][0]) / (c * d0);
+    let g0y = (y - xy[0][1]) / (c * d0);
+    let (mut j00, mut j01, mut j11) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for i in 0..m {
+        let hi = xy[i + 1];
+        let di = ((x - hi[0]).powi(2) + (y - hi[1]).powi(2))
+            .sqrt()
+            .max(1e-9);
+        let jx = (x - hi[0]) / (c * di) - g0x;
+        let jy = (y - hi[1]) / (c * di) - g0y;
+        j00 += jx * jx;
+        j01 += jx * jy;
+        j11 += jy * jy;
+    }
+    let sigma_tau = rms_sec.max(1e-4);
+    let det = j00 * j11 - j01 * j01;
+    let (semi_maj, semi_min, ang, warn) = if det.abs() > 1e-24 {
+        let var = sigma_tau * sigma_tau;
+        let (a, b, theta) = ellipse_95_from_cov2(j11 * var / det, -j01 * var / det, j00 * var / det);
+        let w = if a > 500.0 {
+            Some(format!("Poor 2D array geometry: 95% ellipse semi-major = {:.1} m", a))
+        } else {
+            None
+        };
+        (a, b, theta, w)
+    } else {
+        (9999.0, 9999.0, 0.0, Some("Singular 2D TDOA Jacobian (degenerate geometry)".into()))
+    };
+
     Localization2D {
         x_m: x,
         y_m: y,
         residual_ms: rms_sec * 1000.0,
         converged: converged || rms_sec * 1000.0 < 0.05,
         iterations,
+        ellipse_semi_major_m: semi_maj,
+        ellipse_semi_minor_m: semi_min,
+        ellipse_angle_deg: ang,
+        uncertainty_warning: warn,
     }
 }
 
@@ -199,17 +265,53 @@ pub fn delay_and_sum_beamform(
         .map(|i| -((hydrophone_x_m[i] - x0) * cos_theta / sound_speed_mps) * sr)
         .collect();
 
+    // Precompute 8-tap Hann-windowed sinc fractional-delay FIR kernel per channel (O(1) per sample,
+    // < 0.05 dB attenuation up to 0.4*fs vs -2.5 dB for linear interpolation!).
+    let ch_kernels: Vec<(isize, [f64; 8])> = shift_samps
+        .iter()
+        .map(|&shift| {
+            let base = shift.floor() as isize;
+            let u = shift - base as f64;
+            let mut weights = [0.0_f64; 8];
+            let mut w_sum = 0.0_f64;
+            for (idx, k) in (-3isize..=4).enumerate() {
+                let x = u - k as f64;
+                let sinc = if x.abs() < 1e-12 {
+                    1.0
+                } else {
+                    let px = std::f64::consts::PI * x;
+                    px.sin() / px
+                };
+                // Hann window over [-4, +4]
+                let win = 0.5 * (1.0 + (std::f64::consts::PI * x / 4.0).cos());
+                let w = sinc * win;
+                weights[idx] = w;
+                w_sum += w;
+            }
+            if w_sum.abs() > 1e-12 {
+                for w in &mut weights {
+                    *w /= w_sum;
+                }
+            }
+            (base, weights)
+        })
+        .collect();
+
     let mut out = vec![0.0_f64; n_samps];
+    let max_idx = (n_samps - 1) as isize;
     for (t, dst) in out.iter_mut().enumerate() {
         let mut sum = 0.0_f64;
         for ch_idx in 0..n_ch {
-            let pos = t as f64 + shift_samps[ch_idx];
-            if pos >= 0.0 && pos < (n_samps - 1) as f64 {
-                let i0 = pos.floor() as usize;
-                let frac = pos - i0 as f64;
-                let s0 = channels[ch_idx][i0];
-                let s1 = channels[ch_idx][i0 + 1];
-                sum += s0 + (s1 - s0) * frac;
+            let (base, ref weights) = ch_kernels[ch_idx];
+            let center = t as isize + base;
+            if center >= 0 && center < n_samps as isize {
+                let ch = channels[ch_idx];
+                let mut acc = 0.0_f64;
+                for (wi, k) in (-3isize..=4).enumerate() {
+                    let idx = (center + k).clamp(0, max_idx) as usize;
+                    acc += ch[idx] * weights[wi];
+                }
+                sum += acc;
             }
         }
         *dst = sum * inv_ch;
@@ -246,8 +348,9 @@ pub fn beamform_scan_response(
 // WAVE 3 ADVANCED LOCALIZATION SUITE: 3D TDOA, TMA BEARINGS, MULTIPATH, KALMAN
 // ============================================================================
 
-/// 3D acoustic source localization solution from >= 4 hydrophones via damped Gauss-Newton / LM.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+/// 3D acoustic source localization solution from >= 4 hydrophones via damped Gauss-Newton / LM,
+/// with dual-root mirror ambiguity detection and full Jacobian uncertainty propagation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Localize3dResult {
     pub x_m: f64,
     pub y_m: f64,
@@ -259,6 +362,21 @@ pub struct Localize3dResult {
     pub residual_ms: f64,
     pub converged: bool,
     pub iterations: usize,
+    /// `true` when two distinct roots (e.g., near-planar mirror solutions) satisfy the TDOAs.
+    #[serde(default)]
+    pub ambiguous_dual_root: bool,
+    /// Coordinates `[x, y, z]` of the alternate mirror root when `ambiguous_dual_root == true`.
+    #[serde(default)]
+    pub alternate_solution: Option<[f64; 3]>,
+    /// 95% confidence uncertainty half-widths `[1.96*sigma_x, 1.96*sigma_y, 1.96*sigma_z]` in meters.
+    #[serde(default)]
+    pub sigma_xyz_m: [f64; 3],
+    /// Condition number of the 3x3 geometry matrix `H^T H` (large values indicate coplanar depth collapse).
+    #[serde(default)]
+    pub condition_number: f64,
+    /// Explicit warning when geometry is near-planar, dual-root ambiguous, or high-GDOP.
+    #[serde(default)]
+    pub uncertainty_warning: Option<String>,
 }
 
 #[inline]
@@ -316,33 +434,101 @@ fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
     }
 }
 
+/// Invert a symmetric 3x3 matrix `M`. Returns `None` if singular.
+fn invert_3x3(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let c0 = solve_3x3(m, [1.0, 0.0, 0.0])?;
+    let c1 = solve_3x3(m, [0.0, 1.0, 0.0])?;
+    let c2 = solve_3x3(m, [0.0, 0.0, 1.0])?;
+    Some([
+        [c0[0], c1[0], c2[0]],
+        [c0[1], c1[1], c2[1]],
+        [c0[2], c1[2], c2[2]],
+    ])
+}
+
 /// Invert a symmetric 3x3 matrix `M` to compute GDOP = `sqrt(trace(M^-1))`.
 fn invert_3x3_trace(m: [[f64; 3]; 3]) -> f64 {
-    let e0 = solve_3x3(m, [1.0, 0.0, 0.0]);
-    let e1 = solve_3x3(m, [0.0, 1.0, 0.0]);
-    let e2 = solve_3x3(m, [0.0, 0.0, 1.0]);
-    match (e0, e1, e2) {
-        (Some(c0), Some(c1), Some(c2)) => {
-            let tr = c0[0] + c1[1] + c2[2];
+    match invert_3x3(m) {
+        Some(inv) => {
+            let tr = inv[0][0] + inv[1][1] + inv[2][2];
             if tr.is_finite() && tr > 0.0 {
                 tr.sqrt().min(9999.0)
             } else {
                 9999.0
             }
         }
-        _ => 9999.0,
+        None => 9999.0,
+    }
+}
+
+/// Compute condition number (`lambda_max / lambda_min`) of a symmetric 3x3 PSD matrix via Jacobi rotations.
+fn condition_number_3x3(mut a: [[f64; 3]; 3]) -> f64 {
+    for _ in 0..24 {
+        let mut p = 0usize;
+        let mut q = 1usize;
+        let mut max_off = a[0][1].abs();
+        if a[0][2].abs() > max_off {
+            max_off = a[0][2].abs();
+            p = 0;
+            q = 2;
+        }
+        if a[1][2].abs() > max_off {
+            max_off = a[1][2].abs();
+            p = 1;
+            q = 2;
+        }
+        if max_off < 1e-18 {
+            break;
+        }
+        let theta = 0.5 * (2.0 * a[p][q]).atan2(a[q][q] - a[p][p]);
+        let c = theta.cos();
+        let s = theta.sin();
+        let app = a[p][p];
+        let aqq = a[q][q];
+        let apq = a[p][q];
+        a[p][p] = c * c * app - 2.0 * s * c * apq + s * s * aqq;
+        a[q][q] = s * s * app + 2.0 * s * c * apq + c * c * aqq;
+        a[p][q] = 0.0;
+        a[q][p] = 0.0;
+        let r = 3 - p - q;
+        let apr = a[p][r];
+        let aqr = a[q][r];
+        a[p][r] = c * apr - s * aqr;
+        a[r][p] = a[p][r];
+        a[q][r] = s * apr + c * aqr;
+        a[r][q] = a[q][r];
+    }
+    let eigs = [a[0][0].max(0.0), a[1][1].max(0.0), a[2][2].max(0.0)];
+    let emax = eigs.iter().copied().fold(0.0_f64, f64::max);
+    let emin = eigs.iter().copied().fold(f64::INFINITY, f64::min);
+    if emax <= 0.0 || emin <= 1e-18 {
+        1e9
+    } else {
+        (emax / emin).min(1e9)
     }
 }
 
 /// Solve 3D acoustic source position `(x, y, z)` from >= 4 hydrophones using multi-start
-/// damped Gauss-Newton / Levenberg-Marquardt nonlinear least-squares over TDOAs.
-///
-/// `tdoas_sec[i]` = arrival time at hydrophone `i + 1` minus arrival time at hydrophone `0`
-/// (`tdoas_sec.len() == hydrophones.len() - 1`).
+/// damped Gauss-Newton / Levenberg-Marquardt nonlinear least-squares over TDOAs, with
+/// dual-root mirror ambiguity detection (preferring submerged `z <= 0` for underwater arrays)
+/// and default uncertainty assumptions (`sigma_tdoa = 0.1 ms`, `sigma_pos = 0.05 m`, `sigma_c = 1 m/s`).
 pub fn localize_3d_tdoa(
     hydrophones: &[[f64; 3]],
     tdoas_sec: &[f64],
     sound_speed: f64,
+) -> Result<Localize3dResult, String> {
+    localize_3d_tdoa_with_uncertainty(hydrophones, tdoas_sec, sound_speed, 1e-4, 0.05, 1.0)
+}
+
+/// Solve 3D acoustic source position `(x, y, z)` with explicit measurement uncertainty propagation
+/// (`sigma_tdoa_sec`, `sigma_pos_m`, `sigma_c_mps`) and full dual-root mirror ambiguity detection.
+pub fn localize_3d_tdoa_with_uncertainty(
+    hydrophones: &[[f64; 3]],
+    tdoas_sec: &[f64],
+    sound_speed: f64,
+    sigma_tdoa_sec: f64,
+    sigma_pos_m: f64,
+    sigma_c_mps: f64,
 ) -> Result<Localize3dResult, String> {
     let n = hydrophones.len();
     if n < 4 {
@@ -383,8 +569,12 @@ pub fn localize_3d_tdoa(
         .map(|p| ((p[0] - cx).powi(2) + (p[1] - cy).powi(2) + (p[2] - cz).powi(2)).sqrt())
         .fold(1.0_f64, f64::max);
 
-    // Multi-start seeds across azimuths, elevations (including underwater -z), and scales
-    let mut seeds = vec![[cx, cy, cz], [cx, cy, cz - radius]];
+    // Multi-start seeds symmetrically exploring BOTH below-array (-z) and above-array (+z)
+    let mut seeds = vec![
+        [cx, cy, cz - radius],
+        [cx, cy, cz + radius],
+        [cx, cy, cz],
+    ];
     for &scale in &[2.0_f64, 6.0, 15.0] {
         for &elev_deg in &[-45.0_f64, 0.0, 45.0] {
             let el = elev_deg.to_radians();
@@ -401,26 +591,106 @@ pub fn localize_3d_tdoa(
         }
     }
 
-    let mut best: Option<Localize3dResult> = None;
+    // Run ALL seeds (never break early on the first root, which could be an above-surface mirror!)
+    let mut distinct_roots: Vec<Localize3dResult> = Vec::new();
     for seed in seeds {
-        let sol = lm_solve_3d(hydrophones, dt_slice, sound_speed, seed, [cx, cy, cz]);
-        if best.is_none() || sol.residual_ms < best.unwrap().residual_ms {
-            best = Some(sol);
-            if sol.converged && sol.residual_ms < 1e-6 {
-                break;
+        let sol = lm_solve_3d(
+            hydrophones,
+            dt_slice,
+            sound_speed,
+            seed,
+            [cx, cy, cz],
+            sigma_tdoa_sec,
+            sigma_pos_m,
+            sigma_c_mps,
+        );
+        if let Some(existing) = distinct_roots.iter_mut().find(|r| {
+            let dist = ((r.x_m - sol.x_m).powi(2)
+                + (r.y_m - sol.y_m).powi(2)
+                + (r.z_m - sol.z_m).powi(2))
+            .sqrt();
+            dist < 1.0
+        }) {
+            if sol.residual_ms < existing.residual_ms {
+                *existing = sol;
             }
+        } else {
+            distinct_roots.push(sol);
         }
     }
 
-    best.ok_or_else(|| "3D TDOA solver failed to find a solution".into())
+    if distinct_roots.is_empty() {
+        return Err("3D TDOA solver failed to find a solution".into());
+    }
+
+    distinct_roots.sort_by(|a, b| a.residual_ms.total_cmp(&b.residual_ms));
+    let min_res = distinct_roots[0].residual_ms;
+    let res_tol = (min_res * 3.0).max(0.05);
+    let competitive: Vec<Localize3dResult> = distinct_roots
+        .into_iter()
+        .filter(|r| r.residual_ms <= res_tol)
+        .collect();
+
+    // Underwater negative-down convention (array centroid cz <= 0): prefer physically submerged z <= 0!
+    let underwater_array = cz <= 0.0;
+    let primary_idx = if underwater_array {
+        competitive
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.z_m <= 0.0)
+            .min_by(|a, b| a.1.residual_ms.total_cmp(&b.1.residual_ms))
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let mut primary = competitive[primary_idx].clone();
+    if competitive.len() >= 2 {
+        let alt = competitive
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != primary_idx)
+            .min_by(|a, b| a.1.residual_ms.total_cmp(&b.1.residual_ms))
+            .map(|(_, r)| r);
+        if let Some(alt_sol) = alt {
+            primary.ambiguous_dual_root = true;
+            primary.alternate_solution = Some([alt_sol.x_m, alt_sol.y_m, alt_sol.z_m]);
+        }
+    }
+
+    // Assemble explicit physical warning when ambiguous or ill-conditioned
+    let mut warns: Vec<String> = Vec::new();
+    if primary.ambiguous_dual_root {
+        warns.push(format!(
+            "Dual-root mirror ambiguity detected (preferred submerged z={:.1} m; alternate root z={:.1} m)",
+            primary.z_m,
+            primary.alternate_solution.map(|a| a[2]).unwrap_or(0.0)
+        ));
+    }
+    if primary.condition_number > 100.0 || primary.gdop > 15.0 {
+        warns.push(format!(
+            "Ill-conditioned/near-planar array geometry (cond={:.1}, GDOP={:.1}, 95% z-unc=±{:.1} m)",
+            primary.condition_number, primary.gdop, primary.sigma_xyz_m[2]
+        ));
+    }
+    if !warns.is_empty() {
+        primary.uncertainty_warning = Some(warns.join("; "));
+    }
+
+    Ok(primary)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lm_solve_3d(
     hyds: &[[f64; 3]],
     dt_rel: &[f64],
     c: f64,
     init: [f64; 3],
     centroid: [f64; 3],
+    sigma_tdoa_sec: f64,
+    sigma_pos_m: f64,
+    sigma_c_mps: f64,
 ) -> Localize3dResult {
     let m = dt_rel.len();
     let mut x = init[0];
@@ -542,6 +812,23 @@ fn lm_solve_3d(
         }
     }
     let gdop = invert_3x3_trace(hth);
+    let condition_number = condition_number_3x3(hth);
+
+    // Full Jacobian covariance propagating timing, hydrophone position, and sound-speed uncertainties
+    let rms_sec = (cur_cost / m.max(1) as f64).sqrt();
+    let mean_dt = dt_rel.iter().map(|v| v.abs()).sum::<f64>() / m.max(1) as f64;
+    let eff_tdoa_var = sigma_tdoa_sec.max(rms_sec).powi(2)
+        + 2.0 * (sigma_pos_m / c).powi(2)
+        + (mean_dt * sigma_c_mps / c).powi(2);
+    let range_var = eff_tdoa_var * c * c;
+    let sigma_xyz_m = match invert_3x3(hth) {
+        Some(inv) => [
+            sanitize_f64(1.96 * (inv[0][0].max(0.0) * range_var).sqrt()).min(1e6),
+            sanitize_f64(1.96 * (inv[1][1].max(0.0) * range_var).sqrt()).min(1e6),
+            sanitize_f64(1.96 * (inv[2][2].max(0.0) * range_var).sqrt()).min(1e6),
+        ],
+        None => [9999.0, 9999.0, 9999.0],
+    };
 
     let dx = x - centroid[0];
     let dy = y - centroid[1];
@@ -550,7 +837,7 @@ fn lm_solve_3d(
     let range_m = (dx * dx + dy * dy + dz * dz).sqrt();
     let azimuth_deg = dy.atan2(dx).to_degrees();
     let elevation_deg = dz.atan2(horiz.max(1e-12)).to_degrees();
-    let rms_ms = (cur_cost / m.max(1) as f64).sqrt() * 1000.0;
+    let rms_ms = rms_sec * 1000.0;
 
     Localize3dResult {
         x_m: sanitize_f64(x),
@@ -563,6 +850,11 @@ fn lm_solve_3d(
         residual_ms: sanitize_f64(rms_ms),
         converged: converged || rms_ms < 0.05,
         iterations,
+        ambiguous_dual_root: false,
+        alternate_solution: None,
+        sigma_xyz_m,
+        condition_number: sanitize_f64(condition_number),
+        uncertainty_warning: None,
     }
 }
 
@@ -591,6 +883,14 @@ pub struct TmaResult {
     pub residual_deg: f64,
     pub ambig_residual_deg: f64,
     pub smoothed_track: Vec<[f64; 3]>,
+    #[serde(default)]
+    pub ellipse_semi_major_m: f64,
+    #[serde(default)]
+    pub ellipse_semi_minor_m: f64,
+    #[serde(default)]
+    pub ellipse_angle_deg: f64,
+    #[serde(default)]
+    pub uncertainty_warning: Option<String>,
 }
 
 fn intersect_bearing_rays(obs: &[TmaObservation], sign: f64) -> Option<(f64, f64, f64)> {
@@ -713,6 +1013,35 @@ pub fn solve_tma_bearings(observations: &[TmaObservation]) -> Result<TmaResult, 
     }
     let smoothed_track = kalman_smooth_track_2d(&raw_track);
 
+    // 95% confidence ellipse for TMA bearing intersection via Fisher information matrix
+    let sigma_rad = primary.2.max(1.0).to_radians();
+    let (mut f00, mut f01, mut f11) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for o in &obs {
+        let w = o.weight.unwrap_or(1.0).clamp(1e-3, 1e6);
+        let dx = primary.0 - o.boat_x_m;
+        let dy = primary.1 - o.boat_y_m;
+        let r2 = (dx * dx + dy * dy).max(1.0);
+        // Gradient of bearing angle atan2(dx, dy) w.r.t. (x, y) is (dy/r^2, -dx/r^2)
+        let gx = dy / r2;
+        let gy = -dx / r2;
+        let wt = w / (sigma_rad * sigma_rad);
+        f00 += wt * gx * gx;
+        f01 += wt * gx * gy;
+        f11 += wt * gy * gy;
+    }
+    let fdet = f00 * f11 - f01 * f01;
+    let (semi_maj, semi_min, ang, warn) = if fdet.abs() > 1e-24 {
+        let (a, b, th) = ellipse_95_from_cov2(f11 / fdet, -f01 / fdet, f00 / fdet);
+        let w = if (primary.2 - ambig.2).abs() < 1.0 {
+            Some("Left/right TMA ambiguity unresolved (vessel track nearly straight)".into())
+        } else {
+            None
+        };
+        (a, b, th, w)
+    } else {
+        (9999.0, 9999.0, 0.0, Some("Poor bearing-crossing geometry".into()))
+    };
+
     Ok(TmaResult {
         target_x_m: sanitize_f64(primary.0),
         target_y_m: sanitize_f64(primary.1),
@@ -724,6 +1053,10 @@ pub fn solve_tma_bearings(observations: &[TmaObservation]) -> Result<TmaResult, 
         residual_deg: sanitize_f64(primary.2),
         ambig_residual_deg: sanitize_f64(ambig.2),
         smoothed_track,
+        ellipse_semi_major_m: semi_maj,
+        ellipse_semi_minor_m: semi_min,
+        ellipse_angle_deg: ang,
+        uncertainty_warning: warn,
     })
 }
 
@@ -737,10 +1070,61 @@ pub struct MultipathRangeResult {
     pub peak_prominence: f64,
     pub confidence: f64,
     pub note: String,
+    /// Estimated surface grazing angle `arcsin(c * dt_sr / (2 * z_h))` in degrees.
+    #[serde(default)]
+    pub grazing_angle_deg: f64,
+    /// Honest slant-range interval `[min_m, max_m]` across physically valid source depths when depth is unknown.
+    #[serde(default)]
+    pub range_bounds_m: [f64; 2],
+}
+
+/// Radix-2 complex FFT helper for O(N log N) autocorrelation in multipath ranging.
+fn fft_radix2_acf(buf: &mut [(f64, f64)], inverse: bool) {
+    let n = buf.len();
+    if n <= 1 {
+        return;
+    }
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            buf.swap(i, j);
+        }
+    }
+    let sign = if inverse { 1.0 } else { -1.0 };
+    let mut len = 2usize;
+    while len <= n {
+        let ang = sign * std::f64::consts::TAU / len as f64;
+        let wlen = (ang.cos(), ang.sin());
+        for i in (0..n).step_by(len) {
+            let mut w = (1.0, 0.0);
+            for k in 0..(len / 2) {
+                let u = buf[i + k];
+                let v0 = buf[i + k + len / 2];
+                let v = (v0.0 * w.0 - v0.1 * w.1, v0.0 * w.1 + v0.1 * w.0);
+                buf[i + k] = (u.0 + v.0, u.1 + v.1);
+                buf[i + k + len / 2] = (u.0 - v.0, u.1 - v.1);
+                w = (w.0 * wlen.0 - w.1 * wlen.1, w.0 * wlen.1 + w.1 * wlen.0);
+            }
+        }
+        len <<= 1;
+    }
+    if inverse {
+        let inv_n = 1.0 / n as f64;
+        for c in buf.iter_mut() {
+            c.0 *= inv_n;
+            c.1 *= inv_n;
+        }
+    }
 }
 
 /// Estimate single-hydrophone slant range and source depth from direct-vs-surface-reflected
-/// multipath echo lag `Δt_sr` via real cepstrum and normalized autocorrelation
+/// multipath echo lag `Δt_sr` via O(N log N) FFT autocorrelation + real cepstrum
 /// (Thode 2004; Nosal & Frazer 2006). Excludes lags `< 0.3 ms`.
 pub fn estimate_multipath_range(
     samples: &[f64],
@@ -749,6 +1133,37 @@ pub fn estimate_multipath_range(
     water_depth_m: f64,
     sound_speed: f64,
 ) -> MultipathRangeResult {
+    estimate_multipath_range_with_depth(
+        samples,
+        sr,
+        hydrophone_depth_m,
+        water_depth_m,
+        sound_speed,
+        None,
+    )
+}
+
+/// Estimate single-hydrophone slant range with an optional known or assumed source depth
+/// (`known_source_depth_m`), reporting exact grazing angle and honest range bounds `[min_m, max_m]`.
+pub fn estimate_multipath_range_with_depth(
+    samples: &[f64],
+    sr: f64,
+    hydrophone_depth_m: f64,
+    water_depth_m: f64,
+    sound_speed: f64,
+    known_source_depth_m: Option<f64>,
+) -> MultipathRangeResult {
+    let empty_res = |msg: &str| MultipathRangeResult {
+        direct_surface_lag_ms: 0.0,
+        slant_range_m: 0.0,
+        estimated_depth_m: 0.0,
+        peak_prominence: 0.0,
+        confidence: 0.0,
+        note: msg.into(),
+        grazing_angle_deg: 0.0,
+        range_bounds_m: [0.0, 0.0],
+    };
+
     if samples.len() < 128
         || !sr.is_finite()
         || sr <= 0.0
@@ -757,38 +1172,22 @@ pub fn estimate_multipath_range(
         || !sound_speed.is_finite()
         || sound_speed <= 0.0
     {
-        return MultipathRangeResult {
-            direct_surface_lag_ms: 0.0,
-            slant_range_m: 0.0,
-            estimated_depth_m: 0.0,
-            peak_prominence: 0.0,
-            confidence: 0.0,
-            note: "Invalid audio or water-column parameters".into(),
-        };
+        return empty_res("Invalid audio or water-column parameters");
     }
 
     let c = sound_speed;
     let z_h = hydrophone_depth_m;
     let h_w = water_depth_m.max(z_h + 1.0);
 
-    // Search window: exclude < 0.3 ms; physical upper bound for surface reflection is 2 * z_h / c
     let min_lag = ((0.0003 * sr).ceil() as usize).max(2);
     let phys_max_sec = (2.0 * z_h / c).clamp(0.002, 0.25);
     let max_lag = ((phys_max_sec * sr).ceil() as usize)
         .min(samples.len() / 2)
         .max(min_lag + 2);
     if max_lag >= samples.len() || min_lag >= max_lag {
-        return MultipathRangeResult {
-            direct_surface_lag_ms: 0.0,
-            slant_range_m: 0.0,
-            estimated_depth_m: 0.0,
-            peak_prominence: 0.0,
-            confidence: 0.0,
-            note: "Audio window too short for multipath echo lag search".into(),
-        };
+        return empty_res("Audio window too short for multipath echo lag search");
     }
 
-    // Cap analysis slice to 32768 samples for interactive O(N log N) speed
     let n_use = samples.len().min(32_768);
     let mean = samples[..n_use]
         .iter()
@@ -802,57 +1201,44 @@ pub fn estimate_multipath_range(
         .collect();
     let energy: f64 = x.iter().map(|v| v * v).sum();
     if energy < 1e-18 {
-        return MultipathRangeResult {
-            direct_surface_lag_ms: 0.0,
-            slant_range_m: 0.0,
-            estimated_depth_m: 0.0,
-            peak_prominence: 0.0,
-            confidence: 0.0,
-            note: "No valid multipath echo peak found above noise floor".into(),
-        };
+        return empty_res("No valid multipath echo peak found above noise floor");
     }
 
-    // Anti-hallucination guardrail #1: Reject continuous non-impulsive tones (pure sine crest ~ 1.414)
+    // Anti-hallucination guardrail #1: Reject continuous non-impulsive tones
     let rms = (energy / n_use as f64).sqrt();
     let peak_abs = x.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
     let crest_factor = if rms > 1e-15 { peak_abs / rms } else { 0.0 };
     if crest_factor < 2.2 {
-        return MultipathRangeResult {
-            direct_surface_lag_ms: 0.0,
-            slant_range_m: 0.0,
-            estimated_depth_m: 0.0,
-            peak_prominence: 0.0,
-            confidence: 0.0,
-            note: "No valid multipath echo peak found above noise floor".into(),
-        };
+        return empty_res("No valid multipath echo peak found above noise floor");
     }
 
-    // 1. Normalized autocorrelation magnitude |R(lag)| (surface reflection is phase-inverted!)
+    // 1. O(N log N) exact normalized autocorrelation magnitude |R(lag)| via zero-padded FFT
+    let acf_nfft = (n_use + max_lag + 1).next_power_of_two().clamp(256, 131_072);
+    let mut fft_buf = vec![(0.0_f64, 0.0_f64); acf_nfft];
+    for (i, &v) in x.iter().enumerate() {
+        fft_buf[i].0 = v;
+    }
+    fft_radix2_acf(&mut fft_buf, false);
+    for cpx in &mut fft_buf {
+        let p = cpx.0 * cpx.0 + cpx.1 * cpx.1;
+        *cpx = (p, 0.0);
+    }
+    fft_radix2_acf(&mut fft_buf, true);
+
     let mut acf_mag = vec![0.0_f64; max_lag + 1];
     let mut high_acf_lags = 0usize;
     for lag in min_lag..=max_lag {
-        let mut dot = 0.0_f64;
-        for i in 0..(n_use - lag) {
-            dot += x[i] * x[i + lag];
-        }
-        let r_abs = (dot / energy).abs();
+        let r_abs = (fft_buf[lag].0 / energy).abs();
         acf_mag[lag] = r_abs;
         if r_abs > 0.45 {
             high_acf_lags += 1;
         }
     }
 
-    // Anti-hallucination guardrail #2: Reject periodic narrowband tones whose ACF stays high everywhere
+    // Anti-hallucination guardrail #2: Reject periodic narrowband tones
     let search_len = (max_lag - min_lag + 1).max(1);
     if (high_acf_lags as f64 / search_len as f64) > 0.15 {
-        return MultipathRangeResult {
-            direct_surface_lag_ms: 0.0,
-            slant_range_m: 0.0,
-            estimated_depth_m: 0.0,
-            peak_prominence: 0.0,
-            confidence: 0.0,
-            note: "No valid multipath echo peak found above noise floor".into(),
-        };
+        return empty_res("No valid multipath echo peak found above noise floor");
     }
 
     // 2. Real power cepstrum via soniclet_dsp
@@ -873,7 +1259,7 @@ pub fn estimate_multipath_range(
         }
     }
 
-    // Anti-hallucination guardrail #3: Measure ACF noise floor (median/MAD) before combining
+    // Anti-hallucination guardrail #3: Measure ACF noise floor (median/MAD)
     let mut acf_sorted: Vec<f64> = acf_mag[min_lag..=max_lag].to_vec();
     acf_sorted.sort_by(|a, b| a.total_cmp(b));
     let acf_med = acf_sorted[acf_sorted.len() / 2];
@@ -881,12 +1267,10 @@ pub fn estimate_multipath_range(
     acf_dev.sort_by(|a, b| a.total_cmp(b));
     let acf_mad = (acf_dev[acf_dev.len() / 2] * 1.4826).max(1e-6);
 
-    // Combined echo score weighted primarily by true ACF echo strength + cepstral support
     let mut scores = Vec::with_capacity(search_len);
     let mut best_lag = min_lag;
     let mut best_score = -1.0_f64;
     for lag in min_lag..=max_lag {
-        // Gate cepstrum contribution by ACF magnitude so pure-noise cepstrum spikes cannot dominate
         let cep_term = if acf_mag[lag] >= 0.08 {
             0.35 * (cep_vals[lag] / cep_max)
         } else {
@@ -905,12 +1289,8 @@ pub fn estimate_multipath_range(
     let acf_prom = best_acf / acf_med.max(1e-4);
     if best_acf < 0.12 || acf_z < 5.0 || acf_prom < 3.5 {
         return MultipathRangeResult {
-            direct_surface_lag_ms: 0.0,
-            slant_range_m: 0.0,
-            estimated_depth_m: 0.0,
             peak_prominence: sanitize_f64(acf_prom.min(100.0)),
-            confidence: 0.0,
-            note: "No valid multipath echo peak found above noise floor".into(),
+            ..empty_res("No valid multipath echo peak found above noise floor")
         };
     }
 
@@ -937,22 +1317,32 @@ pub fn estimate_multipath_range(
     let dt_sr_sec = lag_refined / sr;
     let dt_sr_ms = dt_sr_sec * 1000.0;
 
-    // Thode (2004) / Nosal & Frazer (2006): Δt_sr ≈ 2 * z_h * z_s / (c * R)
-    // => sin(grazing) = z_s / R = c * Δt_sr / (2 * z_h).
-    // Use nominal mid-column vocalization depth prior (capped to water depth & hydrophone geometry)
-    // to solve slant range R = 2 * z_h * z_s / (c * Δt_sr).
     let sin_g = (c * dt_sr_sec / (2.0 * z_h)).clamp(1e-4, 0.999);
-    let est_depth = (0.35 * h_w).clamp(5.0, (h_w - 2.0).max(5.0));
+    let grazing_angle_deg = sin_g.asin().to_degrees();
+    let depth_lo = 5.0_f64.min((h_w - 1.0).max(1.0));
+    let depth_hi = (h_w - 2.0).max(depth_lo);
+    let est_depth = match known_source_depth_m {
+        Some(zs) if zs.is_finite() && zs > 0.0 => zs.clamp(1.0, h_w),
+        _ => (0.35 * h_w).clamp(depth_lo, depth_hi),
+    };
     let slant_range_m = (est_depth / sin_g).max(est_depth);
+    let range_bounds_m = if known_source_depth_m.is_some() {
+        [slant_range_m, slant_range_m]
+    } else {
+        [(depth_lo / sin_g).max(depth_lo), (depth_hi / sin_g).max(depth_hi)]
+    };
 
-    let note = format!(
-        "Δt_sr={:.2} ms (grazing {:.1} deg, prominence {:.1}x); Thode (2004) single-hydrophone estimate assuming z_s={:.1} m in {:.0} m water",
-        dt_sr_ms,
-        sin_g.asin().to_degrees(),
-        peak_prominence,
-        est_depth,
-        h_w
-    );
+    let note = if known_source_depth_m.is_some() {
+        format!(
+            "Δt_sr={:.2} ms (grazing {:.1} deg, prominence {:.1}x); Thode (2004) with known z_s={:.1} m",
+            dt_sr_ms, grazing_angle_deg, peak_prominence, est_depth
+        )
+    } else {
+        format!(
+            "Δt_sr={:.2} ms (grazing {:.1} deg, prominence {:.1}x); single-hydrophone depth-range ambiguity [{:.0}–{:.0} m] (nominal z_s={:.1} m in {:.0} m water)",
+            dt_sr_ms, grazing_angle_deg, peak_prominence, range_bounds_m[0], range_bounds_m[1], est_depth, h_w
+        )
+    };
 
     MultipathRangeResult {
         direct_surface_lag_ms: sanitize_f64(dt_sr_ms),
@@ -961,6 +1351,8 @@ pub fn estimate_multipath_range(
         peak_prominence: sanitize_f64(peak_prominence),
         confidence: sanitize_f64(confidence),
         note,
+        grazing_angle_deg: sanitize_f64(grazing_angle_deg),
+        range_bounds_m: [sanitize_f64(range_bounds_m[0]), sanitize_f64(range_bounds_m[1])],
     }
 }
 

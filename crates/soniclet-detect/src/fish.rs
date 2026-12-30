@@ -2,7 +2,11 @@
 
 use crate::types::{merge_spans, DetectionEvent};
 use serde::{Deserialize, Serialize};
-use soniclet_dsp::{design_butterworth_sos, sosfiltfilt, FilterBand};
+use soniclet_core::{CalibrationMode, SampleRepresentation};
+use soniclet_dsp::{
+    compute_welch_psd, design_butterworth_sos, sosfiltfilt, FilterBand, SpectrogramConfig,
+    WindowKind,
+};
 
 /// Configuration for band-limited fish chorus & rhythmic pulse-train detection (100–1200 Hz).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -112,14 +116,41 @@ pub fn run_fish_chorus_detector(
         times_sec.push((s0 as f64 + 0.5 * win as f64) / sample_rate);
     }
 
-    // Background noise floor = 25th percentile of band envelope dB
+    // Rolling split-window OS-CFAR background noise floor (±15 s, anchored by global 25th pct)
     let mut sorted_db = env_db.clone();
     sorted_db.sort_by(|a, b| a.total_cmp(b));
-    let bg_db = sorted_db[sorted_db.len() / 4];
-    let chorus_energy_index_db = (sorted_db[(sorted_db.len() * 9) / 10] - bg_db).max(0.0);
+    let global_bg = sorted_db[sorted_db.len() / 4];
+    let chorus_energy_index_db = (sorted_db[(sorted_db.len() * 9) / 10] - global_bg).max(0.0);
 
-    // Smooth 5-frame moving average of SNR for bout segmentation
     let dt = hop as f64 / sample_rate;
+    let half_bg = ((15.0 / dt).round() as usize).clamp(8, n_frames);
+    let guard_bg = ((cfg.min_bout_sec.max(0.5) * 0.5 / dt).round() as usize).min(half_bg / 2);
+    let mut bg_series = Vec::with_capacity(n_frames);
+    let mut scratch = Vec::with_capacity((2 * half_bg + 1).min(n_frames));
+    for i in 0..n_frames {
+        let a = i.saturating_sub(half_bg);
+        let b = (i + half_bg + 1).min(n_frames);
+        let ga = i.saturating_sub(guard_bg);
+        let gb = (i + guard_bg + 1).min(n_frames);
+        scratch.clear();
+        if ga > a {
+            scratch.extend_from_slice(&env_db[a..ga]);
+        }
+        if b > gb {
+            scratch.extend_from_slice(&env_db[gb..b]);
+        }
+        if scratch.len() < 4 {
+            scratch.clear();
+            scratch.extend_from_slice(&env_db[a..b]);
+        }
+        scratch.sort_by(|x, y| x.total_cmp(y));
+        let local_q25 = scratch[scratch.len() / 4];
+        bg_series.push(local_q25.min(global_bg + 1.5));
+    }
+
+    // Smooth 5-frame moving average of SNR + Schmitt hysteresis for bout segmentation
+    let on_thr = cfg.snr_threshold_db;
+    let off_thr = (cfg.snr_threshold_db - 2.0).max(0.5 * cfg.snr_threshold_db);
     let mut spans = Vec::new();
     let mut active = false;
     let mut s0_idx = 0usize;
@@ -129,16 +160,16 @@ pub fn run_fish_chorus_detector(
         let a = i.saturating_sub(2);
         let b = (i + 3).min(n_frames);
         let sm_db = env_db[a..b].iter().sum::<f64>() / (b - a) as f64;
-        let snr = sm_db - bg_db;
-        if snr >= cfg.snr_threshold_db {
-            if !active {
+        let snr = sm_db - bg_series[i];
+        if !active {
+            if snr >= on_thr {
                 active = true;
                 s0_idx = i;
                 peak_snr = snr;
-            } else {
-                peak_snr = peak_snr.max(snr);
             }
-        } else if active {
+        } else if snr >= off_thr {
+            peak_snr = peak_snr.max(snr);
+        } else {
             spans.push((
                 (times_sec[s0_idx] - 0.5 * dt).max(0.0),
                 times_sec[i - 1] + 0.5 * dt,
@@ -163,9 +194,40 @@ pub fn run_fish_chorus_detector(
         let f0 = times_sec.partition_point(|&t| t < start_sec);
         let f1 = times_sec.partition_point(|&t| t <= end_sec).max(f0 + 1).min(n_frames);
         let seg_env = &env_lin[f0..f1];
-        let seg_db = &env_db[f0..f1];
-        let mean_snr = seg_db.iter().map(|&d| d - bg_db).sum::<f64>() / seg_db.len().max(1) as f64;
+        let mean_snr = (f0..f1)
+            .map(|k| env_db[k] - bg_series[k])
+            .sum::<f64>()
+            / (f1 - f0).max(1) as f64;
         let pr = estimate_pulse_rate_hz(seg_env, env_sr, cfg.min_pulse_rate_hz, cfg.max_pulse_rate_hz);
+
+        // Measure actual in-band peak frequency from the bout waveform
+        let samp0 = ((start_sec * sample_rate).floor() as usize).min(filtered.len().saturating_sub(1));
+        let samp1 = ((end_sec * sample_rate).ceil() as usize).min(filtered.len());
+        let bout_slice = &filtered[samp0..samp1];
+        let nfft = bout_slice.len().clamp(64, 2048).next_power_of_two().min(2048);
+        let peak_freq_hz = compute_welch_psd(
+            bout_slice,
+            sample_rate,
+            &SpectrogramConfig {
+                nfft: nfft.min(bout_slice.len().max(16)),
+                overlap_pct: 50.0,
+                window: WindowKind::HannSymmetric,
+                detrend_mean: true,
+                window_len: None,
+            },
+            &CalibrationMode::Uncalibrated,
+            SampleRepresentation::NormalizedFullScale,
+        )
+        .ok()
+        .and_then(|w| {
+            w.freqs_hz
+                .iter()
+                .zip(w.psd_linear.iter())
+                .filter(|(&f, _)| f >= lo && f <= hi)
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(&f, _)| f)
+        })
+        .unwrap_or(0.5 * (lo + hi));
 
         bouts.push(FishChorusBout {
             start_sec,
@@ -179,14 +241,14 @@ pub fn run_fish_chorus_detector(
             end_sec,
             low_freq_hz: lo,
             high_freq_hz: hi,
-            peak_freq_hz: Some(0.5 * (lo + hi)),
+            peak_freq_hz: Some(peak_freq_hz),
             snr_db: mean_snr,
             confidence: (mean_snr / (cfg.snr_threshold_db + 12.0)).clamp(0.0, 1.0),
             label: "Fish_Chorus".into(),
             detector: "Soniclet_FishChorus".into(),
             notes: format!(
-                "pulse_rate={:.1} Hz, chorus_idx={:.1} dB",
-                pr, pk_snr
+                "pulse_rate={:.1} Hz, fpk={:.0} Hz, chorus_idx={:.1} dB",
+                pr, peak_freq_hz, pk_snr
             ),
         });
     }
@@ -223,24 +285,62 @@ fn estimate_pulse_rate_hz(env: &[f64], env_sr: f64, min_hz: f64, max_hz: f64) ->
         return 0.0;
     }
 
-    let mut best_lag = lag_min;
-    let mut best_ac = f64::NEG_INFINITY;
+    let var_mean = var / n as f64;
+    let mut acf = vec![0.0_f64; lag_max + 1];
+    let mut max_ac = f64::NEG_INFINITY;
     for lag in lag_min..=lag_max {
         let mut s = 0.0_f64;
-        for i in 0..(n - lag) {
+        let count = n - lag;
+        for i in 0..count {
             s += centered[i] * centered[i + lag];
         }
-        let ac = s / var;
-        if ac > best_ac {
-            best_ac = ac;
-            best_lag = lag;
+        // Unbiased lag normalization `n / (n - lag)` avoids penalizing longer lags on short bouts
+        let ac = (s / count as f64) / var_mean;
+        acf[lag] = ac;
+        if ac > max_ac {
+            max_ac = ac;
         }
     }
-    if best_ac > 0.15 {
-        env_sr / best_lag as f64
+    if max_ac <= 0.15 {
+        return 0.0;
+    }
+    // Choose the FIRST strong local peak (>= 85% of global max) to lock onto the fundamental
+    // pulse period `T` rather than a `2*T` subharmonic!
+    let pick_thresh = (max_ac * 0.85).max(0.15);
+    let mut best_lag = lag_min;
+    let mut found_first = false;
+    for lag in lag_min..=lag_max {
+        let v = acf[lag];
+        if v >= pick_thresh {
+            let left_ok = lag == lag_min || v >= acf[lag - 1];
+            let right_ok = lag == lag_max || v >= acf[lag + 1];
+            if left_ok && right_ok {
+                best_lag = lag;
+                found_first = true;
+                break;
+            }
+        }
+    }
+    if !found_first {
+        best_lag = (lag_min..=lag_max)
+            .max_by(|&a, &b| acf[a].total_cmp(&acf[b]))
+            .unwrap_or(lag_min);
+    }
+    // Parabolic sub-lag interpolation for accurate pulse-rate frequency
+    let sub_off = if best_lag > lag_min && best_lag < lag_max {
+        let yl = acf[best_lag - 1];
+        let yc = acf[best_lag];
+        let yr = acf[best_lag + 1];
+        let denom = 2.0 * (yl - 2.0 * yc + yr);
+        if denom.abs() > 1e-12 {
+            ((yl - yr) / denom).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        }
     } else {
         0.0
-    }
+    };
+    env_sr / (best_lag as f64 + sub_off).max(1.0)
 }
 
 #[cfg(test)]

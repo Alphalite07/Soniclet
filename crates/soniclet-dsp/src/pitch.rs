@@ -119,6 +119,20 @@ pub fn compute_pitch_contour(
     let mut diff = vec![0.0_f64; tau_max + 1];
     let mut cmndf = vec![0.0_f64; tau_max + 1];
 
+    // Scale-relative silence floor so raw 16-bit ADC counts and quiet float32 audio behave identically
+    let global_mean = samples.iter().copied().filter(|v| v.is_finite()).sum::<f64>()
+        / samples.len().max(1) as f64;
+    let global_rms = (samples
+        .iter()
+        .map(|&v| {
+            let d = if v.is_finite() { v - global_mean } else { 0.0 };
+            d * d
+        })
+        .sum::<f64>()
+        / samples.len().max(1) as f64)
+        .sqrt();
+    let min_frame_rms = (global_rms * 0.025).max(1e-7);
+
     let mut start = 0usize;
     while start + frame_len <= samples.len() {
         let frame = &samples[start..start + frame_len];
@@ -136,7 +150,7 @@ pub fn compute_pitch_contour(
             / frame_len as f64)
             .sqrt();
 
-        if rms < 1e-5 {
+        if rms < min_frame_rms {
             times_sec.push(t_center);
             f0_hz.push(0.0);
             hnr_db.push(-40.0);
@@ -241,6 +255,22 @@ pub fn compute_pitch_contour(
         hnr_db.push(sanitize(frame_hnr));
         voiced.push(is_voiced);
         start += hop;
+    }
+
+    // 3-frame octave-continuity filter: suppresses isolated single-frame f0 <-> 2*f0 or f0 <-> f0/2 glitches
+    // while preserving genuine sustained frequency jumps (which persist >= 2 frames).
+    if f0_hz.len() >= 3 {
+        let raw_f0 = f0_hz.clone();
+        for i in 1..(f0_hz.len() - 1) {
+            if voiced[i - 1] && voiced[i] && voiced[i + 1] && raw_f0[i - 1] > 0.0 && raw_f0[i + 1] > 0.0 {
+                let neigh_avg = 0.5 * (raw_f0[i - 1] + raw_f0[i + 1]);
+                let neigh_agree = (raw_f0[i - 1] - raw_f0[i + 1]).abs() / neigh_avg.max(1.0) < 0.12;
+                let ratio = raw_f0[i] / neigh_avg.max(1.0);
+                if neigh_agree && ((ratio - 2.0).abs() < 0.15 || (ratio - 0.5).abs() < 0.08) {
+                    f0_hz[i] = neigh_avg;
+                }
+            }
+        }
     }
 
     let mut voiced_f0s: Vec<f64> = f0_hz

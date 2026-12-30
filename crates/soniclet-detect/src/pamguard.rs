@@ -6,7 +6,7 @@ use soniclet_dsp::{
     SpectrogramResult, WindowKind,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 // ============================================================================
 // 1. PAMGUARD CLICK CLASSIFIERS (BASIC / RAINBOWCLICK + BEAKED WHALE SWEEP)
@@ -479,50 +479,73 @@ pub struct WhistleContour {
     pub event: DetectionEvent,
 }
 
-/// PAMGuard Whistle & Moan Detector:
-/// Dual-time-constant adaptive spectral background subtraction (fast below threshold, slow above)
-/// + 8-connected spectral ridge extraction producing complete FM whistle/moan contours!
-pub fn run_whistle_and_moan(
+/// PAMGuard 4-Stage Spectrogram Denoiser for tonal whistle/moan extraction:
+/// 1. 3-frame temporal median filter (suppresses 1–2 frame broadband clicks/shrimp impulses)
+/// 2. Dual-time-constant adaptive background subtraction initialized at per-frequency `q25`
+/// 3. Cross-frequency local median subtraction (suppresses residual broadband streaks)
+/// 4. Separable 3x3 Gaussian smoothing (`[0.25, 0.5, 0.25]`)
+///
+/// Returns a row-major `ntime * (k_hi - k_lo)` SNR matrix in dB.
+pub fn denoise_spectrogram_4stage(
     spec: &SpectrogramResult,
-    cfg: &WhistleMoanConfig,
-) -> Vec<WhistleContour> {
-    if spec.ntime < 3 || spec.nfreq < 4 {
+    k_lo: usize,
+    k_hi: usize,
+) -> Vec<f64> {
+    let nb = k_hi.saturating_sub(k_lo);
+    if spec.ntime == 0 || nb == 0 {
         return Vec::new();
     }
-    let k_lo = spec.freqs_hz.partition_point(|&f| f < cfg.low_freq_hz).min(spec.nfreq - 1);
-    let k_hi = spec.freqs_hz.partition_point(|&f| f <= cfg.high_freq_hz).clamp(k_lo + 1, spec.nfreq);
-    let nb = k_hi - k_lo;
+    let nt = spec.ntime;
 
-    // 1. Dual-time-constant adaptive background noise estimator initialized with per-frequency median
-    //    + 3-frame temporal smoothing (PAMGuard noise suppression stage)
-    let mut bg = vec![0.0f64; nb];
-    let mut col_buf = Vec::with_capacity(spec.ntime);
-    for b in 0..nb {
-        col_buf.clear();
-        for t in 0..spec.ntime {
-            col_buf.push(spec.psd_db_f32[t * spec.nfreq + k_lo + b] as f64);
+    // Stage 1: 3-frame temporal median per bin (rejects single-frame impulsive clicks)
+    let mut s1 = vec![0.0_f64; nt * nb];
+    for t in 0..nt {
+        let tm = t.saturating_sub(1);
+        let tp = (t + 1).min(nt - 1);
+        for b in 0..nb {
+            let a = spec.psd_db_f32[tm * spec.nfreq + k_lo + b] as f64;
+            let c = spec.psd_db_f32[t * spec.nfreq + k_lo + b] as f64;
+            let d = spec.psd_db_f32[tp * spec.nfreq + k_lo + b] as f64;
+            let med = if a <= c {
+                if c <= d {
+                    c
+                } else if a <= d {
+                    d
+                } else {
+                    a
+                }
+            } else if a <= d {
+                a
+            } else if c <= d {
+                d
+            } else {
+                c
+            };
+            s1[t * nb + b] = med;
         }
-        col_buf.sort_by(|a, c| a.total_cmp(c));
-        bg[b] = col_buf[col_buf.len() / 2];
     }
 
-    let mut mask = vec![false; spec.ntime * nb];
-    let mut snr_grid = vec![0.0f32; spec.ntime * nb];
-    let alpha_below = 0.15f64; // tracks background rapidly when no whistle is present
-    let alpha_above = 0.01f64; // freezes background slowly during whistle so tonal energy stays bright
+    // Stage 2: Per-frequency dual-alpha adaptive background subtraction (q25 init)
+    let mut bg = vec![0.0_f64; nb];
+    let mut col_buf = Vec::with_capacity(nt);
+    for b in 0..nb {
+        col_buf.clear();
+        for t in 0..nt {
+            col_buf.push(s1[t * nb + b]);
+        }
+        col_buf.sort_by(|a, c| a.total_cmp(c));
+        bg[b] = col_buf[col_buf.len() / 4];
+    }
 
-    for t in 0..spec.ntime {
-        let t_prev = t.saturating_sub(1);
-        let t_next = (t + 1).min(spec.ntime - 1);
+    let mut s2 = vec![0.0_f64; nt * nb];
+    let alpha_below = 0.15_f64;
+    let alpha_above = 0.01_f64;
+    for t in 0..nt {
         for b in 0..nb {
-            let val = (spec.psd_db_f32[t_prev * spec.nfreq + k_lo + b] as f64
-                + spec.psd_db_f32[t * spec.nfreq + k_lo + b] as f64
-                + spec.psd_db_f32[t_next * spec.nfreq + k_lo + b] as f64)
-                / 3.0;
+            let val = s1[t * nb + b];
             let snr = val - bg[b];
-            snr_grid[t * nb + b] = snr as f32;
-            if snr >= cfg.snr_threshold_db {
-                mask[t * nb + b] = true;
+            s2[t * nb + b] = snr;
+            if snr >= 5.0 {
                 bg[b] += alpha_above * (val - bg[b]);
             } else {
                 bg[b] += alpha_below * (val - bg[b]);
@@ -530,116 +553,320 @@ pub fn run_whistle_and_moan(
         }
     }
 
-    // 2. Connected-component ridge extraction (8-neighborhood BFS)
-    let mut visited = vec![false; spec.ntime * nb];
-    let mut contours = Vec::new();
+    // Stage 3: Cross-frequency local median subtraction (knocks down broadband surges)
+    let mut s3 = s2.clone();
+    if nb >= 17 {
+        let mut fbuf = Vec::with_capacity(17);
+        for t in 0..nt {
+            let row = &s2[t * nb..(t + 1) * nb];
+            for b in 0..nb {
+                let lo = b.saturating_sub(8);
+                let hi = (b + 9).min(nb);
+                fbuf.clear();
+                fbuf.extend_from_slice(&row[lo..hi]);
+                fbuf.sort_by(|a, c| a.total_cmp(c));
+                let fmed = fbuf[fbuf.len() / 2].max(0.0);
+                s3[t * nb + b] = row[b] - fmed;
+            }
+        }
+    }
 
-    for t0 in 0..spec.ntime {
-        for b0 in 0..nb {
-            let start = t0 * nb + b0;
-            if !mask[start] || visited[start] {
+    // Stage 4: Separable 3x3 Gaussian smoothing [0.25, 0.5, 0.25]
+    let mut tmp = vec![0.0_f64; nt * nb];
+    for t in 0..nt {
+        let tm = t.saturating_sub(1);
+        let tp = (t + 1).min(nt - 1);
+        for b in 0..nb {
+            tmp[t * nb + b] =
+                0.25 * s3[tm * nb + b] + 0.5 * s3[t * nb + b] + 0.25 * s3[tp * nb + b];
+        }
+    }
+    let mut out = vec![0.0_f64; nt * nb];
+    for t in 0..nt {
+        for b in 0..nb {
+            let bm = b.saturating_sub(1);
+            let bp = (b + 1).min(nb - 1);
+            out[t * nb + b] =
+                0.25 * tmp[t * nb + bm] + 0.5 * tmp[t * nb + b] + 0.25 * tmp[t * nb + bp];
+        }
+    }
+    out
+}
+
+/// PAMGuard Whistle & Moan Detector:
+/// 4-stage spectrogram denoising + multi-peak per-column parabolic log-magnitude ridge extraction
+/// + kinematic `(f, df/dt)` track linker (separates X-crossing whistles cleanly!) + harmonic rejection.
+pub fn run_whistle_and_moan(
+    spec: &SpectrogramResult,
+    cfg: &WhistleMoanConfig,
+) -> Vec<WhistleContour> {
+    if spec.ntime < 3 || spec.nfreq < 4 {
+        return Vec::new();
+    }
+    let k_lo = spec
+        .freqs_hz
+        .partition_point(|&f| f < cfg.low_freq_hz)
+        .min(spec.nfreq - 1);
+    let k_hi = spec
+        .freqs_hz
+        .partition_point(|&f| f <= cfg.high_freq_hz)
+        .clamp(k_lo + 1, spec.nfreq);
+    let nb = k_hi - k_lo;
+    if nb < 3 {
+        return Vec::new();
+    }
+
+    let snr_grid = denoise_spectrogram_4stage(spec, k_lo, k_hi);
+    let df = (spec.freqs_hz[1] - spec.freqs_hz[0]).abs().max(1e-6);
+    let dt = (spec.times_sec[1] - spec.times_sec[0]).abs().max(1e-6);
+    let gate_base_hz = (df * 4.5).max(500.0);
+    let max_miss_frames = 5usize;
+
+    struct ActiveTrack {
+        points: Vec<(f64, f64)>,
+        snrs: Vec<f64>,
+        last_t_idx: usize,
+        last_t_sec: f64,
+        last_f_hz: f64,
+        slope_hz_s: f64,
+        misses: usize,
+    }
+
+    let mut active: Vec<ActiveTrack> = Vec::new();
+    let mut finished: Vec<ActiveTrack> = Vec::new();
+
+    for t in 0..spec.ntime {
+        let t_sec = spec.times_sec[t];
+        let row = &snr_grid[t * nb..(t + 1) * nb];
+
+        // Extract all local frequency maxima in column `t` (±2 bin NMS suppresses bright-SNR chirp shoulders)
+        // with parabolic sub-bin refinement, then suppress obvious weaker 2x/3x harmonic peaks in the same frame.
+        let mut raw_peaks: Vec<(f64, f64, f64)> = Vec::new(); // (freq_hz, snr_db, raw_psd_db)
+        for b in 0..nb {
+            let v = row[b];
+            if v < cfg.snr_threshold_db {
                 continue;
             }
-            let mut queue = VecDeque::new();
-            queue.push_back((t0, b0));
-            visited[start] = true;
-            let mut cells = Vec::new();
+            let lo_nms = b.saturating_sub(2);
+            let hi_nms = (b + 2).min(nb - 1);
+            let mut is_local_max = true;
+            for (k, &rk) in row.iter().enumerate().take(hi_nms + 1).skip(lo_nms) {
+                if k < b && rk > v {
+                    is_local_max = false;
+                    break;
+                }
+                if k > b && rk >= v {
+                    is_local_max = false;
+                    break;
+                }
+            }
+            if is_local_max {
+                let sub = if b > 0 && b + 1 < nb {
+                    let yl = row[b - 1];
+                    let yc = v;
+                    let yr = row[b + 1];
+                    let denom = 2.0 * (yl - 2.0 * yc + yr);
+                    if denom.abs() > 1e-12 {
+                        ((yl - yr) / denom).clamp(-0.5, 0.5)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                let f_hz = (spec.freqs_hz[k_lo + b] + sub * df).clamp(cfg.low_freq_hz, cfg.high_freq_hz);
+                // Raw peak PSD in ±1 bin around k_lo + b for true fundamental-vs-harmonic level check
+                let fk = k_lo + b;
+                let fk_lo = fk.saturating_sub(1);
+                let fk_hi = (fk + 1).min(spec.nfreq - 1);
+                let mut raw_pk = f64::NEG_INFINITY;
+                for j in fk_lo..=fk_hi {
+                    raw_pk = raw_pk.max(spec.psd_db_f32[t * spec.nfreq + j] as f64);
+                }
+                raw_peaks.push((f_hz, v, raw_pk));
+            }
+        }
+        let mut peaks: Vec<(f64, f64)> = Vec::with_capacity(raw_peaks.len());
+        for (i, &(f_hi, snr_hi, db_hi)) in raw_peaks.iter().enumerate() {
+            let is_harm = raw_peaks.iter().enumerate().any(|(j, &(f_lo, _, db_lo))| {
+                if i == j || f_lo <= 100.0 || db_lo < db_hi + 4.5 {
+                    return false;
+                }
+                let r = f_hi / f_lo;
+                (r - 2.0).abs() <= 0.06 || (r - 3.0).abs() <= 0.06
+            });
+            if !is_harm {
+                peaks.push((f_hi, snr_hi));
+            }
+        }
 
-            while let Some((t, b)) = queue.pop_front() {
-                cells.push((t, b, snr_grid[t * nb + b] as f64));
-                for dt in -1isize..=1 {
-                    for db in -3isize..=3 {
-                        if dt == 0 && db == 0 {
-                            continue;
-                        }
-                        let nt = t as isize + dt;
-                        let nb_i = b as isize + db;
-                        if nt >= 0 && nt < spec.ntime as isize && nb_i >= 0 && nb_i < nb as isize {
-                            let idx = nt as usize * nb + nb_i as usize;
-                            if mask[idx] && !visited[idx] {
-                                visited[idx] = true;
-                                queue.push_back((nt as usize, nb_i as usize));
-                            }
-                        }
+        // Build candidate (track_idx, peak_idx, cost) pairs using kinematic linear prediction
+        let mut pairs: Vec<(usize, usize, f64)> = Vec::new();
+        for (ti, tr) in active.iter().enumerate() {
+            let elapsed = (t_sec - tr.last_t_sec).max(dt);
+            let f_pred = tr.last_f_hz + tr.slope_hz_s * elapsed;
+            let gap_frames = t.saturating_sub(tr.last_t_idx).max(1) as f64;
+            let gate = gate_base_hz * gap_frames.min(3.0);
+            for (pi, &(f_pk, _)) in peaks.iter().enumerate() {
+                let cost = (f_pk - f_pred).abs();
+                if cost <= gate {
+                    pairs.push((ti, pi, cost));
+                }
+            }
+        }
+        pairs.sort_by(|a, b| a.2.total_cmp(&b.2));
+
+        let mut track_matched = vec![false; active.len()];
+        let mut peak_owner: Vec<Option<usize>> = vec![None; peaks.len()];
+
+        for (ti, pi, cost) in pairs {
+            if track_matched[ti] {
+                continue;
+            }
+            let allow_crossing_share = match peak_owner[pi] {
+                None => true,
+                Some(other_ti) => {
+                    // Allow two established tracks with distinct slopes to share a single X-crossing peak!
+                    let slope_diff = (active[ti].slope_hz_s - active[other_ti].slope_hz_s).abs();
+                    active[ti].points.len() >= 3
+                        && active[other_ti].points.len() >= 3
+                        && slope_diff >= 400.0
+                        && cost <= gate_base_hz
+                }
+            };
+            if allow_crossing_share {
+                let shared = peak_owner[pi].is_some();
+                if !shared {
+                    peak_owner[pi] = Some(ti);
+                }
+                track_matched[ti] = true;
+                let (f_pk, snr_pk) = peaks[pi];
+                let tr = &mut active[ti];
+                let elapsed = (t_sec - tr.last_t_sec).max(1e-6);
+                let inst_slope = (f_pk - tr.last_f_hz) / elapsed;
+                if !shared {
+                    // Smooth kinematic slope estimate (alpha=0.35 prevents jitter while tracking sweeps)
+                    if tr.points.len() == 1 {
+                        tr.slope_hz_s = inst_slope.clamp(-50_000.0, 50_000.0);
+                    } else {
+                        tr.slope_hz_s =
+                            (0.65 * tr.slope_hz_s + 0.35 * inst_slope).clamp(-50_000.0, 50_000.0);
                     }
                 }
+                tr.points.push((t_sec, f_pk));
+                tr.snrs.push(snr_pk);
+                tr.last_t_idx = t;
+                tr.last_t_sec = t_sec;
+                tr.last_f_hz = f_pk;
+                tr.misses = 0;
             }
+        }
 
-            if cells.len() < cfg.min_contour_bins {
-                continue;
+        // Age unmatched tracks and retire stale ones
+        let mut still_active = Vec::with_capacity(active.len());
+        for (ti, mut tr) in active.into_iter().enumerate() {
+            if !track_matched[ti] {
+                tr.misses += 1;
             }
+            if tr.misses > max_miss_frames {
+                finished.push(tr);
+            } else {
+                still_active.push(tr);
+            }
+        }
+        active = still_active;
 
-            // Collapse each time column to its peak SNR frequency bin (the true FM ridge!)
-            let mut by_t: HashMap<usize, (usize, f64)> = HashMap::new();
-            let mut max_snr = 0.0f64;
-            for (t, b, snr) in cells {
-                max_snr = max_snr.max(snr);
-                by_t.entry(t)
-                    .and_modify(|e| {
-                        if snr > e.1 {
-                            *e = (b, snr);
-                        }
-                    })
-                    .or_insert((b, snr));
+        // Spawn new tracks for unclaimed peaks
+        for (pi, &(f_pk, snr_pk)) in peaks.iter().enumerate() {
+            if peak_owner[pi].is_none() {
+                active.push(ActiveTrack {
+                    points: vec![(t_sec, f_pk)],
+                    snrs: vec![snr_pk],
+                    last_t_idx: t,
+                    last_t_sec: t_sec,
+                    last_f_hz: f_pk,
+                    slope_hz_s: 0.0,
+                    misses: 0,
+                });
             }
-            let mut ridge_t: Vec<usize> = by_t.keys().copied().collect();
-            ridge_t.sort_unstable();
-            if ridge_t.len() < 8 {
-                continue;
-            }
-            let mean_ridge_snr =
-                ridge_t.iter().map(|t| by_t[t].1).sum::<f64>() / ridge_t.len() as f64;
-            if max_snr < cfg.snr_threshold_db + 5.0 || mean_ridge_snr < cfg.snr_threshold_db + 2.5 {
-                continue;
-            }
+        }
+    }
+    finished.extend(active);
 
-            let pts: Vec<(f64, f64)> = ridge_t
-                .iter()
-                .map(|&t| (spec.times_sec[t], spec.freqs_hz[k_lo + by_t[&t].0]))
-                .collect();
-            let dur = pts.last().unwrap().0 - pts.first().unwrap().0;
-            if dur < cfg.min_duration_sec.max(0.12) {
-                continue;
-            }
+    // Filter candidate tracks by duration, bin count, and SNR quality (honoring cfg.min_duration_sec directly)
+    let min_pts = cfg.min_contour_bins.max(4);
+    let mut raw_contours: Vec<(WhistleContour, f64)> = Vec::new(); // (contour, mean_snr)
+    for tr in finished {
+        if tr.points.len() < min_pts {
+            continue;
+        }
+        let max_snr = tr.snrs.iter().copied().fold(0.0_f64, f64::max);
+        let mean_snr = tr.snrs.iter().sum::<f64>() / tr.snrs.len() as f64;
+        if max_snr < cfg.snr_threshold_db + 3.0 || mean_snr < cfg.snr_threshold_db + 1.0 {
+            continue;
+        }
+        let start_t = tr.points.first().unwrap().0;
+        let end_t = tr.points.last().unwrap().0;
+        let dur = end_t - start_t;
+        if dur < cfg.min_duration_sec {
+            continue;
+        }
 
-            let start_f = pts.first().unwrap().1;
-            let end_f = pts.last().unwrap().1;
-            let min_f = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
-            let max_f = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
-            let slope = (end_f - start_f) / dur.max(1e-6);
+        let start_f = tr.points.first().unwrap().1;
+        let end_f = tr.points.last().unwrap().1;
+        let min_f = tr.points.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        let max_f = tr.points.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+        let slope = (end_f - start_f) / dur.max(1e-6);
 
-            // Count frequency inflection points (sign changes in slope)
-            let mut inflections = 0usize;
-            let mut prev_sign = 0i8;
-            for w in pts.windows(2) {
-                let df = w[1].1 - w[0].1;
-                let s = if df > 20.0 { 1 } else if df < -20.0 { -1 } else { 0 };
-                if s != 0 && prev_sign != 0 && s != prev_sign {
-                    inflections += 1;
-                }
-                if s != 0 {
-                    prev_sign = s;
-                }
-            }
-
-            let event = DetectionEvent {
-                start_sec: pts.first().unwrap().0,
-                end_sec: pts.last().unwrap().0,
-                low_freq_hz: min_f,
-                high_freq_hz: max_f,
-                peak_freq_hz: Some(0.5 * (min_f + max_f)),
-                snr_db: max_snr,
-                confidence: (max_snr / (cfg.snr_threshold_db + 12.0)).clamp(0.0, 1.0),
-                label: "Whistle_Contour".into(),
-                detector: "PAMGuard_WhistleMoan".into(),
-                notes: format!(
-                    "{:.0}->{:.0} Hz, slope={:.0} Hz/s, infl={}",
-                    start_f, end_f, slope, inflections
-                ),
+        let mut inflections = 0usize;
+        let mut prev_sign = 0i8;
+        for w in tr.points.windows(2) {
+            let df_step = w[1].1 - w[0].1;
+            let s = if df_step > 20.0 {
+                1
+            } else if df_step < -20.0 {
+                -1
+            } else {
+                0
             };
+            if s != 0 && prev_sign != 0 && s != prev_sign {
+                inflections += 1;
+            }
+            if s != 0 {
+                prev_sign = s;
+            }
+        }
 
-            contours.push(WhistleContour {
-                points_time_freq: pts,
+        let snr_w_sum: f64 = tr.snrs.iter().map(|&s| s.max(0.1)).sum();
+        let peak_f = if snr_w_sum > 0.0 {
+            tr.points
+                .iter()
+                .zip(tr.snrs.iter())
+                .map(|(p, &s)| p.1 * s.max(0.1))
+                .sum::<f64>()
+                / snr_w_sum
+        } else {
+            0.5 * (min_f + max_f)
+        };
+
+        let event = DetectionEvent {
+            start_sec: start_t,
+            end_sec: end_t,
+            low_freq_hz: min_f,
+            high_freq_hz: max_f,
+            peak_freq_hz: Some(peak_f),
+            snr_db: max_snr,
+            confidence: (max_snr / (cfg.snr_threshold_db + 12.0)).clamp(0.0, 1.0),
+            label: "Whistle_Contour".into(),
+            detector: "PAMGuard_WhistleMoan".into(),
+            notes: format!(
+                "{:.0}->{:.0} Hz, slope={:.0} Hz/s, infl={}",
+                start_f, end_f, slope, inflections
+            ),
+        };
+        raw_contours.push((
+            WhistleContour {
+                points_time_freq: tr.points,
                 start_freq_hz: start_f,
                 end_freq_hz: end_f,
                 min_freq_hz: min_f,
@@ -648,20 +875,99 @@ pub fn run_whistle_and_moan(
                 mean_slope_hz_per_sec: slope,
                 inflection_points: inflections,
                 event,
-            });
+            },
+            mean_snr,
+        ));
+    }
+
+    // Harmonic rejection: drop tracks that consistently ride at 2x or 3x a louder overlapping fundamental
+    // (comparing true raw spectrogram PSD at the exact overlapping time frames so adaptive BG never masks it).
+    let raw_db_at = |t_sec: f64, f_hz: f64| -> f64 {
+        let t_idx = spec
+            .times_sec
+            .partition_point(|&t| t < t_sec)
+            .min(spec.ntime.saturating_sub(1));
+        let f_idx = spec
+            .freqs_hz
+            .partition_point(|&f| f < f_hz)
+            .min(spec.nfreq.saturating_sub(1));
+        let f0 = f_idx.saturating_sub(1);
+        let f1 = (f_idx + 1).min(spec.nfreq.saturating_sub(1));
+        let mut best = f64::NEG_INFINITY;
+        for k in f0..=f1 {
+            best = best.max(spec.psd_db_f32[t_idx * spec.nfreq + k] as f64);
+        }
+        best
+    };
+    let mut is_harmonic = vec![false; raw_contours.len()];
+    for i in 0..raw_contours.len() {
+        let (ref ci, _) = raw_contours[i];
+        let mut harmonic_hits = 0usize;
+        let mut louder_fund_hits = 0usize;
+        for &(ti, fi) in &ci.points_time_freq {
+            let db_i = raw_db_at(ti, fi);
+            for (j, (cj, _)) in raw_contours.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                if ti < cj.event.start_sec - dt || ti > cj.event.end_sec + dt {
+                    continue;
+                }
+                let pos = cj
+                    .points_time_freq
+                    .partition_point(|&(tj, _)| tj < ti)
+                    .min(cj.points_time_freq.len() - 1);
+                let (tj, fj) = cj.points_time_freq[pos];
+                if (tj - ti).abs() <= dt * 2.5 && fj > 100.0 {
+                    let ratio = fi / fj;
+                    if (ratio - 2.0).abs() <= 0.08 || (ratio - 3.0).abs() <= 0.08 {
+                        harmonic_hits += 1;
+                        let db_j = raw_db_at(tj, fj);
+                        if db_j >= db_i + 1.0 {
+                            louder_fund_hits += 1;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        let n_pts = ci.points_time_freq.len().max(1) as f64;
+        if (harmonic_hits as f64 / n_pts) >= 0.55 && (louder_fund_hits as f64 / n_pts) >= 0.45 {
+            is_harmonic[i] = true;
         }
     }
 
+    let mut contours: Vec<WhistleContour> = raw_contours
+        .into_iter()
+        .zip(is_harmonic)
+        .filter_map(|((c, _), h)| (!h).then_some(c))
+        .collect();
     contours.sort_by(|a, b| a.event.start_sec.total_cmp(&b.event.start_sec));
 
-    // Merge nearby fragmented ridge segments belonging to the same whistle contour
+    // Merge nearby fragmented non-overlapping ridge segments belonging to the same whistle contour
     let mut merged: Vec<WhistleContour> = Vec::with_capacity(contours.len());
     for c in contours {
-        if let Some(prev) = merged.last_mut() {
+        let mut attached = false;
+        for prev in merged.iter_mut().rev() {
             let gap_sec = c.event.start_sec - prev.event.end_sec;
-            let freq_jump = (c.start_freq_hz - prev.end_freq_hz).abs();
-            if gap_sec <= 0.06 && freq_jump <= 800.0 {
-                prev.points_time_freq.extend(c.points_time_freq);
+            if gap_sec < -dt * 0.5 || gap_sec > 0.10 {
+                continue;
+            }
+            // Prevent merging two distinct crossing tracks with opposing slopes
+            if prev.duration_sec >= 0.15
+                && c.duration_sec >= 0.15
+                && prev.mean_slope_hz_per_sec.abs() > 500.0
+                && c.mean_slope_hz_per_sec.abs() > 500.0
+                && prev.mean_slope_hz_per_sec.signum() != c.mean_slope_hz_per_sec.signum()
+            {
+                continue;
+            }
+            let pred_f = prev.end_freq_hz + prev.mean_slope_hz_per_sec * gap_sec.max(0.0);
+            let freq_jump = (c.start_freq_hz - pred_f)
+                .abs()
+                .min((c.start_freq_hz - prev.end_freq_hz).abs());
+            if freq_jump <= 750.0 {
+                prev.points_time_freq.extend(c.points_time_freq.clone());
                 prev.end_freq_hz = c.end_freq_hz;
                 prev.min_freq_hz = prev.min_freq_hz.min(c.min_freq_hz);
                 prev.max_freq_hz = prev.max_freq_hz.max(c.max_freq_hz);
@@ -673,13 +979,15 @@ pub fn run_whistle_and_moan(
                 prev.event.end_sec = c.event.end_sec;
                 prev.event.low_freq_hz = prev.min_freq_hz;
                 prev.event.high_freq_hz = prev.max_freq_hz;
-                prev.event.peak_freq_hz = Some(0.5 * (prev.min_freq_hz + prev.max_freq_hz));
                 prev.event.snr_db = prev.event.snr_db.max(c.event.snr_db);
                 prev.event.confidence = prev.event.confidence.max(c.event.confidence);
-                continue;
+                attached = true;
+                break;
             }
         }
-        merged.push(c);
+        if !attached {
+            merged.push(c);
+        }
     }
     merged
 }
@@ -712,36 +1020,67 @@ impl Default for GplConfig {
 }
 
 /// Helble et al. (2012) Generalized Power Law (GPL) detector used in PAMGuard for noisy-ocean whales.
-/// Whitens the spectrogram across both frequency and time, then integrates `norm_mag^(2*nu)`.
+/// Performs 2D frequency + time whitening with high-occupancy lower-quantile floor protection
+/// (eliminating self-masking on long baleen calls), integrates `norm_mag^(2*nu)`, and segments with hysteresis.
 pub fn run_gpl_detector(spec: &SpectrogramResult, cfg: &GplConfig) -> Vec<DetectionEvent> {
     if spec.ntime < 4 || spec.nfreq < 4 {
         return Vec::new();
     }
-    let k_lo = spec.freqs_hz.partition_point(|&f| f < cfg.low_freq_hz).min(spec.nfreq - 1);
-    let k_hi = spec.freqs_hz.partition_point(|&f| f <= cfg.high_freq_hz).clamp(k_lo + 1, spec.nfreq);
+    let k_lo = spec
+        .freqs_hz
+        .partition_point(|&f| f < cfg.low_freq_hz)
+        .min(spec.nfreq - 1);
+    let k_hi = spec
+        .freqs_hz
+        .partition_point(|&f| f <= cfg.high_freq_hz)
+        .clamp(k_lo + 1, spec.nfreq);
     let nb = k_hi - k_lo;
 
-    // 1. Per-frequency median noise whitening (removes stationary ship/flow noise lines)
-    let mut freq_med = vec![1e-12; nb];
+    // 1. Per-frequency noise baseline (bimodal-safe q15/q50 prevents self-masking on long baleen calls)
+    let mut freq_base = vec![1e-12; nb];
     let mut buf = Vec::with_capacity(spec.ntime);
     for b in 0..nb {
         buf.clear();
         for t in 0..spec.ntime {
             buf.push(spec.psd_linear[t * spec.nfreq + k_lo + b].sqrt());
         }
-        buf.sort_by(|a, b| a.total_cmp(b));
-        freq_med[b] = buf[buf.len() / 2].max(1e-12);
+        buf.sort_by(|a, c| a.total_cmp(c));
+        let q15 = buf[(buf.len() * 15) / 100].max(1e-12);
+        let q50 = buf[buf.len() / 2].max(1e-12);
+        // For Rayleigh amplitude (noise), q50/q15 ≈ 2.065; >2.8 indicates high-occupancy signal
+        freq_base[b] = if q50 > 2.8 * q15 { q15 * 1.4 } else { q50 };
     }
 
-    // 2. Whitened normalized matrix & GPL statistic per column
+    // 2. Helble 2D (frequency + time) whitened normalized matrix & GPL statistic per column
     let mut gpl_stat = Vec::with_capacity(spec.ntime);
+    let mut col_peak_hz = Vec::with_capacity(spec.ntime);
+    let mut col_vals = Vec::with_capacity(nb);
     for t in 0..spec.ntime {
         let base = t * spec.nfreq + k_lo;
         let mut white = Vec::with_capacity(nb);
-        let mut col_sum_sq = 0.0;
+        col_vals.clear();
         for b in 0..nb {
-            let w = (spec.psd_linear[base + b].sqrt() - freq_med[b]).max(0.0) / freq_med[b];
+            let r = spec.psd_linear[base + b].sqrt() / freq_base[b];
+            col_vals.push(r);
+        }
+        // Per-column median time-whitening (when >= 8 bins) knocks down broadband transient surges
+        let col_floor = if nb >= 8 {
+            let mut s = col_vals.clone();
+            s.sort_by(|a, c| a.total_cmp(c));
+            s[s.len() / 2].max(1.0)
+        } else {
+            1.0
+        };
+        let mut col_sum_sq = 0.0;
+        let mut best_b = 0usize;
+        let mut best_w = -1.0_f64;
+        for (b, &r) in col_vals.iter().enumerate() {
+            let w = (r / col_floor - 1.0).max(0.0);
             col_sum_sq += w * w;
+            if w > best_w {
+                best_w = w;
+                best_b = b;
+            }
             white.push(w);
         }
         let col_norm = col_sum_sq.sqrt().max(1e-12);
@@ -753,12 +1092,17 @@ pub fn run_gpl_detector(spec: &SpectrogramResult, cfg: &GplConfig) -> Vec<Detect
             .sum::<f64>()
             * col_sum_sq;
         gpl_stat.push(concentrated);
+        col_peak_hz.push(spec.freqs_hz[k_lo + best_b]);
     }
 
+    // 3. Bimodal-aware baseline for GPL statistic + Schmitt hysteresis
     let mut sorted = gpl_stat.clone();
     sorted.sort_by(|a, b| a.total_cmp(b));
-    let med = sorted[sorted.len() / 2].max(1e-9);
-    let thresh = med * cfg.threshold_multiplier;
+    let q15 = sorted[(sorted.len() * 15) / 100].max(1e-9);
+    let q50 = sorted[sorted.len() / 2].max(1e-9);
+    let base_floor = if q50 > 4.0 * q15 { q15 } else { q50 };
+    let on_thresh = base_floor * cfg.threshold_multiplier;
+    let off_thresh = (on_thresh * 0.45).max(base_floor * 2.0);
 
     let dt = (spec.times_sec[1] - spec.times_sec[0]).max(1e-4);
     let mut spans = Vec::new();
@@ -766,38 +1110,62 @@ pub fn run_gpl_detector(spec: &SpectrogramResult, cfg: &GplConfig) -> Vec<Detect
     let mut s0 = 0usize;
     let mut peak = 0.0f64;
     for t in 0..spec.ntime {
-        if gpl_stat[t] >= thresh {
-            if !active {
+        if !active {
+            if gpl_stat[t] >= on_thresh {
                 active = true;
                 s0 = t;
                 peak = gpl_stat[t];
-            } else {
-                peak = peak.max(gpl_stat[t]);
             }
-        } else if active {
-            spans.push(((spec.times_sec[s0] - 0.5 * dt).max(0.0), spec.times_sec[t - 1] + 0.5 * dt, peak));
+        } else if gpl_stat[t] >= off_thresh {
+            peak = peak.max(gpl_stat[t]);
+        } else {
+            spans.push((
+                (spec.times_sec[s0] - 0.5 * dt).max(0.0),
+                spec.times_sec[t - 1] + 0.5 * dt,
+                peak,
+            ));
             active = false;
         }
     }
     if active {
-        spans.push(((spec.times_sec[s0] - 0.5 * dt).max(0.0), spec.times_sec[spec.ntime - 1] + 0.5 * dt, peak));
+        spans.push((
+            (spec.times_sec[s0] - 0.5 * dt).max(0.0),
+            spec.times_sec[spec.ntime - 1] + 0.5 * dt,
+            peak,
+        ));
     }
 
     crate::types::merge_spans(spans, cfg.min_duration_sec, 60.0, dt * 3.0)
         .into_iter()
         .map(|(start_sec, end_sec, pk)| {
-            let snr = 10.0 * (pk / med).max(1.0).log10();
+            let t0 = spec
+                .times_sec
+                .partition_point(|&t| t < start_sec)
+                .min(spec.ntime - 1);
+            let t1 = spec
+                .times_sec
+                .partition_point(|&t| t <= end_sec)
+                .clamp(t0 + 1, spec.ntime);
+            let best_t = (t0..t1)
+                .max_by(|&a, &b| gpl_stat[a].total_cmp(&gpl_stat[b]))
+                .unwrap_or(t0);
+            let snr = 10.0 * (pk / base_floor).max(1.0).log10();
             DetectionEvent {
                 start_sec,
                 end_sec,
                 low_freq_hz: cfg.low_freq_hz,
                 high_freq_hz: cfg.high_freq_hz,
-                peak_freq_hz: Some(0.5 * (cfg.low_freq_hz + cfg.high_freq_hz)),
+                peak_freq_hz: Some(col_peak_hz[best_t]),
                 snr_db: snr,
                 confidence: (snr / 20.0).clamp(0.0, 1.0),
                 label: "GPL_Whale_Call".into(),
                 detector: "PAMGuard_GPL".into(),
-                notes: format!("GPL nu={:.1}, stat={:.1}x med", cfg.nu, pk / med),
+                notes: format!(
+                    "GPL nu={:.1}, stat={:.1}x floor, fpk={:.1} Hz",
+                    cfg.nu,
+                    pk / base_floor,
+                    col_peak_hz[best_t]
+                ),
             }
         })
         .collect()
@@ -815,6 +1183,182 @@ pub struct BearingEstimate {
     pub bearing_deg: f64,
     /// Normalized cross-correlation peak confidence in `[0.0, 1.0]`.
     pub correlation_peak: f64,
+    /// Endfire-safe Cramér-Rao bearing uncertainty estimate (1-sigma degrees).
+    #[serde(default)]
+    pub bearing_error_deg: f64,
+}
+
+fn compute_bearing_error_deg(
+    cos_theta: f64,
+    corr_peak: f64,
+    sample_rate: f64,
+    hydrophone_spacing_m: f64,
+    sound_speed_mps: f64,
+) -> f64 {
+    let r = corr_peak.clamp(0.05, 0.9999);
+    // Conservative timing uncertainty bound combining sample quantization + correlation SNR
+    let sigma_tau = (0.25 / sample_rate) * (1.0 + ((1.0 - r * r).sqrt() / r));
+    let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt().max(0.05);
+    let sigma_rad = (sound_speed_mps * sigma_tau) / (hydrophone_spacing_m * sin_theta);
+    sigma_rad.to_degrees().clamp(0.01, 90.0)
+}
+
+/// Radix-2 complex FFT helper for GCC-PHAT bearing estimation.
+fn fft_radix2_complex(buf: &mut [(f64, f64)], inverse: bool) {
+    let n = buf.len();
+    if n <= 1 {
+        return;
+    }
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            buf.swap(i, j);
+        }
+    }
+    let sign = if inverse { 1.0 } else { -1.0 };
+    let mut len = 2usize;
+    while len <= n {
+        let ang = sign * std::f64::consts::TAU / len as f64;
+        let wlen = (ang.cos(), ang.sin());
+        for i in (0..n).step_by(len) {
+            let mut w = (1.0, 0.0);
+            for k in 0..(len / 2) {
+                let u = buf[i + k];
+                let v0 = buf[i + k + len / 2];
+                let v = (v0.0 * w.0 - v0.1 * w.1, v0.0 * w.1 + v0.1 * w.0);
+                buf[i + k] = (u.0 + v.0, u.1 + v.1);
+                buf[i + k + len / 2] = (u.0 - v.0, u.1 - v.1);
+                w = (w.0 * wlen.0 - w.1 * wlen.1, w.0 * wlen.1 + w.1 * wlen.0);
+            }
+        }
+        len <<= 1;
+    }
+    if inverse {
+        let inv_n = 1.0 / n as f64;
+        for c in buf.iter_mut() {
+            c.0 *= inv_n;
+            c.1 *= inv_n;
+        }
+    }
+}
+
+/// FFT-based Generalized Cross-Correlation with Phase Transform (GCC-PHAT) bearing estimator
+/// with optional frequency-band gating (`band_hz`) for superior accuracy in colored ship/reef noise!
+pub fn estimate_tdoa_bearing_gcc_phat(
+    ch0: &[f64],
+    ch1: &[f64],
+    sample_rate: f64,
+    hydrophone_spacing_m: f64,
+    sound_speed_mps: f64,
+    band_hz: Option<(f64, f64)>,
+) -> Option<BearingEstimate> {
+    let n = ch0.len().min(ch1.len());
+    if n < 16 || sample_rate <= 0.0 || hydrophone_spacing_m <= 0.0 || sound_speed_mps <= 0.0 {
+        return None;
+    }
+    let max_delay_sec = hydrophone_spacing_m / sound_speed_mps;
+    let max_lag = ((max_delay_sec * sample_rate).ceil() as isize).clamp(1, (n / 2) as isize);
+
+    let nfft = (2 * n).next_power_of_two().clamp(64, 131_072);
+    let m0 = ch0[..n].iter().sum::<f64>() / n as f64;
+    let m1 = ch1[..n].iter().sum::<f64>() / n as f64;
+
+    let mut x0 = vec![(0.0_f64, 0.0_f64); nfft];
+    let mut x1 = vec![(0.0_f64, 0.0_f64); nfft];
+    for i in 0..n {
+        x0[i].0 = ch0[i] - m0;
+        x1[i].0 = ch1[i] - m1;
+    }
+    fft_radix2_complex(&mut x0, false);
+    fft_radix2_complex(&mut x1, false);
+
+    // Cross-spectrum G = conj(X0) * X1 so IFFT peaks at lag = t1 - t0 (matching `estimate_tdoa_bearing`)
+    let mut g = vec![(0.0_f64, 0.0_f64); nfft];
+    let df = sample_rate / nfft as f64;
+    let (b_lo, b_hi) = band_hz.unwrap_or((0.0, sample_rate * 0.5));
+    let mut active_bins = 0usize;
+    for k in 0..nfft {
+        let freq = if k <= nfft / 2 {
+            k as f64 * df
+        } else {
+            (nfft - k) as f64 * df
+        };
+        if freq < b_lo || freq > b_hi {
+            continue;
+        }
+        // conj(X0) * X1 = (a - jb)(c + jd) = (ac + bd) + j(ad - bc)
+        let re = x0[k].0 * x1[k].0 + x0[k].1 * x1[k].1;
+        let im = x0[k].0 * x1[k].1 - x0[k].1 * x1[k].0;
+        let mag = (re * re + im * im).sqrt();
+        if mag > 1e-18 {
+            g[k] = (re / mag, im / mag);
+            active_bins += 1;
+        }
+    }
+    if active_bins == 0 {
+        return None;
+    }
+    fft_radix2_complex(&mut g, true);
+
+    // Read circular lags in [-max_lag ..= +max_lag]
+    let span = (2 * max_lag + 1) as usize;
+    let mut r_vals = Vec::with_capacity(span);
+    let mut best_idx = 0usize;
+    let mut best_val = f64::NEG_INFINITY;
+    let norm_scale = (nfft as f64) / (active_bins as f64).max(1.0);
+    for (idx, lag) in (-max_lag..=max_lag).enumerate() {
+        let bin = if lag >= 0 {
+            lag as usize
+        } else {
+            (nfft as isize + lag) as usize
+        };
+        let r = g[bin].0 * norm_scale;
+        if r > best_val {
+            best_val = r;
+            best_idx = idx;
+        }
+        r_vals.push(r);
+    }
+
+    let refined_offset = if best_idx > 0 && best_idx + 1 < r_vals.len() {
+        let y_l = r_vals[best_idx - 1];
+        let y_c = r_vals[best_idx];
+        let y_r = r_vals[best_idx + 1];
+        let d = 2.0 * (y_l - 2.0 * y_c + y_r);
+        if d.abs() > 1e-12 {
+            ((y_l - y_r) / d).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    let best_lag = (-max_lag as f64) + (best_idx as f64) + refined_offset;
+    let tdoa_sec = best_lag / sample_rate;
+    let cos_theta = ((-sound_speed_mps * tdoa_sec) / hydrophone_spacing_m).clamp(-1.0, 1.0);
+    let bearing_deg = cos_theta.acos().to_degrees();
+    let corr_peak = best_val.clamp(0.0, 1.0);
+    let bearing_error_deg = compute_bearing_error_deg(
+        cos_theta,
+        corr_peak,
+        sample_rate,
+        hydrophone_spacing_m,
+        sound_speed_mps,
+    );
+
+    Some(BearingEstimate {
+        tdoa_sec,
+        bearing_deg,
+        correlation_peak: corr_peak,
+        bearing_error_deg,
+    })
 }
 
 /// PAMGuard Stereo / Hydrophone-Pair TDOA Cross-Correlation Bearing Estimator.
@@ -881,10 +1425,20 @@ pub fn estimate_tdoa_bearing(
     let cos_theta = ((-sound_speed_mps * tdoa_sec) / hydrophone_spacing_m).clamp(-1.0, 1.0);
     let bearing_deg = cos_theta.acos().to_degrees();
 
+    let corr_peak = best_val.clamp(0.0, 1.0);
+    let bearing_error_deg = compute_bearing_error_deg(
+        cos_theta,
+        corr_peak,
+        sample_rate,
+        hydrophone_spacing_m,
+        sound_speed_mps,
+    );
+
     Some(BearingEstimate {
         tdoa_sec,
         bearing_deg,
-        correlation_peak: best_val.clamp(0.0, 1.0),
+        correlation_peak: corr_peak,
+        bearing_error_deg,
     })
 }
 
@@ -1161,6 +1715,208 @@ pub fn match_click_waveform_template(click_waveform: &[f64], template: &[f64]) -
     } else {
         0.0
     }
+}
+
+/// PAMGuard Matched Template Click Classifier template pair (Match + optional Reject spectrum).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatchedTemplatePair {
+    pub name: String,
+    pub species_label: String,
+    pub freqs_khz: Vec<f64>,
+    pub match_spectrum_db: Vec<f64>,
+    #[serde(default)]
+    pub reject_spectrum_db: Option<Vec<f64>>,
+    pub min_match_corr: f64,
+    pub min_margin: f64,
+}
+
+/// Result of classifying a single click against `MatchedTemplatePair` templates.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatchedTemplateResult {
+    pub species_label: String,
+    pub match_corr: f64,
+    pub reject_corr: f64,
+    pub margin: f64,
+    pub accepted: bool,
+}
+
+/// Built-in PAMGuard-style spectral Match/Reject template pairs (Beaked Whale, NBHF Porpoise, Sperm Whale).
+pub fn builtin_matched_template_pairs() -> Vec<MatchedTemplatePair> {
+    let freqs: Vec<f64> = (0..40).map(|k| 2.0 + k as f64 * 4.0).collect(); // 2..158 kHz
+    let gauss = |f: f64, fc: f64, sigma: f64| -> f64 {
+        let d = (f - fc) / sigma;
+        -4.3429 * d * d
+    };
+    let shrimp_reject: Vec<f64> = freqs
+        .iter()
+        .map(|&f| {
+            if f <= 8.0 {
+                -0.5 * ((f - 6.0) / 3.0).powi(2)
+            } else {
+                -0.14 * (f - 8.0)
+            }
+        })
+        .collect();
+
+    vec![
+        MatchedTemplatePair {
+            name: "Beaked Whale FM (Cuvier/Blainville)".into(),
+            species_label: "BeakedWhale_Template".into(),
+            freqs_khz: freqs.clone(),
+            match_spectrum_db: freqs.iter().map(|&f| gauss(f, 38.0, 9.0)).collect(),
+            reject_spectrum_db: Some(shrimp_reject.clone()),
+            min_match_corr: 0.65,
+            min_margin: 0.25,
+        },
+        MatchedTemplatePair {
+            name: "NBHF Porpoise / Kogia (130 kHz)".into(),
+            species_label: "NBHF_Porpoise_Template".into(),
+            freqs_khz: freqs.clone(),
+            match_spectrum_db: freqs.iter().map(|&f| gauss(f, 130.0, 10.0)).collect(),
+            reject_spectrum_db: Some(shrimp_reject.clone()),
+            min_match_corr: 0.65,
+            min_margin: 0.25,
+        },
+        MatchedTemplatePair {
+            name: "Sperm Whale Click (8 kHz)".into(),
+            species_label: "SpermWhale_Template".into(),
+            freqs_khz: freqs.clone(),
+            match_spectrum_db: freqs.iter().map(|&f| gauss(f, 8.0, 4.5)).collect(),
+            reject_spectrum_db: Some(freqs.iter().map(|&f| gauss(f, 35.0, 15.0)).collect()),
+            min_match_corr: 0.60,
+            min_margin: 0.20,
+        },
+    ]
+}
+
+fn interp_spectrum_at(freqs: &[f64], vals: &[f32], target_f: f64) -> Option<f64> {
+    if freqs.is_empty() || freqs.len() != vals.len() {
+        return None;
+    }
+    if target_f < freqs[0] || target_f > *freqs.last().unwrap() {
+        return None;
+    }
+    let idx = freqs.partition_point(|&f| f < target_f);
+    if idx == 0 {
+        return Some(vals[0] as f64);
+    }
+    if idx >= freqs.len() {
+        return Some(*vals.last().unwrap() as f64);
+    }
+    let f0 = freqs[idx - 1];
+    let f1 = freqs[idx];
+    let t = if (f1 - f0).abs() > 1e-12 {
+        (target_f - f0) / (f1 - f0)
+    } else {
+        0.0
+    };
+    Some(vals[idx - 1] as f64 + t * (vals[idx] as f64 - vals[idx - 1] as f64))
+}
+
+fn pearson_corr(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    if n < 3 {
+        return 0.0;
+    }
+    let ma = a[..n].iter().sum::<f64>() / n as f64;
+    let mb = b[..n].iter().sum::<f64>() / n as f64;
+    let mut num = 0.0_f64;
+    let mut da = 0.0_f64;
+    let mut db = 0.0_f64;
+    for i in 0..n {
+        let xa = a[i] - ma;
+        let xb = b[i] - mb;
+        num += xa * xb;
+        da += xa * xa;
+        db += xb * xb;
+    }
+    let denom = (da * db).sqrt();
+    if denom > 1e-12 {
+        (num / denom).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// PAMGuard Matched Template Click Classifier with Match + Reject template pairs.
+pub fn classify_clicks_matched_template(
+    clicks: &mut [ClassifiedClick],
+    freqs_khz: &[f64],
+    templates: &[MatchedTemplatePair],
+) -> Vec<MatchedTemplateResult> {
+    let mut results = Vec::with_capacity(clicks.len());
+    for c in clicks.iter_mut() {
+        let mut best: Option<MatchedTemplateResult> = None;
+        for tpl in templates {
+            if tpl.freqs_khz.len() != tpl.match_spectrum_db.len() || tpl.freqs_khz.len() < 4 {
+                continue;
+            }
+            let mut clk_v = Vec::new();
+            let mut mat_v = Vec::new();
+            let mut rej_v = Vec::new();
+            let has_rej = tpl
+                .reject_spectrum_db
+                .as_ref()
+                .map(|r| r.len() == tpl.freqs_khz.len())
+                .unwrap_or(false);
+
+            for (i, &fk) in tpl.freqs_khz.iter().enumerate() {
+                if let Some(cv) = interp_spectrum_at(freqs_khz, &c.spectrum_db, fk) {
+                    if cv.is_finite() {
+                        clk_v.push(cv);
+                        mat_v.push(tpl.match_spectrum_db[i]);
+                        if has_rej {
+                            rej_v.push(tpl.reject_spectrum_db.as_ref().unwrap()[i]);
+                        }
+                    }
+                }
+            }
+            if clk_v.len() < 4 {
+                continue;
+            }
+            let match_corr = pearson_corr(&clk_v, &mat_v);
+            let reject_corr = if has_rej {
+                pearson_corr(&clk_v, &rej_v)
+            } else {
+                0.0
+            };
+            let margin = match_corr - reject_corr;
+            let accepted = match_corr >= tpl.min_match_corr && margin >= tpl.min_margin;
+            let cand = MatchedTemplateResult {
+                species_label: if accepted {
+                    tpl.species_label.clone()
+                } else {
+                    "Unclassified_Click".into()
+                },
+                match_corr,
+                reject_corr,
+                margin,
+                accepted,
+            };
+            let replace = match &best {
+                None => true,
+                Some(prev) => {
+                    (cand.accepted && !prev.accepted)
+                        || (cand.accepted == prev.accepted && cand.margin > prev.margin)
+                }
+            };
+            if replace {
+                best = Some(cand);
+            }
+        }
+        let res = best.unwrap_or(MatchedTemplateResult {
+            species_label: "Unclassified_Click".into(),
+            match_corr: 0.0,
+            reject_corr: 0.0,
+            margin: 0.0,
+            accepted: false,
+        });
+        if res.accepted {
+            c.species_class = res.species_label.clone();
+        }
+        results.push(res);
+    }
+    results
 }
 
 #[cfg(test)]
@@ -1452,5 +2208,55 @@ mod pamguard_and_triton_remora_tests {
         shifted[3..64].copy_from_slice(&tpl[..(64 - 3)]);
         let score = match_click_waveform_template(&shifted, &tpl);
         assert!(score > 0.95, "Expected template match > 0.95, got {:.3}", score);
+    }
+
+    #[test]
+    fn matched_template_match_reject_pair_accepts_beaked_and_rejects_shrimp() {
+        let freqs: Vec<f64> = (0..48).map(|k| k as f64 * 2.0).collect();
+        let make_clk = |spec_fn: &dyn Fn(f64) -> f32| ClassifiedClick {
+            click: ClickDetection {
+                peak_time_sec: 0.1,
+                pk_pk_amplitude: 0.5,
+                peak_freq_hz: 38_000.0,
+                ici_ms: None,
+                snr_db: 20.0,
+                event: DetectionEvent {
+                    start_sec: 0.099,
+                    end_sec: 0.101,
+                    low_freq_hz: 10_000.0,
+                    high_freq_hz: 90_000.0,
+                    peak_freq_hz: Some(38_000.0),
+                    snr_db: 20.0,
+                    confidence: 0.9,
+                    label: "Click".into(),
+                    detector: "SPICE".into(),
+                    notes: String::new(),
+                },
+            },
+            species_class: "Unclassified_Click".into(),
+            test_control_ratio_db: 10.0,
+            sweep_rate_khz_per_ms: 0.0,
+            waveform_snippet: Vec::new(),
+            spectrum_db: freqs.iter().map(|&f| spec_fn(f)).collect(),
+            train_id: None,
+            cluster_id: None,
+            bearing_deg: None,
+        };
+
+        let beaked_clk = make_clk(&|f| (-4.34 * ((f - 38.0) / 9.0).powi(2)) as f32);
+        let shrimp_clk = make_clk(&|f| {
+            if f <= 8.0 {
+                (-0.5 * ((f - 6.0) / 3.0).powi(2)) as f32
+            } else {
+                (-0.14 * (f - 8.0)) as f32
+            }
+        });
+
+        let tpls = vec![builtin_matched_template_pairs()[0].clone()];
+        let mut clicks = vec![beaked_clk, shrimp_clk];
+        let res = classify_clicks_matched_template(&mut clicks, &freqs, &tpls);
+        assert!(res[0].accepted, "Beaked whale click must pass Beaked template: {:?}", res[0]);
+        assert_eq!(clicks[0].species_class, "BeakedWhale_Template");
+        assert!(!res[1].accepted, "Broadband shrimp click must fail Beaked vs Shrimp margin: {:?}", res[1]);
     }
 }

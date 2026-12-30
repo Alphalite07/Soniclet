@@ -67,26 +67,56 @@ pub fn run_vad_segmenter(
         rms_db.push(10.0 * sq.max(1e-300).log10());
     }
 
+    // Rolling split-window OS-CFAR anchored by global 20th-percentile floor + Schmitt hysteresis
     let mut sorted = rms_db.clone();
     sorted.sort_by(|a, b| a.total_cmp(b));
-    let noise_floor = sorted[(sorted.len() as f64 * 0.20) as usize];
+    let global_floor = sorted[(sorted.len() as f64 * 0.20) as usize];
 
+    let hop_sec = (hop as f64 / sample_rate).max(1e-6);
+    let half_bg = ((10.0 / hop_sec).round() as usize).clamp(8, n_frames);
+    let guard_bg = ((cfg.min_duration_sec.max(0.2) * 0.5 / hop_sec).round() as usize)
+        .min(half_bg / 2);
+    let mut bg_floor = Vec::with_capacity(n_frames);
+    let mut scratch = Vec::with_capacity((2 * half_bg + 1).min(n_frames));
+    for f in 0..n_frames {
+        let a = f.saturating_sub(half_bg);
+        let b = (f + half_bg + 1).min(n_frames);
+        let ga = f.saturating_sub(guard_bg);
+        let gb = (f + guard_bg + 1).min(n_frames);
+        scratch.clear();
+        if ga > a {
+            scratch.extend_from_slice(&rms_db[a..ga]);
+        }
+        if b > gb {
+            scratch.extend_from_slice(&rms_db[gb..b]);
+        }
+        if scratch.len() < 4 {
+            scratch.clear();
+            scratch.extend_from_slice(&rms_db[a..b]);
+        }
+        scratch.sort_by(|x, y| x.total_cmp(y));
+        let local_q20 = scratch[(scratch.len() as f64 * 0.20) as usize];
+        bg_floor.push(local_q20.min(global_floor + 1.5));
+    }
+
+    let on_thr = cfg.threshold_db;
+    let off_thr = (cfg.threshold_db - 2.0).max(0.5 * cfg.threshold_db);
     let mut spans = Vec::new();
     let mut active = false;
     let mut start_f = 0usize;
     let mut peak = 0.0f64;
 
     for (f, &frame_db) in rms_db.iter().enumerate() {
-        let snr = frame_db - noise_floor;
-        if snr >= cfg.threshold_db {
-            if !active {
+        let snr = frame_db - bg_floor[f];
+        if !active {
+            if snr >= on_thr {
                 active = true;
                 start_f = f;
                 peak = snr;
-            } else {
-                peak = peak.max(snr);
             }
-        } else if active {
+        } else if snr >= off_thr {
+            peak = peak.max(snr);
+        } else {
             let s = (start_f * hop) as f64 / sample_rate;
             let e = ((f - 1) * hop + frame_len) as f64 / sample_rate;
             spans.push((s, e, peak));
