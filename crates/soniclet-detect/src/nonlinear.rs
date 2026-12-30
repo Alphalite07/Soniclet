@@ -231,16 +231,11 @@ pub fn run_nonlinear_detector(samples: &[f64], sr: f64, cfg: &NlpConfig) -> NlpA
         }
     }
     let global_rms = (sum_sq / samples.len() as f64).sqrt();
-    let global_rms_db = 20.0 * global_rms.max(1e-12).log10();
-    let global_peak_db = 20.0 * peak_abs.max(1e-12).log10();
-    if global_rms_db < -58.0 && global_peak_db < -46.0 {
+    if global_rms < 1e-11 && peak_abs < 1e-10 {
         return NlpAnalysisResult {
             events: Vec::new(),
             detections: Vec::new(),
-            summary: format!(
-                "NLP detector: 0 events (quiet signal RMS {:.1} dBFS)",
-                global_rms_db
-            ),
+            summary: "NLP detector: 0 events (silent signal)".into(),
         };
     }
 
@@ -311,11 +306,16 @@ pub fn run_nonlinear_detector(samples: &[f64], sr: f64, cfg: &NlpConfig) -> NlpA
         let sum_p: f64 = band.iter().sum();
         frame_band_pow[t] = sum_p;
 
-        // Frame time-domain RMS
+        // Frame time-domain RMS (sanitized against NaN/Inf)
         let s0 = (t * hop_samps).min(samples.len().saturating_sub(1));
         let s1 = (s0 + target_nfft).min(samples.len());
         let fr_rms = if s1 > s0 {
-            (samples[s0..s1].iter().map(|v| v * v).sum::<f64>() / (s1 - s0) as f64).sqrt()
+            (samples[s0..s1]
+                .iter()
+                .map(|&v| if v.is_finite() { v * v } else { 0.0 })
+                .sum::<f64>()
+                / (s1 - s0) as f64)
+                .sqrt()
         } else {
             0.0
         };
@@ -347,10 +347,9 @@ pub fn run_nonlinear_detector(samples: &[f64], sr: f64, cfg: &NlpConfig) -> NlpA
     for t in 0..ntime {
         let snr = 10.0 * (frame_band_pow[t] / noise_floor_pow).max(1e-12).log10();
         frame_snr_db[t] = snr;
-        let rms_db = 20.0 * frame_rms[t].max(1e-12).log10();
-        // Active if above absolute floor AND either SNR >= cfg.snr_db above median floor
+        // Scale-invariant active check: non-silent AND either SNR >= cfg.snr_db above median floor
         // OR clearly tonal (peak-to-median >= 14 dB, handling continuous full-window vocalizations).
-        active_frame[t] = rms_db >= -55.0 && (snr >= cfg.snr_db || frame_peak_ratio_db[t] >= 14.0);
+        active_frame[t] = frame_rms[t] >= 1e-11 && (snr >= cfg.snr_db || frame_peak_ratio_db[t] >= 14.0);
     }
 
     // YIN pitch + HNR aligned to STFT frames
@@ -678,8 +677,7 @@ pub fn run_nonlinear_detector(samples: &[f64], sr: f64, cfg: &NlpConfig) -> NlpA
     // =========================================================================
     let mut chaos_flags = vec![false; ntime];
     for t in 0..ntime {
-        let rms_db = 20.0 * frame_rms[t].max(1e-12).log10();
-        if rms_db >= -50.0
+        if frame_rms[t] >= 1e-11
             && frame_snr_db[t] >= cfg.snr_db + 3.0
             && frame_norm_entropy[t] >= cfg.entropy_thresh
             && frame_hnr[t] < 4.0
@@ -820,12 +818,12 @@ fn detect_burst_pulses(
     // Subsample envelope to compute noise median efficiently
     let stride = (n / 4096).max(1);
     let sampled_env: Vec<f64> = env.iter().step_by(stride).copied().collect();
-    let env_med = median_f64(&sampled_env).max(1e-7);
+    let env_med = median_f64(&sampled_env).max(1e-15);
     let env_max = env.iter().copied().fold(0.0_f64, f64::max);
 
     // Pure steady sine or stationary noise has low peak-to-median envelope ratio (< 2.5).
     // Impulsive burst-pulses have high crest / modulation depth (>= 3.5).
-    if env_max < 1e-3 || env_max / env_med < 3.5 {
+    if env_max < 1e-11 || env_max / env_med < 3.5 {
         return;
     }
 

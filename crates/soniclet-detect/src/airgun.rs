@@ -43,10 +43,20 @@ pub fn run_airgun_detector(
     sample_rate: f64,
     cfg: &AirgunConfig,
 ) -> SonicResult<Vec<DetectionEvent>> {
-    if samples.len() < 256 || sample_rate <= 0.0 {
+    if samples.len() < 256 || !sample_rate.is_finite() || sample_rate <= 0.0 {
         return Ok(Vec::new());
     }
     let nyq = sample_rate * 0.5;
+    if !cfg.low_freq_hz.is_finite()
+        || !cfg.high_freq_hz.is_finite()
+        || cfg.low_freq_hz >= nyq * 0.96
+    {
+        return Ok(Vec::new());
+    }
+    let clean: Vec<f64> = samples
+        .iter()
+        .map(|&v| if v.is_finite() { v } else { 0.0 })
+        .collect();
     let hi = cfg.high_freq_hz.min(nyq * 0.95);
     let lo = cfg.low_freq_hz.clamp(1.0, hi * 0.8);
 
@@ -55,7 +65,7 @@ pub fn run_airgun_detector(
         sample_rate,
         4,
     )?;
-    let filt = sosfiltfilt(&sos, samples);
+    let filt = sosfiltfilt(&sos, &clean);
 
     // 100 ms short-term RMS envelope (50 ms hop)
     let win = (0.10 * sample_rate).round().max(8.0) as usize;

@@ -44,6 +44,17 @@ pub fn run_fin_whale_index(ltsa: &LtsaResult, cfg: &FinWhaleConfig) -> FinWhaleI
             bouts: Vec::new(),
         };
     }
+    let has_call_bins = ltsa
+        .freqs_hz
+        .iter()
+        .any(|&f| f >= cfg.call_low_hz && f <= cfg.call_high_hz);
+    if !has_call_bins {
+        return FinWhaleIndexResult {
+            times_sec: ltsa.times_sec.clone(),
+            index_db: vec![0.0; ltsa.ntime],
+            bouts: Vec::new(),
+        };
+    }
 
     let mean_band_power = |col: usize, lo: f64, hi: f64| -> f64 {
         let base = col * ltsa.nfreq;

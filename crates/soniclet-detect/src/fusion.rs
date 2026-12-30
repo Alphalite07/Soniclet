@@ -83,13 +83,30 @@ pub fn collate_and_classify_encounters(
 
     let win = cfg.window_sec.max(0.25);
     let hop = cfg.hop_sec.max(0.10);
+
+    // Sort contacts once by start_sec so each sliding window scans only O(k_active) contacts
+    // instead of O(N), turning 2-hour 50k-contact logs from O(W*N) into O(N log N + W).
+    let mut sorted: Vec<&DetectorContact> = contacts
+        .iter()
+        .filter(|c| c.start_sec.is_finite() && c.end_sec.is_finite())
+        .collect();
+    sorted.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+    let max_dur = sorted
+        .iter()
+        .map(|c| (c.end_sec - c.start_sec).max(0.0))
+        .fold(0.0_f64, f64::max);
+
     let mut decisions = Vec::new();
     let mut w_start = t_min;
 
     loop {
         let w_end = w_start + win;
-        let overlapping: Vec<&DetectorContact> = contacts
+        let lo_bound = w_start - max_dur;
+        let idx_start = sorted.partition_point(|c| c.start_sec < lo_bound);
+        let idx_end = sorted.partition_point(|c| c.start_sec <= w_end);
+        let overlapping: Vec<&DetectorContact> = sorted[idx_start..idx_end]
             .iter()
+            .copied()
             .filter(|c| c.end_sec >= w_start && c.start_sec <= w_end)
             .collect();
 

@@ -74,6 +74,21 @@ pub fn run_fish_chorus_detector(
     }
 
     let nyq = 0.5 * sample_rate;
+    if !cfg.low_freq_hz.is_finite()
+        || !cfg.high_freq_hz.is_finite()
+        || cfg.low_freq_hz >= nyq * 0.96
+    {
+        return FishChorusResult {
+            bouts: Vec::new(),
+            pulse_rate_hz: 0.0,
+            chorus_energy_index_db: 0.0,
+            events: Vec::new(),
+        };
+    }
+    let clean: Vec<f64> = samples
+        .iter()
+        .map(|&v| if v.is_finite() { v } else { 0.0 })
+        .collect();
     let hi = cfg.high_freq_hz.min(nyq * 0.92);
     let lo = cfg.low_freq_hz.clamp(10.0, (hi - 10.0).max(11.0));
     let filtered = match design_butterworth_sos(
@@ -84,8 +99,8 @@ pub fn run_fish_chorus_detector(
         sample_rate,
         4,
     ) {
-        Ok(sos) => sosfiltfilt(&sos, samples),
-        Err(_) => samples.to_vec(),
+        Ok(sos) => sosfiltfilt(&sos, &clean),
+        Err(_) => clean,
     };
 
     // Short-window RMS envelope (step = window / 2 for 50% overlap)

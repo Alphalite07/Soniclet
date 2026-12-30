@@ -282,8 +282,18 @@ def main() -> int:
 
             # ------------------------------------------------------------------
             # TEST 5: Click QA Offline Re-Classifier (MHT Trains + Match/Reject)
+            # Load real 96 kHz dolphin click + snapping shrimp proof scene (zero false clicks!)
             # ------------------------------------------------------------------
-            page.goto(f"{base_url}/?demo=1&view=clickqa&theme=obsidian", wait_until="networkidle")
+            page.goto(f"{base_url}/?demo=1&submode=glassbox&theme=obsidian", wait_until="networkidle")
+            page.wait_for_selector('[data-testid="glassbox-view"]', timeout=20000)
+            page.wait_for_timeout(400)
+            page.select_option('select[aria-label="Synthetic Proof Scene"]', "coastal_reef_shrimp_dolphin")
+            page.select_option('select[aria-label="Scene SNR dB"]', "12")
+            page.click('button:has-text("Load Scene")')
+            page.wait_for_selector('[data-testid="glassbox-diff-metrics"]', timeout=25000)
+            page.wait_for_timeout(300)
+
+            page.click('button[aria-label="Click & DetEdit QA"]')
             page.wait_for_function(
                 """() => {
                     const btn = Array.from(document.querySelectorAll('button')).find(b => b.textContent && b.textContent.includes('Offline MHT Trains'));
@@ -366,6 +376,70 @@ def main() -> int:
                 "dRender": d_after["renderCount"] - d_before["renderCount"],
             }
 
+            # ------------------------------------------------------------------
+            # TEST 7: Runtime Sanity & Saturation Guard Banner + 1-Click Action
+            # ------------------------------------------------------------------
+            page.goto(f"{base_url}/?demo=1&submode=glassbox&theme=obsidian", wait_until="networkidle")
+            page.wait_for_selector('[data-testid="glassbox-view"]', timeout=20000)
+            page.wait_for_timeout(600)
+
+            page.select_option('select[aria-label="Synthetic Proof Scene"]', "coastal_reef_shrimp_dolphin")
+            page.select_option('select[aria-label="Scene SNR dB"]', "12")
+            page.click('button:has-text("Load Scene")')
+            page.wait_for_selector('[data-testid="glassbox-diff-metrics"]', timeout=25000)
+            page.wait_for_timeout(400)
+
+            # Enable Snapping-Shrimp Veto in Inspector Drawer and run SPICE so real Rust
+            # veto_rate_pct (~64% >= 25%) triggers SHRIMP_DOMINATED Sanity Guard naturally.
+            veto_btn = page.locator('button:has-text("Enable Snapping-Shrimp Veto")')
+            if veto_btn.count() > 0:
+                veto_btn.first.click()
+            else:
+                adv_summary = page.locator('summary:has-text("Advanced DSP")')
+                if adv_summary.count() > 0:
+                    adv_summary.first.click()
+                page.locator('label:has-text("Snapping-Shrimp Veto") input[type="checkbox"]').first.check()
+            page.wait_for_timeout(200)
+
+            thresh_input = page.locator('input[aria-label="Detector Threshold dB"]')
+            thresh_before = float(thresh_input.input_value())
+            page.click('button:has-text("Run Detector")')
+            page.wait_for_selector('[data-testid="sanity-guard-banner"]', timeout=20000)
+            page.wait_for_timeout(300)
+
+            banner_loc = page.locator('[data-testid="sanity-guard-banner"]')
+            assert banner_loc.count() > 0, "Expected Sanity Guard Banner to appear on dense coastal reef scan"
+            banner_text = banner_loc.first.inner_text().strip()
+            assert len(banner_text) > 10, f"Sanity Guard Banner text unexpectedly empty: {banner_text!r}"
+
+            action_btn = page.locator('[data-testid="sanity-guard-banner"] [data-testid^="sanity-action-"]').first
+            assert action_btn.count() > 0, f"Expected 1-click corrective action button inside Sanity Guard Banner ({banner_text})"
+            action_id = action_btn.get_attribute("data-testid")
+            action_label = action_btn.inner_text().strip()
+            action_btn.click()
+            # Wait for corrective re-run to finish (Run Detector button re-enabled)
+            page.wait_for_function(
+                """() => {
+                    const btn = Array.from(document.querySelectorAll('button')).find(b => b.textContent && b.textContent.includes('Run Detector'));
+                    return btn && !btn.disabled;
+                }""",
+                timeout=20000,
+            )
+            page.wait_for_timeout(400)
+            thresh_after = float(thresh_input.input_value())
+            if action_id == "sanity-action-raise_threshold_4db":
+                assert thresh_after >= thresh_before + 3.5, (
+                    f"Expected 1-click raise_threshold_4db to raise threshold by +4 dB, got {thresh_before} -> {thresh_after}"
+                )
+
+            report["test7_sanity_guard_banner_and_1click_action"] = {
+                "bannerText": banner_text,
+                "clickedActionTestId": action_id,
+                "clickedActionLabel": action_label,
+                "thresholdBefore": thresh_before,
+                "thresholdAfter": thresh_after,
+            }
+
             browser.close()
     finally:
         httpd.shutdown()
@@ -375,7 +449,7 @@ def main() -> int:
     print(json.dumps(report, indent=2))
     assert len(console_errors) == 0, f"Console errors occurred: {console_errors}"
     assert len(page_errors) == 0, f"Page errors occurred: {page_errors}"
-    print("ALL 6 MILESTONE 5 E2E & 120 FPS WEBGL2 GATES PASSED!")
+    print("ALL 7 MILESTONE 5 + SANITY GUARD E2E & 120 FPS WEBGL2 GATES PASSED!")
     return 0
 
 

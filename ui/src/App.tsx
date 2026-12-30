@@ -1888,6 +1888,7 @@ export const App: React.FC = () => {
         rangeEndSec?: number;
         replace?: boolean;
         paramsJson?: string;
+        shrimpVetoOverride?: boolean;
       },
     ) => {
       if (!summary) {
@@ -1925,8 +1926,13 @@ export const App: React.FC = () => {
         done: false,
       });
 
+      const effectiveParams =
+        opts?.shrimpVetoOverride !== undefined
+          ? { ...params, shrimpVetoEnabled: opts.shrimpVetoOverride }
+          : params;
+
       void sonicBackend
-        .runDetectorsAsync(det, activeChannel, scanStart, scanEnd, params, snrDb, {
+        .runDetectorsAsync(det, activeChannel, scanStart, scanEnd, effectiveParams, snrDb, {
           lowHz: opts?.lowHz,
           highHz: opts?.highHz,
           fullFile,
@@ -1939,6 +1945,14 @@ export const App: React.FC = () => {
           setHits((prev) => (shouldReplace ? res.hits : [...prev, ...res.hits]));
           if (res.telemetry) {
             setLastTelemetry(res.telemetry);
+            const sanityWarnings = res.telemetry.sanity_report?.warnings ?? [];
+            for (const w of sanityWarnings) {
+              logDiag(
+                `[Sanity ${w.code}] ${w.title}: ${w.detail}`,
+                w.severity === 'critical' ? 'error' : 'warn',
+                'SanityGuard',
+              );
+            }
           } else if (shouldReplace) {
             setLastTelemetry(null);
           }

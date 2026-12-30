@@ -179,9 +179,44 @@ pub fn encode_tpws_mat_bytes(payload: &TpwsPayload) -> Vec<u8> {
     out
 }
 
+/// Checked encoder for `TpwsPayload` into MATLAB Level-5 `.mat` binary bytes,
+/// guarding against 32-bit MAT-v5 matrix byte-length overflow (> 4 GB per array).
+pub fn try_encode_tpws_mat_bytes(payload: &TpwsPayload) -> StoreResult<Vec<u8>> {
+    let n = payload.mtt.len();
+    let w = payload.msn.iter().map(|v| v.len()).max().unwrap_or(0);
+    let nf = payload
+        .f_khz
+        .len()
+        .max(payload.msp.iter().map(|v| v.len()).max().unwrap_or(0));
+    let max_mat_bytes = (u32::MAX as usize).saturating_sub(128);
+    let check_dim = |name: &str, rows: usize, cols: usize| -> StoreResult<()> {
+        let elems = rows
+            .checked_mul(cols)
+            .and_then(|e| e.checked_mul(8))
+            .ok_or_else(|| {
+                crate::error::StoreError::InvalidRecord(format!(
+                    "TPWS1.mat array '{name}' ({rows} x {cols}) overflows 64-bit byte size"
+                ))
+            })?;
+        if elems > max_mat_bytes {
+            return Err(crate::error::StoreError::InvalidRecord(format!(
+                "TPWS1.mat array '{name}' ({rows} x {cols} = {:.2} GB) exceeds MATLAB Level-5 4 GB matrix limit; split export into smaller time ranges.",
+                elems as f64 / (1024.0 * 1024.0 * 1024.0)
+            )));
+        }
+        Ok(())
+    };
+    check_dim("MTT", n, 2)?;
+    check_dim("MPP", n, 1)?;
+    check_dim("MSN", n, w)?;
+    check_dim("MSP", n, nf)?;
+    check_dim("MSP_noise", payload.noise_msp.len(), nf)?;
+    Ok(encode_tpws_mat_bytes(payload))
+}
+
 /// Write a `TPWS1.mat` file directly to disk.
 pub fn export_tpws_mat(payload: &TpwsPayload, path: &Path) -> StoreResult<usize> {
-    let bytes = encode_tpws_mat_bytes(payload);
+    let bytes = try_encode_tpws_mat_bytes(payload)?;
     std::fs::write(path, &bytes).map_err(|source| crate::error::StoreError::Io {
         path: path.to_path_buf(),
         source,

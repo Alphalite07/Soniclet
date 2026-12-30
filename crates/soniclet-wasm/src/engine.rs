@@ -21,7 +21,8 @@ use soniclet_core::{
 use soniclet_detect::{
     beamform_scan_response, builtin_matched_template_pairs, chinese_whispers_cluster_clicks,
     classify_clicks_matched_template, classify_clicks_pamguard, classify_encounter,
-    compute_detection_microscope, compute_detector_telemetry_curves, compute_reef_snap_ecology,
+    compute_detection_microscope, compute_detector_sanity_report, compute_detector_telemetry_curves,
+    compute_reef_snap_ecology,
     denoise_spectrogram_4stage, detect_and_mask_impulses, estimate_multipath_range,
     estimate_sperm_whale_ipi, estimate_tdoa_bearing, extract_rocca_50_features,
     generate_blue_whale_bcall_template, generate_fish_chorus_template,
@@ -30,7 +31,8 @@ use soniclet_detect::{
     run_fin_whale_index, run_fish_chorus_detector, run_gpl_detector,
     run_mht_click_train_detector, run_nonlinear_detector, run_right_whale_upsweep_detector,
     run_ship_detector, run_spice_batch_detector, run_spice_click_detector, run_template_match,
-    run_vad_segmenter, run_whistle_and_moan, solve_tma_bearings, train_rocca_rf, AirgunConfig,
+    run_vad_segmenter, run_whistle_and_moan, solve_tma_bearings, time_overlaps_veto_intervals,
+    train_rocca_rf, AirgunConfig,
     BledConfig, ClassifiedClick, DetectionEvent, DetectorTelemetryBundle, FinWhaleConfig,
     FinWhaleIndexResult, FishChorusConfig, FishChorusResult, GplConfig, Localization2D,
     MhtClickTrainConfig, NlpConfig, PamGuardClickPreset, ReefSnapEcology, RoccaFeatures,
@@ -2595,6 +2597,32 @@ impl SonicletEngine {
                 compute_ms
             )
         };
+        let requested_dbpp = job
+            .params_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .and_then(|v| v.get("threshold_mode").and_then(|x| x.as_str()).map(|x| x.to_ascii_lowercase()))
+            .map(|m| m == "db_pp" || m == "dbpp")
+            .unwrap_or(false);
+        let mut telemetry = job.merged_telemetry;
+        if let Some(ref mut tele) = telemetry {
+            let scanned_dur = (scanned_end_sec - job.scan_start).max(1e-3);
+            let clip_ref = tele.clipping_report.as_ref();
+            tele.sanity_report = Some(compute_detector_sanity_report(
+                &job.method,
+                scanned_dur,
+                job.total_detections_found,
+                &job.merged_dets,
+                &job.density_histogram,
+                job.file_duration_sec,
+                job.total_vetoed,
+                job.shrimp_veto,
+                requested_dbpp,
+                &self.calibration,
+                clip_ref,
+            ));
+        }
+
         DetectorRunResponse {
             detections: job.merged_dets,
             classified_clicks: job.merged_clicks,
@@ -2617,7 +2645,7 @@ impl SonicletEngine {
             density_histogram: job.density_histogram,
             total_detections_found: job.total_detections_found,
             downsampled_for_display: job.downsampled_for_display,
-            telemetry: job.merged_telemetry,
+            telemetry,
         }
     }
 
@@ -3034,11 +3062,35 @@ impl SonicletEngine {
             1.5,
             true,
         )?;
+        let m_pre = method.trim().to_ascii_lowercase();
+        let is_click_detector_mode = matches!(
+            m_pre.as_str(),
+            "spice"
+                | "spice_batch"
+                | "spice_click"
+                | "click"
+                | "click_classifier"
+                | "pamguard_click"
+                | "beaked"
+                | "nbhf"
+                | "click_template"
+                | "cti"
+                | "click_train"
+                | "chinese_whispers"
+                | "cw_cluster"
+        );
         let mut vetoed_shrimp_count: usize = 0;
+        let mut shrimp_veto_intervals: Vec<(f64, f64)> = Vec::new();
         if shrimp_veto && samples.len() >= 64 {
             let veto_info = detect_and_mask_impulses(&samples, sr, &VetoConfig::default());
             vetoed_shrimp_count = veto_info.impulses_blanked;
-            samples = veto_info.cleaned_samples;
+            shrimp_veto_intervals = veto_info.blanked_intervals_sec;
+            // For STFT/tonal/cepstral detectors, waveform blanking removes broadband click smears.
+            // For click detectors, keep raw samples intact so local adaptive noise floors never
+            // depress, then monotonically filter detections by `shrimp_veto_intervals`.
+            if !is_click_detector_mode {
+                samples = veto_info.cleaned_samples;
+            }
         }
         if denoise_enabled && samples.len() >= 128 {
             let dcfg = DenoiseConfig {
@@ -3247,8 +3299,13 @@ impl SonicletEngine {
                     guided_windows,
                     ..SpiceBatchConfig::default()
                 };
-                let bout = run_spice_batch_detector(&samples, sr, &self.calibration, repr, &scfg)
+                let mut bout = run_spice_batch_detector(&samples, sr, &self.calibration, repr, &scfg)
                     .map_err(|e| format!("SPICE v1.0 batch detector failed: {e}"))?;
+                if !shrimp_veto_intervals.is_empty() {
+                    bout.clicks.retain(|c| {
+                        !time_overlaps_veto_intervals(c.peak_time_sec, &shrimp_veto_intervals, 0.0005)
+                    });
+                }
 
                 // Cache full TPWS1.mat payload (`MTT/MPP/MSN/MSP/f`) for 1-click MATLAB/DetEdit export
                 let tpws = TpwsPayload {
@@ -3348,7 +3405,7 @@ impl SonicletEngine {
                     } else {
                         PamGuardClickPreset::Delphinid
                     };
-                    let clicks = run_spice_click_detector(
+                    let mut clicks = run_spice_click_detector(
                         &samples,
                         sr,
                         &SpiceClickConfig {
@@ -3360,6 +3417,11 @@ impl SonicletEngine {
                         },
                     )
                     .map_err(|e| format!("Click classifier failed: {e}"))?;
+                    if !shrimp_veto_intervals.is_empty() {
+                        clicks.retain(|c| {
+                            !time_overlaps_veto_intervals(c.peak_time_sec, &shrimp_veto_intervals, 0.0005)
+                        });
+                    }
                     classified_clicks = classify_clicks_pamguard(&samples, sr, &clicks, preset);
                     let n_trains = identify_click_trains(&mut classified_clicks, 250.0, 0.35, 3);
                     let n_clusters = if classified_clicks.len() <= 400 {
@@ -3419,7 +3481,7 @@ impl SonicletEngine {
                     "Ultrasonic click band exceeds file Nyquist frequency; no valid results found."
                         .to_string()
                 } else {
-                    let clicks = run_spice_click_detector(
+                    let mut clicks = run_spice_click_detector(
                         &samples,
                         sr,
                         &SpiceClickConfig {
@@ -3430,6 +3492,11 @@ impl SonicletEngine {
                         },
                     )
                     .map_err(|e| format!("Template click search failed: {e}"))?;
+                    if !shrimp_veto_intervals.is_empty() {
+                        clicks.retain(|c| {
+                            !time_overlaps_veto_intervals(c.peak_time_sec, &shrimp_veto_intervals, 0.0005)
+                        });
+                    }
                     classified_clicks = classify_clicks_pamguard(
                         &samples,
                         sr,
@@ -3443,6 +3510,10 @@ impl SonicletEngine {
                                 .snr_db
                                 .total_cmp(&b.click.event.snr_db)
                         }) {
+                            if best.click.event.snr_db < 8.0 {
+                                "Matched-Template Click Classifier: 0 salient template clicks (>= 8 dB SNR) found"
+                                    .into()
+                            } else {
                             let tpl: Vec<f64> =
                                 best.waveform_snippet.iter().map(|&v| v as f64).collect();
                             let min_corr = (snr_db / 12.0).clamp(0.55, 0.78);
@@ -3482,6 +3553,7 @@ impl SonicletEngine {
                                 "Matched-Template Click Classifier: 0 repeated template matches found"
                                     .into()
                             }
+                            }
                         } else {
                             "Matched-Template Click Classifier: 0 candidate clicks found".into()
                         }
@@ -3495,7 +3567,7 @@ impl SonicletEngine {
                     "Ultrasonic click band exceeds file Nyquist frequency; no valid results found."
                         .to_string()
                 } else {
-                    let clicks = run_spice_click_detector(
+                    let mut clicks = run_spice_click_detector(
                         &samples,
                         sr,
                         &SpiceClickConfig {
@@ -3506,6 +3578,11 @@ impl SonicletEngine {
                         },
                     )
                     .map_err(|e| format!("CTI click search failed: {e}"))?;
+                    if !shrimp_veto_intervals.is_empty() {
+                        clicks.retain(|c| {
+                            !time_overlaps_veto_intervals(c.peak_time_sec, &shrimp_veto_intervals, 0.0005)
+                        });
+                    }
                     classified_clicks = classify_clicks_pamguard(
                         &samples,
                         sr,
@@ -3561,7 +3638,7 @@ impl SonicletEngine {
                     "Ultrasonic click band exceeds file Nyquist frequency; no valid results found."
                         .to_string()
                 } else {
-                    let clicks = run_spice_click_detector(
+                    let mut clicks = run_spice_click_detector(
                         &samples,
                         sr,
                         &SpiceClickConfig {
@@ -3572,6 +3649,11 @@ impl SonicletEngine {
                         },
                     )
                     .map_err(|e| format!("CW click search failed: {e}"))?;
+                    if !shrimp_veto_intervals.is_empty() {
+                        clicks.retain(|c| {
+                            !time_overlaps_veto_intervals(c.peak_time_sec, &shrimp_veto_intervals, 0.0005)
+                        });
+                    }
                     classified_clicks = classify_clicks_pamguard(
                         &samples,
                         sr,
@@ -4158,38 +4240,59 @@ impl SonicletEngine {
                     let tpl_bins = (k_hi - k_lo + 1).max(1);
                     let tpl_cols = (spec.ntime / 8).clamp(3, 24).min(spec.ntime);
                     if spec.ntime >= tpl_cols && tpl_bins > 0 {
+                        // Compute per-frequency median background floor so pure stationary noise
+                        // never self-correlates to 1.000 against an auto-extracted noise patch!
+                        let mut bg_db = vec![-120.0_f64; tpl_bins];
+                        let mut col_tmp = Vec::with_capacity(spec.ntime);
+                        for b in 0..tpl_bins {
+                            col_tmp.clear();
+                            for t in 0..spec.ntime {
+                                col_tmp.push(spec.psd_db_f32[t * spec.nfreq + k_lo + b] as f64);
+                            }
+                            col_tmp.sort_by(|a, c| a.total_cmp(c));
+                            bg_db[b] = col_tmp[col_tmp.len() / 2];
+                        }
                         let mut best_c0 = 0usize;
-                        let mut best_e = f64::NEG_INFINITY;
+                        let mut best_excess = f64::NEG_INFINITY;
+                        let mut best_peak_snr = 0.0_f64;
                         for c0 in 0..=(spec.ntime - tpl_cols) {
-                            let mut e = 0.0;
+                            let mut ex = 0.0;
+                            let mut pk = 0.0_f64;
                             for c in 0..tpl_cols {
                                 let base = (c0 + c) * spec.nfreq + k_lo;
                                 for b in 0..tpl_bins {
-                                    e += spec.psd_db_f32[base + b] as f64;
+                                    let d = (spec.psd_db_f32[base + b] as f64 - bg_db[b]).max(0.0);
+                                    ex += d;
+                                    if d > pk {
+                                        pk = d;
+                                    }
                                 }
                             }
-                            if e > best_e {
-                                best_e = e;
+                            if ex > best_excess {
+                                best_excess = ex;
+                                best_peak_snr = pk;
                                 best_c0 = c0;
                             }
                         }
-                        let mut tpl = Vec::with_capacity(tpl_cols * tpl_bins);
-                        for c in 0..tpl_cols {
-                            let base = (best_c0 + c) * spec.nfreq + k_lo;
-                            tpl.extend_from_slice(&spec.psd_db_f32[base..base + tpl_bins]);
+                        if best_peak_snr >= 6.0 {
+                            let mut tpl = Vec::with_capacity(tpl_cols * tpl_bins);
+                            for c in 0..tpl_cols {
+                                let base = (best_c0 + c) * spec.nfreq + k_lo;
+                                tpl.extend_from_slice(&spec.psd_db_f32[base..base + tpl_bins]);
+                            }
+                            detections = run_template_match(
+                                &spec,
+                                k_lo,
+                                tpl_cols,
+                                tpl_bins,
+                                &tpl,
+                                &TemplateMatchConfig {
+                                    min_score,
+                                    min_separation_sec: 0.25,
+                                    label: "XCorr_Template".into(),
+                                },
+                            );
                         }
-                        detections = run_template_match(
-                            &spec,
-                            k_lo,
-                            tpl_cols,
-                            tpl_bins,
-                            &tpl,
-                            &TemplateMatchConfig {
-                                min_score,
-                                min_separation_sec: 0.25,
-                                label: "XCorr_Template".into(),
-                            },
-                        );
                     }
                 }
                 format!(
@@ -4396,6 +4499,21 @@ impl SonicletEngine {
             repr,
         );
         telemetry.accepted_contours = accepted_contours;
+        let requested_dbpp = matches!(p_str("threshold_mode"), Some("db_pp") | Some("dbpp"));
+        let clip_ref = telemetry.clipping_report.as_ref();
+        telemetry.sanity_report = Some(compute_detector_sanity_report(
+            method,
+            dur_sec,
+            total_detections_found,
+            &detections,
+            &density_histogram,
+            file_duration_sec,
+            vetoed_shrimp_count,
+            shrimp_veto,
+            requested_dbpp,
+            &self.calibration,
+            clip_ref,
+        ));
 
         Ok((
             DetectorRunResponse {

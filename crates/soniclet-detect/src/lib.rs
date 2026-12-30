@@ -66,14 +66,14 @@ pub use spice::{
     SpiceThresholdMode,
 };
 pub use telemetry::{
-    compute_detection_microscope, compute_detector_telemetry_curves, DetectionMicroscopeBundle,
-    DetectorTelemetryBundle, PhysicsMetricEntry, TrackedContourOverlay, VetoReason,
-    VetoedCandidate,
+    compute_detection_microscope, compute_detector_sanity_report, compute_detector_telemetry_curves,
+    DetectionMicroscopeBundle, DetectorSanityReport, DetectorTelemetryBundle, PhysicsMetricEntry,
+    SanitySeverity, SanityWarning, TrackedContourOverlay, VetoReason, VetoedCandidate,
 };
 pub use types::DetectionEvent;
 pub use vad::{run_vad_segmenter, VadConfig};
 pub use veto::{
-    compute_reef_snap_ecology, detect_and_mask_impulses, reef_ecology_to_csv, ReefSnapEcology,
-    VetoConfig, VetoResult,
+    compute_reef_snap_ecology, detect_and_mask_impulses, reef_ecology_to_csv,
+    time_overlaps_veto_intervals, ReefSnapEcology, VetoConfig, VetoResult,
 };
 pub use xcorr::{run_template_match, TemplateMatchConfig};

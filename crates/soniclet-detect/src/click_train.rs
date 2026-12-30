@@ -79,9 +79,18 @@ struct OpenTrain {
     cost_sum: f64,
 }
 
+use std::sync::Arc;
+
+#[derive(Clone)]
+struct FinishedNode {
+    train: OpenTrain,
+    prev: Option<Arc<FinishedNode>>,
+}
+
 #[derive(Clone)]
 struct BeamHypothesis {
     trains: Vec<OpenTrain>,
+    finished_head: Option<Arc<FinishedNode>>,
     total_cost: f64,
 }
 
@@ -284,20 +293,53 @@ pub fn run_mht_click_train_detector(
         .map(|c| normalize_spec(&c.spectrum_db))
         .collect();
 
-    // Stage 2: Beam-Search Multi-Hypothesis Tracking (MHT)
+    // Stage 2: Beam-Search Multi-Hypothesis Tracking (MHT) with O(1) expired-train retirement
     let k_beam = cfg.max_hypotheses.clamp(1, 24);
     let new_train_penalty = cfg.chi2_gate * 0.75;
+    let max_gap_ms = cfg.max_ici_ms * (cfg.max_missed_clicks.max(1) + 1) as f64;
+    const MAX_ACTIVE_TRAINS: usize = 24;
     let mut beam = vec![BeamHypothesis {
         trains: Vec::new(),
+        finished_head: None,
         total_cost: 0.0,
     }];
 
     for &idx in &eligible {
         let c = &clicks[idx];
+        let c_t = c.click.peak_time_sec;
         let c_spec = &norm_specs[idx];
         let mut next_beam: Vec<BeamHypothesis> = Vec::new();
 
-        for hyp in &beam {
+        for hyp in &mut beam {
+            // Retire expired trains into O(1)-cloned persistent list before branching -> strict O(N)!
+            let mut active = Vec::with_capacity(hyp.trains.len());
+            for tr in hyp.trains.drain(..) {
+                let dt_ms = (c_t - tr.last_time_sec) * 1000.0;
+                if dt_ms > max_gap_ms {
+                    if tr.click_indices.len() >= cfg.min_train_clicks {
+                        hyp.finished_head = Some(Arc::new(FinishedNode {
+                            train: tr,
+                            prev: hyp.finished_head.clone(),
+                        }));
+                    }
+                } else {
+                    active.push(tr);
+                }
+            }
+            if active.len() > MAX_ACTIVE_TRAINS {
+                // Keep the most recently updated trains active and retire the oldest
+                active.sort_by(|a, b| b.last_time_sec.total_cmp(&a.last_time_sec));
+                for tr in active.drain(MAX_ACTIVE_TRAINS..) {
+                    if tr.click_indices.len() >= cfg.min_train_clicks {
+                        hyp.finished_head = Some(Arc::new(FinishedNode {
+                            train: tr,
+                            prev: hyp.finished_head.clone(),
+                        }));
+                    }
+                }
+            }
+            hyp.trains = active;
+
             // Find top-2 compatible open trains in this hypothesis
             let mut candidates: Vec<(usize, f64, f64)> = Vec::new();
             for (ti, tr) in hyp.trains.iter().enumerate() {
@@ -376,10 +418,20 @@ pub fn run_mht_click_train_detector(
         }
     };
 
+    // Collect both retired finished trains and remaining active trains in chronological order
+    let mut all_trains: Vec<OpenTrain> = Vec::new();
+    let mut cur = best_hyp.finished_head;
+    while let Some(node) = cur {
+        all_trains.push(node.train.clone());
+        cur = node.prev.clone();
+    }
+    all_trains.reverse();
+    all_trains.extend(best_hyp.trains);
+
     // Convert surviving trains with >= min_train_clicks into compact numbered summaries
     let mut trains: Vec<ClickTrainSummary> = Vec::new();
     let mut compact_id = 1usize;
-    for tr in best_hyp.trains {
+    for tr in all_trains {
         if tr.click_indices.len() < cfg.min_train_clicks {
             continue;
         }

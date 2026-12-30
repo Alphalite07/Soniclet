@@ -475,21 +475,44 @@ impl FlowGraph {
                 FlowNodeKind::BandpassFilter { low_hz, high_hz, order } => {
                     let (sig, sr) = get_audio();
                     let nyq = sr * 0.5;
-                    let hi = high_hz.min(nyq * 0.96);
-                    let lo = low_hz.clamp(1.0, hi * 0.85);
-                    let sos = design_butterworth_sos(
-                        FilterBand::Bandpass { low_hz: lo, high_hz: hi },
-                        sr,
-                        (*order).clamp(2, 8),
-                    )
-                    .map_err(|e| AiError::InvalidInput(e.to_string()))?;
-                    let filt = sosfiltfilt(&sos, &sig);
-                    let len = filt.len();
-                    audio_out.insert(nid, (filt, sr));
-                    (len, format!("SOS BP {:.0}-{:.0} Hz", lo, hi))
+                    if *low_hz >= nyq * 0.96 {
+                        let len = sig.len();
+                        audio_out.insert(nid, (sig, sr));
+                        (
+                            len,
+                            format!(
+                                "Warning: Band low {:.0} Hz >= Nyquist {:.0} Hz (bypassed)",
+                                low_hz, nyq
+                            ),
+                        )
+                    } else {
+                        let hi = high_hz.min(nyq * 0.96);
+                        let lo = low_hz.clamp(1.0, hi * 0.85);
+                        let sos = design_butterworth_sos(
+                            FilterBand::Bandpass { low_hz: lo, high_hz: hi },
+                            sr,
+                            (*order).clamp(2, 8),
+                        )
+                        .map_err(|e| AiError::InvalidInput(e.to_string()))?;
+                        let filt = sosfiltfilt(&sos, &sig);
+                        let len = filt.len();
+                        audio_out.insert(nid, (filt, sr));
+                        (len, format!("SOS BP {:.0}-{:.0} Hz", lo, hi))
+                    }
                 }
                 FlowNodeKind::Spectrogram { nfft, overlap_pct } => {
                     let (sig, sr) = get_audio();
+                    let peak_abs = sig
+                        .iter()
+                        .copied()
+                        .filter(|v| v.is_finite())
+                        .map(f64::abs)
+                        .fold(0.0_f64, f64::max);
+                    let repr = if peak_abs <= 2.0 {
+                        SampleRepresentation::NormalizedFullScale
+                    } else {
+                        SampleRepresentation::RawAdcCounts { bits_per_sample: 16 }
+                    };
                     let sp = compute_spectrogram(
                         &sig,
                         sr,
@@ -501,7 +524,7 @@ impl FlowGraph {
                             window_len: None,
                         },
                         &CalibrationMode::Uncalibrated,
-                        SampleRepresentation::RawAdcCounts { bits_per_sample: 16 },
+                        repr,
                     )
                     .map_err(|e| AiError::InvalidInput(e.to_string()))?;
                     let cols = sp.ntime;
@@ -549,22 +572,36 @@ impl FlowGraph {
                 }
                 FlowNodeKind::SpiceClick { low_hz, high_hz, mad_mult } => {
                     let (sig, sr) = get_audio();
-                    let clicks = run_spice_click_detector(
-                        &sig,
-                        sr,
-                        &SpiceClickConfig {
-                            low_freq_hz: *low_hz,
-                            high_freq_hz: *high_hz,
-                            tkeo_mad_multiplier: *mad_mult,
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(|e| AiError::InvalidInput(e.to_string()))?;
-                    let n = clicks.len();
-                    events_out.insert(nid, clicks.iter().map(|c| c.event.clone()).collect());
-                    raw_clicks_out.insert(nid, clicks);
-                    audio_out.insert(nid, (sig, sr));
-                    (n, format!("{} clicks", n))
+                    let nyq = sr * 0.5;
+                    if *low_hz >= nyq * 0.98 {
+                        events_out.insert(nid, Vec::new());
+                        raw_clicks_out.insert(nid, Vec::new());
+                        audio_out.insert(nid, (sig, sr));
+                        (
+                            0,
+                            format!(
+                                "Band {:.0} Hz exceeds Nyquist {:.0} Hz (0 clicks)",
+                                low_hz, nyq
+                            ),
+                        )
+                    } else {
+                        let clicks = run_spice_click_detector(
+                            &sig,
+                            sr,
+                            &SpiceClickConfig {
+                                low_freq_hz: *low_hz,
+                                high_freq_hz: *high_hz,
+                                tkeo_mad_multiplier: *mad_mult,
+                                ..Default::default()
+                            },
+                        )
+                        .map_err(|e| AiError::InvalidInput(e.to_string()))?;
+                        let n = clicks.len();
+                        events_out.insert(nid, clicks.iter().map(|c| c.event.clone()).collect());
+                        raw_clicks_out.insert(nid, clicks);
+                        audio_out.insert(nid, (sig, sr));
+                        (n, format!("{} clicks", n))
+                    }
                 }
                 FlowNodeKind::PamGuardClickClassifier { preset, run_cti } => {
                     let (sig, sr) = get_audio();

@@ -658,6 +658,29 @@ export interface ClippingReport {
   peak_abs: number;
 }
 
+export type SanitySeverity = 'info' | 'warn' | 'critical';
+
+export interface SanityWarning {
+  code: string;
+  severity: SanitySeverity;
+  title: string;
+  detail: string;
+  suggested_action: string;
+  action_param?: string | null;
+}
+
+export interface DetectorSanityReport {
+  detections_per_sec: number;
+  peak_rate_per_sec: number;
+  lockout_saturation_pct: number;
+  clipping_pct: number;
+  is_calibrated: boolean;
+  median_snr_db: number;
+  p10_snr_db: number;
+  veto_rate_pct: number;
+  warnings: SanityWarning[];
+}
+
 export interface DetectorTelemetryBundle {
   method: string;
   stat_unit: string;
@@ -670,6 +693,7 @@ export interface DetectorTelemetryBundle {
   vetoed_candidates: VetoedCandidate[];
   nyquist_warnings: string[];
   clipping_report?: ClippingReport | null;
+  sanity_report?: DetectorSanityReport | null;
 }
 
 export interface AuClickMetrics {

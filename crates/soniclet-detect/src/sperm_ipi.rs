@@ -65,7 +65,15 @@ pub fn estimate_sperm_whale_ipi(clicks: &[Vec<f64>], sr: f64) -> Option<SpermIpi
     if clicks.is_empty() || !sr.is_finite() || sr < 4_000.0 {
         return None;
     }
-    let valid_clicks: Vec<&Vec<f64>> = clicks.iter().filter(|c| c.len() >= 16).collect();
+    let valid_clicks: Vec<Vec<f64>> = clicks
+        .iter()
+        .filter(|c| c.len() >= 16)
+        .map(|c| {
+            c.iter()
+                .map(|&v| if v.is_finite() { v } else { 0.0 })
+                .collect()
+        })
+        .collect();
     if valid_clicks.len() < 3 {
         return None;
     }
@@ -76,7 +84,7 @@ pub fn estimate_sperm_whale_ipi(clicks: &[Vec<f64>], sr: f64) -> Option<SpermIpi
         let mean = clk.iter().sum::<f64>() / clk.len() as f64;
         let mut peak = 0.0_f64;
         let mut sq = 0.0_f64;
-        for &v in *clk {
+        for &v in clk {
             let dv = v - mean;
             peak = peak.max(dv.abs());
             sq += dv * dv;

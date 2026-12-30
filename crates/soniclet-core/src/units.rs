@@ -207,6 +207,13 @@ impl TransferFunction {
             }
             if let (Ok(f), Ok(db)) = (tokens[0].parse::<f64>(), tokens[1].parse::<f64>()) {
                 if f.is_finite() && db.is_finite() {
+                    if f < 0.0 {
+                        return Err(SonicError::Calibration(format!(
+                            "Negative frequency ({} Hz) at line {} in transfer function",
+                            f,
+                            line_idx + 1
+                        )));
+                    }
                     pairs.push((f, db));
                 }
             } else if line_idx > 2 {

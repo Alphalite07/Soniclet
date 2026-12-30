@@ -54,6 +54,43 @@ pub struct TrackedContourOverlay {
     pub bearing_err_deg: Option<f64>,
 }
 
+/// Severity level for a runtime detector sanity or saturation warning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SanitySeverity {
+    Info,
+    Warn,
+    Critical,
+}
+
+/// Structured runtime warning surfaced in Workspace, Glass-Box, and CLI JSON when a detector
+/// saturates, encounters severe clipping, runs uncalibrated dBpp, or is shrimp-dominated.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SanityWarning {
+    pub code: String,
+    pub severity: SanitySeverity,
+    pub title: String,
+    pub detail: String,
+    pub suggested_action: String,
+    #[serde(default)]
+    pub action_param: Option<String>,
+}
+
+/// Runtime Saturation & Scientific Sanity Guard report computed from real Rust detector outputs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DetectorSanityReport {
+    pub detections_per_sec: f64,
+    pub peak_rate_per_sec: f64,
+    pub lockout_saturation_pct: f64,
+    pub clipping_pct: f64,
+    pub is_calibrated: bool,
+    pub median_snr_db: f64,
+    pub p10_snr_db: f64,
+    pub veto_rate_pct: f64,
+    #[serde(default)]
+    pub warnings: Vec<SanityWarning>,
+}
+
 /// Real-Rust detector decision telemetry bundle powering the Synchronized 4-Track Glass-Box View.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DetectorTelemetryBundle {
@@ -77,6 +114,8 @@ pub struct DetectorTelemetryBundle {
     pub nyquist_warnings: Vec<String>,
     #[serde(default)]
     pub clipping_report: Option<ClippingReport>,
+    #[serde(default)]
+    pub sanity_report: Option<DetectorSanityReport>,
 }
 
 /// Single quantitative physics check row inside the Detection Microscope scorecard.
@@ -237,6 +276,7 @@ pub fn compute_detector_telemetry_curves(
             vetoed_candidates: Vec::new(),
             nyquist_warnings,
             clipping_report,
+            sanity_report: None,
         };
     }
 
@@ -367,6 +407,179 @@ pub fn compute_detector_telemetry_curves(
         vetoed_candidates: Vec::new(),
         nyquist_warnings,
         clipping_report,
+        sanity_report: None,
+    }
+}
+
+/// Compute real-time Detector Sanity & Saturation Guard metrics and structured actionable warnings.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_detector_sanity_report(
+    method: &str,
+    scanned_duration_sec: f64,
+    total_detections: usize,
+    detections_sample: &[crate::types::DetectionEvent],
+    density_histogram: &[u32],
+    file_duration_sec: f64,
+    vetoed_shrimp_count: usize,
+    shrimp_veto_enabled: bool,
+    requested_dbpp_mode: bool,
+    calibration: &CalibrationMode,
+    clipping_report: Option<&ClippingReport>,
+) -> DetectorSanityReport {
+    let dur = scanned_duration_sec.max(1e-3);
+    let detections_per_sec = total_detections as f64 / dur;
+
+    let m = method.trim().to_ascii_lowercase();
+    let is_click_detector = matches!(
+        m.as_str(),
+        "spice"
+            | "spice_batch"
+            | "spice_click"
+            | "click"
+            | "click_classifier"
+            | "pamguard_click"
+            | "beaked"
+            | "nbhf"
+            | "click_template"
+            | "cti"
+            | "click_train"
+            | "chinese_whispers"
+            | "cw_cluster"
+            | "sperm_ipi"
+            | "sperm"
+    );
+
+    // Peak rate per second estimated from density histogram bins
+    let bin_dur = if !density_histogram.is_empty() && file_duration_sec > 0.0 {
+        (file_duration_sec / density_histogram.len() as f64).max(1e-3)
+    } else {
+        dur
+    };
+    let peak_bin = density_histogram.iter().copied().max().unwrap_or(0) as f64;
+    let peak_rate_per_sec = (peak_bin / bin_dur).max(detections_per_sec);
+
+    let nominal_ceiling_hz = if is_click_detector { 200.0 } else { 10.0 };
+    let lockout_saturation_pct = ((detections_per_sec / nominal_ceiling_hz) * 100.0).clamp(0.0, 100.0);
+
+    let clipping_pct = clipping_report
+        .map(|c| (c.clipped_fraction * 100.0).clamp(0.0, 100.0))
+        .unwrap_or(0.0);
+    let is_calibrated = !matches!(calibration, CalibrationMode::Uncalibrated);
+
+    let mut snrs: Vec<f64> = detections_sample
+        .iter()
+        .map(|d| d.snr_db)
+        .filter(|v| v.is_finite())
+        .collect();
+    snrs.sort_by(|a, b| a.total_cmp(b));
+    let (median_snr_db, p10_snr_db) = if snrs.is_empty() {
+        (0.0, 0.0)
+    } else {
+        let med = snrs[snrs.len() / 2];
+        let p10 = snrs[snrs.len() / 10];
+        (med, p10)
+    };
+
+    let denom_veto = (total_detections + vetoed_shrimp_count).max(1) as f64;
+    let veto_rate_pct = if vetoed_shrimp_count > 0 {
+        ((vetoed_shrimp_count as f64 / denom_veto) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+
+    let mut warnings = Vec::new();
+
+    if (is_click_detector && (lockout_saturation_pct >= 40.0 || detections_per_sec >= 50.0))
+        || (!is_click_detector && m != "reef_snap" && detections_per_sec >= 5.0)
+    {
+        let (action, param) = if is_click_detector && !shrimp_veto_enabled {
+            (
+                "Enable Snapping-Shrimp Veto".to_string(),
+                Some("enable_shrimp_veto".to_string()),
+            )
+        } else {
+            (
+                "Raise Threshold +4 dB".to_string(),
+                Some("raise_threshold_4db".to_string()),
+            )
+        };
+        warnings.push(SanityWarning {
+            code: "SATURATION_LOCKOUT".into(),
+            severity: SanitySeverity::Critical,
+            title: format!(
+                "Detector Saturation Guard ({:.1} det/s, {:.0}% lockout)",
+                detections_per_sec, lockout_saturation_pct
+            ),
+            detail: format!(
+                "{} produced {} detections over {:.1} s ({:.1} det/s, peak {:.1} det/s). This usually indicates coastal snapping-shrimp clutter, broadband vessel cavitation, or too low a threshold.",
+                method, total_detections, dur, detections_per_sec, peak_rate_per_sec
+            ),
+            suggested_action: action,
+            action_param: param,
+        });
+    }
+
+    if is_click_detector && veto_rate_pct >= 25.0 {
+        warnings.push(SanityWarning {
+            code: "SHRIMP_DOMINATED".into(),
+            severity: SanitySeverity::Warn,
+            title: format!(
+                "Coastal Snapping-Shrimp Dominated ({:.0}% impulses vetoed)",
+                veto_rate_pct
+            ),
+            detail: format!(
+                "{} broadband cavitation impulses were masked ({:.1}/s). Inspect Click QA (DetEdit) or use MHT Click Train tracking to isolate regular odontocete trains.",
+                vetoed_shrimp_count,
+                vetoed_shrimp_count as f64 / dur
+            ),
+            suggested_action: "Raise Threshold +4 dB".into(),
+            action_param: Some("raise_threshold_4db".into()),
+        });
+    }
+
+    if requested_dbpp_mode && !is_calibrated {
+        warnings.push(SanityWarning {
+            code: "UNCALIBRATED_DBPP".into(),
+            severity: SanitySeverity::Warn,
+            title: "Absolute dBpp Requested Without Hydrophone Calibration".into(),
+            detail: "No .tf transfer function or ISO 18405 sensitivity chain is loaded; SPICE automatically switched to safe Relative SNR mode.".into(),
+            suggested_action: "Switch to Relative SNR Mode".into(),
+            action_param: Some("switch_snr_mode".into()),
+        });
+    }
+
+    if clipping_pct >= 0.5 {
+        warnings.push(SanityWarning {
+            code: "CLIPPING_HIGH".into(),
+            severity: SanitySeverity::Warn,
+            title: format!("ADC Clipping Detected ({:.2}% samples saturated)", clipping_pct),
+            detail: "Clipped peaks distort broadband spectra and click waveforms; dBpp received levels will be underestimated.".into(),
+            suggested_action: "Enable Clipping Rejection".into(),
+            action_param: None,
+        });
+    }
+
+    if total_detections >= 20 && p10_snr_db < 3.0 {
+        warnings.push(SanityWarning {
+            code: "LOW_SNR_MARGIN".into(),
+            severity: SanitySeverity::Info,
+            title: format!("Low 10th-Percentile SNR Margin ({:.1} dB)", p10_snr_db),
+            detail: "Bottom 10% of detections sit close to the background noise floor; raising the threshold by +2 to +4 dB improves precision.".into(),
+            suggested_action: "Raise Threshold +4 dB".into(),
+            action_param: Some("raise_threshold_4db".into()),
+        });
+    }
+
+    DetectorSanityReport {
+        detections_per_sec,
+        peak_rate_per_sec,
+        lockout_saturation_pct,
+        clipping_pct,
+        is_calibrated,
+        median_snr_db,
+        p10_snr_db,
+        veto_rate_pct,
+        warnings,
     }
 }
 

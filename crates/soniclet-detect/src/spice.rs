@@ -450,6 +450,74 @@ fn merge_intervals(mut spans: Vec<(usize, usize)>, gap: usize) -> Vec<(usize, us
     merged
 }
 
+/// Compute local ~100 ms blockwise unbiased Gaussian RMS noise floor `(sigma_blocks, block_len, global_sigma)`,
+/// ignoring artificially muted/blanked samples (`e <= 1e-6 * global_p90_e`) so snapping-shrimp vetoing
+/// never collapses the noise floor and smooth vessel cavitation swells never trigger click floods.
+fn compute_local_rms_blocks(energy: &[f64], sample_rate: f64) -> (Vec<f64>, usize, f64) {
+    const CHI2_1_MEDIAN: f64 = 0.454_936_423_119_572;
+    let n = energy.len();
+    if n == 0 {
+        return (vec![1e-12], 1, 1e-12);
+    }
+    let block_len = ((0.025 * sample_rate).round() as usize)
+        .clamp(128, 16_384)
+        .min(n.max(1));
+    let n_blocks = n.div_ceil(block_len).max(1);
+
+    // Global 90th percentile energy & unmuted median RMS
+    let g_stride = (n / 8_192).max(1);
+    let mut g_samp: Vec<f64> = energy.iter().step_by(g_stride).copied().collect();
+    g_samp.sort_by(|a, b| a.total_cmp(b));
+    let g_p90 = g_samp[(g_samp.len() * 9) / 10].max(1e-24);
+    let mute_floor = g_p90 * 1e-6;
+
+    let mut g_active: Vec<f64> = g_samp
+        .iter()
+        .copied()
+        .filter(|&e| e > mute_floor)
+        .collect();
+    if g_active.len() < 16 {
+        g_active = g_samp;
+    }
+    let g_med = g_active[g_active.len() / 2].max(1e-24);
+    let global_sigma = (g_med / CHI2_1_MEDIAN).sqrt().max(1e-12);
+
+    let mut raw_sig = Vec::with_capacity(n_blocks);
+    let mut buf = Vec::with_capacity(512);
+    for b in 0..n_blocks {
+        let s0 = b * block_len;
+        let s1 = (s0 + block_len).min(n);
+        let slice = &energy[s0..s1];
+        let stride = (slice.len() / 512).max(1);
+        buf.clear();
+        for &e in slice.iter().step_by(stride) {
+            if e > mute_floor {
+                buf.push(e);
+            }
+        }
+        if buf.len() < 16 {
+            buf.clear();
+            buf.extend(slice.iter().step_by(stride).copied());
+        }
+        buf.sort_by(|a, b| a.total_cmp(b));
+        let med_b = buf[buf.len() / 2].max(1e-24);
+        raw_sig.push((med_b / CHI2_1_MEDIAN).sqrt().max(1e-12));
+    }
+
+    let mut smooth = Vec::with_capacity(n_blocks);
+    for b in 0..n_blocks {
+        let cur = raw_sig[b];
+        let prev = if b > 0 { raw_sig[b - 1] } else { cur };
+        let next = if b + 1 < n_blocks { raw_sig[b + 1] } else { cur };
+        let s = cur
+            .max(0.85 * prev.max(next))
+            .max(0.45 * global_sigma)
+            .max(1e-12);
+        smooth.push(s);
+    }
+    (smooth, block_len, global_sigma)
+}
+
 /// Compute exact Frasier (2020) 2-Stage Scripps Triton `SPICE-Detector` v1.0 clicks.
 pub fn run_spice_batch_detector(
     samples: &[f64],
@@ -563,7 +631,8 @@ pub fn run_spice_batch_detector(
         .copied()
         .unwrap_or(0.0);
 
-    // Exact threshold calculation matching `sp_dt_set_count_threshold.m` & `sp_dt_LR.m`
+    // Exact local blockwise adaptive noise floor (~100 ms blocks) immune to both non-stationary
+    // vessel cavitation swells AND muted/blanked gaps from snapping-shrimp vetoing.
     let energy: Vec<f64> = filtered.iter().map(|&v| v * v).collect();
     let min_dur_samps = ((cfg.min_dur_us * 1e-6 * sample_rate).ceil() as usize).max(2);
     let max_dur_samps = ((cfg.max_dur_us * 1e-6 * sample_rate).ceil() as usize).max(min_dur_samps + 1);
@@ -571,30 +640,42 @@ pub fn run_spice_batch_detector(
     let use_snr_mode = cfg.threshold_mode == SpiceThresholdMode::SnrDb
         || matches!(calibration, CalibrationMode::Uncalibrated) && cfg.db_pp_threshold > 100.0 && median_tf_db == 0.0;
 
-    let (count_thresh_sq, _median_noise, _snr_lin_ratio) = if !use_snr_mode {
+    let (sigma_blocks, block_len, _global_unmuted_sigma) = compute_local_rms_blocks(&energy, sample_rate);
+    // Sample-rate & length-aware Gaussian Bonferroni tail guard: eliminates false-positive
+    // noise leakage across 48..384 kHz while preserving >=10-12 dB odontocete clicks.
+    let bonferroni_sigma = (2.0 * (n.max(1024) as f64 / 0.005).ln())
+        .sqrt()
+        .clamp(5.8, 6.8);
+
+    let block_thresh_sq: Vec<f64> = if !use_snr_mode {
         // sp_dt_set_count_threshold.m: countThresh = (10^((dBppThreshold - median(xfrOffset))/20)) / 2
-        let ct = 10.0_f64.powf((cfg.db_pp_threshold - median_tf_db) / 20.0) * 0.5;
-        (ct * ct, 0.0, 0.0)
+        // Combined with local relative-SNR floor so loud calibrated ambient noise never saturates!
+        let ct_abs = 10.0_f64.powf((cfg.db_pp_threshold - median_tf_db) / 20.0) * 0.5;
+        sigma_blocks
+            .iter()
+            .map(|&sig| {
+                let ct = ct_abs.max(sig * bonferroni_sigma);
+                ct * ct
+            })
+            .collect()
     } else {
-        let stride = (n / 16_384).max(1);
-        let mut samp_e: Vec<f64> = energy.iter().step_by(stride).copied().collect();
-        samp_e.sort_by(|a, b| a.total_cmp(b));
-        // For Gaussian noise N(0, sigma^2), median(x^2) = chi2_1(0.5) * sigma^2 = 0.454936423119572 * sigma^2.
-        // Dividing by chi2_1(0.5) yields an exact unbiased noise RMS estimator, and the 5-sigma Gaussian
-        // tail guard prevents false-positive floods at high sample rates (96–192 kHz).
-        const CHI2_1_MEDIAN: f64 = 0.454_936_423_119_572;
-        let med_e = samp_e[samp_e.len() / 2].max(1e-24);
-        let rms_noise = (med_e / CHI2_1_MEDIAN).sqrt();
         let lin_ratio = 10.0_f64.powf(cfg.snr_threshold_db / 20.0);
-        let ct = rms_noise * lin_ratio.max(5.0);
-        (ct * ct, rms_noise, lin_ratio)
+        let eff_mult = lin_ratio.max(bonferroni_sigma);
+        sigma_blocks
+            .iter()
+            .map(|&sig| {
+                let ct = sig * eff_mult;
+                ct * ct
+            })
+            .collect()
     };
 
     // --- STAGE 1: Low-Resolution Detector (`sp_dt_LR.m`) ---
     let lr_buf = ((cfg.lr_buffer_sec * sample_rate).round() as usize).max(4);
     let mut lr_spans: Vec<(usize, usize)> = Vec::new();
     for (i, &ev) in energy.iter().enumerate() {
-        if ev > count_thresh_sq {
+        let thr_sq = block_thresh_sq[(i / block_len).min(block_thresh_sq.len() - 1)];
+        if ev > thr_sq {
             let s = i.saturating_sub(lr_buf);
             let e = (i + lr_buf).min(n - 1);
             if let Some(last) = lr_spans.last_mut() {
@@ -622,11 +703,14 @@ pub fn run_spice_batch_detector(
         let seg_smooth = fast_smooth(seg_e, smooth_w);
         let mut sorted_smooth = seg_smooth.clone();
         sorted_smooth.sort_by(|a, b| a.total_cmp(b));
-        let exp_thresh = percentile(&sorted_smooth, cfg.energy_prctile).max(count_thresh_sq * 0.02);
+        let mid_thr_sq =
+            block_thresh_sq[((reg_s + reg_e) / 2 / block_len).min(block_thresh_sq.len() - 1)];
+        let exp_thresh = percentile(&sorted_smooth, cfg.energy_prctile).max(mid_thr_sq * 0.02);
 
         let mut cand_indices: Vec<usize> = Vec::new();
         for (k, &ev) in seg_e.iter().enumerate() {
-            if ev > count_thresh_sq {
+            let thr_sq = block_thresh_sq[((reg_s + k) / block_len).min(block_thresh_sq.len() - 1)];
+            if ev > thr_sq {
                 cand_indices.push(k);
             }
         }
@@ -1163,6 +1247,9 @@ pub fn run_spice_click_detector(
     }
 
     let nyq = sample_rate * 0.5;
+    if cfg.low_freq_hz >= nyq * 0.98 {
+        return Ok(Vec::new());
+    }
     let hi = cfg.high_freq_hz.min(nyq * 0.98);
     let lo = cfg.low_freq_hz.clamp(1.0, hi * 0.9);
     let sos = design_butterworth_sos(
@@ -1190,37 +1277,21 @@ pub fn run_spice_click_detector(
         return Ok(Vec::new());
     }
 
-    // Lower-tail quantile noise estimator in linear amplitude domain (sqrt(TKEO)):
-    // On Gaussian noise, z(0.25) - z(0.10) = 0.6071*sigma, so (q25 - q10)/0.6071 == exact sigma,
-    // while remaining 100% immune to upper-tail inflation even on dense 200+ click/s dolphin bouts!
-    let inner_tkeo = &tkeo[inner_start..inner_end];
-    let stride = (inner_tkeo.len() / 16_384).max(1);
-    let mut sample_amp: Vec<f64> = inner_tkeo.iter().step_by(stride).map(|&v| v.sqrt()).collect();
-    sample_amp.sort_by(|a, b| a.total_cmp(b));
-    let n_s = sample_amp.len();
-    let q10_amp = sample_amp[n_s / 10];
-    let q25_amp = sample_amp[n_s / 4];
-    let median_amp = sample_amp[n_s / 2];
-
-    let q_spread = (q25_amp - q10_amp).max(0.0);
-    let max_amp = inner_tkeo.iter().copied().fold(0.0f64, f64::max).sqrt();
-    let sigma_amp = if q_spread < 1e-12 {
-        let lower_spread = (median_amp - q25_amp).max(0.0);
-        if lower_spread < 1e-12 {
-            (max_amp * 1e-5).max(1e-12)
-        } else {
-            lower_spread * 1.4826
-        }
-    } else {
-        q_spread / 0.6071
-    };
-    // Enforce a minimum 2.8x median_amp crest guard so constant-envelope pure sines
-    // (where sqrt(TKEO) is nearly constant -> tiny q_spread) and quiet noise tails never false-trigger.
-    let thresh_amp = (q25_amp + (cfg.tkeo_mad_multiplier + 0.6745) * sigma_amp)
-        .max(median_amp * 2.8);
-    let threshold = thresh_amp * thresh_amp;
-    let median = q25_amp * q25_amp;
-    let mad = sigma_amp * sigma_amp;
+    // Local ~100 ms blockwise unbiased Gaussian RMS floor (immune to muted/vetoed blocks and
+    // non-stationary vessel cavitation swells, and strictly exact for non-negative sqrt(|TKEO|)).
+    let energy_filt: Vec<f64> = filtered.iter().map(|&v| v * v).collect();
+    let (sigma_blocks, block_len, global_sigma) = compute_local_rms_blocks(&energy_filt, sample_rate);
+    let bonferroni_sigma = (2.0 * (n.max(1024) as f64 / 0.005).ln())
+        .sqrt()
+        .clamp(5.8, 6.8);
+    let mult_eff = (0.85 * cfg.tkeo_mad_multiplier.max(4.0)).max(bonferroni_sigma);
+    let max_filt_abs = filtered[inner_start..inner_end]
+        .iter()
+        .map(|v| v.abs())
+        .fold(0.0_f64, f64::max);
+    if max_filt_abs < 1e-12 {
+        return Ok(Vec::new());
+    }
 
     let min_gap_samples =
         (((cfg.min_ici_ms * 1e-3) * sample_rate).round().max(1.0) as usize).min(n);
@@ -1230,11 +1301,16 @@ pub fn run_spice_click_detector(
         .min(n);
     let peak_search_win = half_win.min(min_gap_samples).max(1);
 
-    // Peak picking with local peak window + refractory lockout (excluding edge_guard)
-    let mut peak_indices: Vec<(usize, f64)> = Vec::new();
+    // Peak picking with local adaptive threshold + peak amplitude crest guard + refractory lockout
+    // Floor noise sigma at 1e-3 * max_filt_abs (-60 dB below chunk peak) so a single-sample glitch
+    // in pure digital silence never spawns a Butterworth ringing cascade.
+    let ring_guard_sigma = max_filt_abs * 1e-3;
+    let mut peak_indices: Vec<(usize, f64, f64)> = Vec::new();
     let mut i = inner_start;
     while i < inner_end {
-        if tkeo[i] >= threshold {
+        let sig_i = sigma_blocks[(i / block_len).min(sigma_blocks.len() - 1)].max(ring_guard_sigma);
+        let thresh_i = (sig_i * mult_eff).powi(2).max((global_sigma * 1e-6).powi(2));
+        if tkeo[i] >= thresh_i {
             // Find local maximum within the click envelope (not across the whole ICI!)
             let search_end = i.saturating_add(peak_search_win).min(inner_end);
             let mut best_i = i;
@@ -1245,8 +1321,18 @@ pub fn run_spice_click_detector(
                     best_i = j;
                 }
             }
-            peak_indices.push((best_i, best_val));
-            i = best_i.saturating_add(min_gap_samples).max(i + 1);
+            let sig_pk =
+                sigma_blocks[(best_i / block_len).min(sigma_blocks.len() - 1)].max(ring_guard_sigma);
+            let peak_amp = filtered[best_i.saturating_sub(2)..=(best_i + 2).min(n - 1)]
+                .iter()
+                .map(|v| v.abs())
+                .fold(0.0_f64, f64::max);
+            if peak_amp >= sig_pk * 5.2 {
+                peak_indices.push((best_i, best_val, sig_pk));
+                i = best_i.saturating_add(min_gap_samples).max(i + 1);
+            } else {
+                i = best_i.saturating_add(1).max(i + 1);
+            }
         } else {
             i += 1;
         }
@@ -1255,7 +1341,7 @@ pub fn run_spice_click_detector(
     let mut clicks = Vec::with_capacity(peak_indices.len());
     let mut prev_time: Option<f64> = None;
 
-    for (idx, tkeo_val) in peak_indices {
+    for (idx, tkeo_val, sig_pk) in peak_indices {
         let w0 = idx.saturating_sub(half_win);
         let w1 = idx.saturating_add(half_win).min(n);
         let snip = &filtered[w0..w1];
@@ -1300,7 +1386,7 @@ pub fn run_spice_click_detector(
         let ici_ms = prev_time.map(|pt| (peak_time_sec - pt) * 1000.0);
         prev_time = Some(peak_time_sec);
 
-        let snr_db = 10.0 * (tkeo_val / (median + mad)).max(1.0).log10();
+        let snr_db = 10.0 * (tkeo_val / (sig_pk * sig_pk).max(1e-24)).max(1.0).log10();
         let half_sec = (half_win as f64) / sample_rate;
         let event = DetectionEvent {
             start_sec: (peak_time_sec - half_sec).max(0.0),

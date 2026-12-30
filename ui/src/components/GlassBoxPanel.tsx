@@ -62,17 +62,45 @@ function computeEventDiff(
   let sqErrMsSum = 0;
   let tp = 0;
 
+  // Sort reference events once by start_sec so each hit only scans its local O(log G) window
+  // instead of an O(H * G) full scan on 20k-event comparisons.
+  const gtOrder = refEvents
+    .map((gt, idx) => ({ idx, gt }))
+    .sort((a, b) => a.gt.start_sec - b.gt.start_sec);
+  let maxGtDurSec = 0.05;
+  for (let i = 0; i < gtOrder.length; i++) {
+    const dur = gtOrder[i].gt.end_sec - gtOrder[i].gt.start_sec;
+    if (dur > maxGtDurSec) maxGtDurSec = dur;
+  }
+  const searchMarginSec = Math.max(0.12, maxGtDurSec * 0.75) + maxGtDurSec;
+
   for (let i = 0; i < hits.length; i++) {
     const h = hits[i];
     const hMid = (h.tStart + h.tEnd) * 0.5;
+    const minStart = h.tStart - searchMarginSec;
+    const maxStart = h.tEnd + searchMarginSec;
+
+    // Binary search smallest index k where gtOrder[k].gt.start_sec >= minStart
+    let lo = 0;
+    let hi = gtOrder.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (gtOrder[mid].gt.start_sec < minStart) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+
     let bestIdx = -1;
     let bestScore = -1;
     let bestIoU = 0;
     let bestErrMs = 0;
 
-    for (let g = 0; g < refEvents.length; g++) {
+    for (let k = lo; k < gtOrder.length; k++) {
+      const { idx: g, gt } = gtOrder[k];
+      if (gt.start_sec > maxStart) break;
       if (matchedGtIndices.has(g)) continue;
-      const gt = refEvents[g];
       const inter = Math.max(0, Math.min(h.tEnd, gt.end_sec) - Math.max(h.tStart, gt.start_sec));
       const union = Math.max(1e-6, Math.max(h.tEnd, gt.end_sec) - Math.min(h.tStart, gt.start_sec));
       const iou = inter / union;

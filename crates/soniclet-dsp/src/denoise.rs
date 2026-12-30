@@ -75,7 +75,8 @@ pub fn spectral_gate_wiener(samples: &[f64], sample_rate: f64, cfg: &DenoiseConf
 
     for &start in &frame_starts {
         for i in 0..nfft {
-            input[i] = samples[start + i] * win[i];
+            let s = samples[start + i];
+            input[i] = if s.is_finite() { s * win[i] } else { 0.0 };
         }
         let mut spec = r2c.make_output_vec();
         let _ = r2c.process_with_scratch(&mut input, &mut spec, &mut scratch_f);

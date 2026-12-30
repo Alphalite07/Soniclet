@@ -356,6 +356,10 @@ enum DecisionNode {
 pub struct RoccaRandomForest {
     pub class_names: Vec<String>,
     trees: Vec<DecisionNode>,
+    #[serde(default)]
+    pub feature_min: Vec<f64>,
+    #[serde(default)]
+    pub feature_max: Vec<f64>,
 }
 
 /// Single-whistle ROCCA prediction result.
@@ -391,7 +395,30 @@ pub fn train_rocca_rf(
             trees: vec![DecisionNode::Leaf {
                 probs: vec![1.0 / n_classes as f64; n_classes],
             }],
+            feature_min: Vec::new(),
+            feature_max: Vec::new(),
         };
+    }
+
+    let mut feature_min = vec![f64::INFINITY; 50];
+    let mut feature_max = vec![f64::NEG_INFINITY; 50];
+    for f in &features[..n] {
+        for (d, &v) in f.values.iter().enumerate() {
+            if v.is_finite() {
+                if v < feature_min[d] {
+                    feature_min[d] = v;
+                }
+                if v > feature_max[d] {
+                    feature_max[d] = v;
+                }
+            }
+        }
+    }
+    for d in 0..50 {
+        if !feature_min[d].is_finite() {
+            feature_min[d] = 0.0;
+            feature_max[d] = 0.0;
+        }
     }
 
     let mut rng = LcgRng::new(cfg.seed);
@@ -421,7 +448,12 @@ pub fn train_rocca_rf(
         trees.push(tree);
     }
 
-    RoccaRandomForest { class_names, trees }
+    RoccaRandomForest {
+        class_names,
+        trees,
+        feature_min,
+        feature_max,
+    }
 }
 
 /// Predict class and posterior probabilities for a single whistle's 50 ROCCA features.
@@ -438,7 +470,9 @@ pub fn classify_encounter(
 }
 
 impl RoccaRandomForest {
-    /// Predict class and posterior probabilities for a single whistle.
+    /// Predict class and posterior probabilities for a single whistle, with explicit OOD rejection
+    /// so non-whistle noise/shrimp/corrupt contours are flagged as `"Unknown_OOD"` instead of
+    /// forcing a closed-world odontocete species label.
     pub fn predict_whistle(&self, feat: &RoccaFeatures) -> RoccaPrediction {
         let nc = self.class_names.len().max(1);
         let mut probs = vec![0.0_f64; nc];
@@ -454,16 +488,44 @@ impl RoccaRandomForest {
                 *p *= inv;
             }
         }
+
+        // Physical odontocete whistle sanity & training-domain OOD guard
+        let freq_mean = feat.values[4];
+        let duration_sec = feat.values[18];
+        let mut is_ood = !feat.values.iter().all(|v| v.is_finite())
+            || duration_sec < 0.02
+            || freq_mean < 300.0;
+        if !is_ood && self.feature_min.len() == 50 && self.feature_max.len() == 50 {
+            // Core contour features: f_min(2), f_max(3), f_mean(4), f_range(11), duration(18)
+            let mut ood_dims = 0usize;
+            for &idx in &[2usize, 3, 4, 11, 18] {
+                let lo = self.feature_min[idx];
+                let hi = self.feature_max[idx];
+                let min_margin = if idx == 18 { 0.05 } else { 500.0 };
+                let margin = (hi - lo).max(min_margin) * 2.5;
+                let v = feat.values[idx];
+                if v < lo - margin || v > hi + margin {
+                    ood_dims += 1;
+                }
+            }
+            if ood_dims >= 2 {
+                is_ood = true;
+            }
+        }
+
         let (class_index, _) = probs
             .iter()
             .enumerate()
             .max_by(|a, b| a.1.total_cmp(b.1))
             .unwrap_or((0, &0.0));
-        let predicted_class = self
-            .class_names
-            .get(class_index)
-            .cloned()
-            .unwrap_or_else(|| format!("Class_{}", class_index));
+        let predicted_class = if is_ood {
+            "Unknown_OOD".to_string()
+        } else {
+            self.class_names
+                .get(class_index)
+                .cloned()
+                .unwrap_or_else(|| format!("Class_{}", class_index))
+        };
         RoccaPrediction {
             predicted_class,
             class_index,

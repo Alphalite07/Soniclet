@@ -6,14 +6,16 @@ use soniclet_core::{
 };
 use soniclet_detect::{
     beamform_scan_response, chinese_whispers_cluster_clicks, classify_clicks_pamguard,
-    classify_encounter, compute_reef_snap_ecology, detect_and_mask_impulses,
+    classify_encounter, compute_detector_sanity_report, compute_reef_snap_ecology,
+    detect_and_mask_impulses,
     estimate_sperm_whale_ipi, estimate_tdoa_bearing, extract_rocca_50_features,
     generate_blue_whale_bcall_template, generate_fish_chorus_template, identify_click_trains,
     localize_2d_tdoa, match_click_waveform_template, predict_whistle, reef_ecology_to_csv,
     run_airgun_detector, run_bled, run_fin_whale_index, run_fish_chorus_detector, run_gpl_detector,
     run_nonlinear_detector, run_right_whale_upsweep_detector, run_ship_detector,
     run_spice_batch_detector, run_spice_click_detector, run_template_match, run_vad_segmenter,
-    run_whistle_and_moan, train_rocca_rf, AirgunConfig, BledConfig, ClassifiedClick,
+    run_whistle_and_moan, time_overlaps_veto_intervals, train_rocca_rf, AirgunConfig, BledConfig,
+    ClassifiedClick,
     DetectionEvent, FinWhaleConfig, FishChorusConfig, FishChorusResult, GplConfig, Localization2D,
     NlpConfig, PamGuardClickPreset, ReefSnapEcology, RoccaFeatures, RoccaRandomForest,
     RoccaRfConfig, ShipDetectorConfig, SpermIpiResult, SpiceBatchConfig, SpiceClickConfig,
@@ -1345,6 +1347,7 @@ fn cmd_detect(
     let mut events: Vec<DetectionEvent> = Vec::new();
     let mut density_histogram: Vec<u32> = vec![0u32; CLI_DENSITY_HISTOGRAM_BINS];
     let mut total_detections_found: usize = 0;
+    let mut total_vetoed: usize = 0;
     let mut keep_stride: usize = 1;
     let mut seen_for_stride: usize = 0;
     let mut downsampled_for_display = false;
@@ -1509,8 +1512,30 @@ fn cmd_detect(
         let mut samples = pager
             .read_cached_window(ch, cursor, take)
             .map_err(|e| e.to_string())?;
+        let is_click_detector_mode = matches!(
+            mode_lc.as_str(),
+            "spice"
+                | "spice_batch"
+                | "spice_click"
+                | "click"
+                | "click_classifier"
+                | "pamguard_click"
+                | "beaked"
+                | "nbhf"
+                | "click_template"
+                | "cti"
+                | "click_train"
+                | "chinese_whispers"
+                | "cw_cluster"
+        );
+        let mut shrimp_veto_intervals: Vec<(f64, f64)> = Vec::new();
         if shrimp_veto && samples.len() >= 64 {
-            samples = detect_and_mask_impulses(&samples, fs, &VetoConfig::default()).cleaned_samples;
+            let vres = detect_and_mask_impulses(&samples, fs, &VetoConfig::default());
+            total_vetoed += vres.impulses_blanked;
+            shrimp_veto_intervals = vres.blanked_intervals_sec;
+            if !is_click_detector_mode {
+                samples = vres.cleaned_samples;
+            }
         }
         if denoise && samples.len() >= 128 {
             let dcfg = DenoiseConfig {
@@ -1633,8 +1658,13 @@ fn cmd_detect(
                         ts_win_samples: p_usize("ts_win_samples", 200).clamp(32, 1024),
                         ..SpiceBatchConfig::default()
                     };
-                    let bout = run_spice_batch_detector(&samples, fs, &cal, repr, &scfg)
+                    let mut bout = run_spice_batch_detector(&samples, fs, &cal, repr, &scfg)
                         .map_err(|e| e.to_string())?;
+                    if !shrimp_veto_intervals.is_empty() {
+                        bout.clicks.retain(|c| {
+                            !time_overlaps_veto_intervals(c.peak_time_sec, &shrimp_veto_intervals, 0.0005)
+                        });
+                    }
                     chunk_events = bout.clicks.into_iter().map(|c| c.event).collect();
                 }
             }
@@ -1650,7 +1680,7 @@ fn cmd_detect(
                     } else {
                         PamGuardClickPreset::Delphinid
                     };
-                    let clicks = run_spice_click_detector(
+                    let mut clicks = run_spice_click_detector(
                         &samples,
                         fs,
                         &SpiceClickConfig {
@@ -1662,6 +1692,11 @@ fn cmd_detect(
                         },
                     )
                     .map_err(|e| e.to_string())?;
+                    if !shrimp_veto_intervals.is_empty() {
+                        clicks.retain(|c| {
+                            !time_overlaps_veto_intervals(c.peak_time_sec, &shrimp_veto_intervals, 0.0005)
+                        });
+                    }
                     let mut cls = classify_clicks_pamguard(&samples, fs, &clicks, preset);
                     let _ = identify_click_trains(&mut cls, 250.0, 0.35, 3);
                     for cc in cls
@@ -1688,7 +1723,7 @@ fn cmd_detect(
             }
             "click_template" => {
                 if !ultrasonic_blocked {
-                    let clicks = run_spice_click_detector(
+                    let mut clicks = run_spice_click_detector(
                         &samples,
                         fs,
                         &SpiceClickConfig {
@@ -1699,6 +1734,11 @@ fn cmd_detect(
                         },
                     )
                     .map_err(|e| e.to_string())?;
+                    if !shrimp_veto_intervals.is_empty() {
+                        clicks.retain(|c| {
+                            !time_overlaps_veto_intervals(c.peak_time_sec, &shrimp_veto_intervals, 0.0005)
+                        });
+                    }
                     let cls = classify_clicks_pamguard(
                         &samples,
                         fs,
@@ -1710,6 +1750,7 @@ fn cmd_detect(
                             .iter()
                             .max_by(|a, b| a.click.event.snr_db.total_cmp(&b.click.event.snr_db))
                         {
+                            if best.click.event.snr_db >= 8.0 {
                             let tpl: Vec<f64> =
                                 best.waveform_snippet.iter().map(|&v| v as f64).collect();
                             let min_corr = (snr_db / 12.0).clamp(0.55, 0.78);
@@ -1740,13 +1781,14 @@ fn cmd_detect(
                             if matched.len() >= 2 {
                                 chunk_events = matched;
                             }
+                            }
                         }
                     }
                 }
             }
             "cti" | "click_train" => {
                 if !ultrasonic_blocked {
-                    let clicks = run_spice_click_detector(
+                    let mut clicks = run_spice_click_detector(
                         &samples,
                         fs,
                         &SpiceClickConfig {
@@ -1757,6 +1799,11 @@ fn cmd_detect(
                         },
                     )
                     .map_err(|e| e.to_string())?;
+                    if !shrimp_veto_intervals.is_empty() {
+                        clicks.retain(|c| {
+                            !time_overlaps_veto_intervals(c.peak_time_sec, &shrimp_veto_intervals, 0.0005)
+                        });
+                    }
                     let mut cls = classify_clicks_pamguard(
                         &samples,
                         fs,
@@ -1792,7 +1839,7 @@ fn cmd_detect(
             }
             "chinese_whispers" | "cw_cluster" => {
                 if !ultrasonic_blocked {
-                    let clicks = run_spice_click_detector(
+                    let mut clicks = run_spice_click_detector(
                         &samples,
                         fs,
                         &SpiceClickConfig {
@@ -1803,6 +1850,11 @@ fn cmd_detect(
                         },
                     )
                     .map_err(|e| e.to_string())?;
+                    if !shrimp_veto_intervals.is_empty() {
+                        clicks.retain(|c| {
+                            !time_overlaps_veto_intervals(c.peak_time_sec, &shrimp_veto_intervals, 0.0005)
+                        });
+                    }
                     let mut cls = classify_clicks_pamguard(
                         &samples,
                         fs,
@@ -2152,38 +2204,57 @@ fn cmd_detect(
                     let tpl_bins = (k_hi - k_lo + 1).max(1);
                     let tpl_cols = (spec.ntime / 8).clamp(3, 24).min(spec.ntime);
                     if spec.ntime >= tpl_cols && tpl_bins > 0 {
+                        let mut bg_db = vec![-120.0_f64; tpl_bins];
+                        let mut col_tmp = Vec::with_capacity(spec.ntime);
+                        for b in 0..tpl_bins {
+                            col_tmp.clear();
+                            for t in 0..spec.ntime {
+                                col_tmp.push(spec.psd_db_f32[t * spec.nfreq + k_lo + b] as f64);
+                            }
+                            col_tmp.sort_by(|a, c| a.total_cmp(c));
+                            bg_db[b] = col_tmp[col_tmp.len() / 2];
+                        }
                         let mut best_c0 = 0usize;
-                        let mut best_e = f64::NEG_INFINITY;
+                        let mut best_excess = f64::NEG_INFINITY;
+                        let mut best_peak_snr = 0.0_f64;
                         for c0 in 0..=(spec.ntime - tpl_cols) {
-                            let mut e = 0.0;
+                            let mut ex = 0.0;
+                            let mut pk = 0.0_f64;
                             for c in 0..tpl_cols {
                                 let base = (c0 + c) * spec.nfreq + k_lo;
                                 for b in 0..tpl_bins {
-                                    e += spec.psd_db_f32[base + b] as f64;
+                                    let d = (spec.psd_db_f32[base + b] as f64 - bg_db[b]).max(0.0);
+                                    ex += d;
+                                    if d > pk {
+                                        pk = d;
+                                    }
                                 }
                             }
-                            if e > best_e {
-                                best_e = e;
+                            if ex > best_excess {
+                                best_excess = ex;
+                                best_peak_snr = pk;
                                 best_c0 = c0;
                             }
                         }
-                        let mut tpl = Vec::with_capacity(tpl_cols * tpl_bins);
-                        for c in 0..tpl_cols {
-                            let base = (best_c0 + c) * spec.nfreq + k_lo;
-                            tpl.extend_from_slice(&spec.psd_db_f32[base..base + tpl_bins]);
+                        if best_peak_snr >= 6.0 {
+                            let mut tpl = Vec::with_capacity(tpl_cols * tpl_bins);
+                            for c in 0..tpl_cols {
+                                let base = (best_c0 + c) * spec.nfreq + k_lo;
+                                tpl.extend_from_slice(&spec.psd_db_f32[base..base + tpl_bins]);
+                            }
+                            chunk_events = run_template_match(
+                                &spec,
+                                k_lo,
+                                tpl_cols,
+                                tpl_bins,
+                                &tpl,
+                                &TemplateMatchConfig {
+                                    min_score,
+                                    min_separation_sec: 0.25,
+                                    label: "XCorr_Template".into(),
+                                },
+                            );
                         }
-                        chunk_events = run_template_match(
-                            &spec,
-                            k_lo,
-                            tpl_cols,
-                            tpl_bins,
-                            &tpl,
-                            &TemplateMatchConfig {
-                                min_score,
-                                min_separation_sec: 0.25,
-                                label: "XCorr_Template".into(),
-                            },
-                        );
                     }
                 }
             }
@@ -2491,6 +2562,26 @@ fn cmd_detect(
         .map(|ev| SelectionRecord::from_detection(deployment, &src_name, channel_1based, ev))
         .collect();
 
+    let requested_dbpp = matches!(p_str("threshold_mode"), Some("db_pp") | Some("dbpp"));
+    let sanity_report = compute_detector_sanity_report(
+        &mode_lc,
+        (scanned_end_sec - scan_start).max(1e-3),
+        total_detections_found,
+        &events,
+        &density_histogram,
+        duration_sec,
+        total_vetoed,
+        shrimp_veto,
+        requested_dbpp,
+        &cal,
+        None,
+    );
+    for w in &sanity_report.warnings {
+        if w.severity != soniclet_detect::SanitySeverity::Info {
+            eprintln!("[SANITY {:?}] {}: {} ({})", w.severity, w.code, w.title, w.suggested_action);
+        }
+    }
+
     if !json_stdout {
         println!("{}", summary);
         if let Some(ref note) = diagnostic_note {
@@ -2515,19 +2606,79 @@ fn cmd_detect(
     if let Some(p) = db_out {
         let mut db = ProjectDatabase::open(p).map_err(|e| e.to_string())?;
         db.insert_batch(&records).map_err(|e| e.to_string())?;
-        if !json_stdout {
+        let requested_dbpp = matches!(p_str("threshold_mode"), Some("db_pp") | Some("dbpp"));
+    let sanity_report = compute_detector_sanity_report(
+        &mode_lc,
+        (scanned_end_sec - scan_start).max(1e-3),
+        total_detections_found,
+        &events,
+        &density_histogram,
+        duration_sec,
+        total_vetoed,
+        shrimp_veto,
+        requested_dbpp,
+        &cal,
+        None,
+    );
+    for w in &sanity_report.warnings {
+        if w.severity != soniclet_detect::SanitySeverity::Info {
+            eprintln!("[SANITY {:?}] {}: {} ({})", w.severity, w.code, w.title, w.suggested_action);
+        }
+    }
+
+    if !json_stdout {
             println!("Saved to SQLite DB -> {}", p.display());
         }
     }
     if let Some(p) = raven_out {
         export_raven_tsv(&records, p).map_err(|e| e.to_string())?;
-        if !json_stdout {
+        let requested_dbpp = matches!(p_str("threshold_mode"), Some("db_pp") | Some("dbpp"));
+    let sanity_report = compute_detector_sanity_report(
+        &mode_lc,
+        (scanned_end_sec - scan_start).max(1e-3),
+        total_detections_found,
+        &events,
+        &density_histogram,
+        duration_sec,
+        total_vetoed,
+        shrimp_veto,
+        requested_dbpp,
+        &cal,
+        None,
+    );
+    for w in &sanity_report.warnings {
+        if w.severity != soniclet_detect::SanitySeverity::Info {
+            eprintln!("[SANITY {:?}] {}: {} ({})", w.severity, w.code, w.title, w.suggested_action);
+        }
+    }
+
+    if !json_stdout {
             println!("Saved Raven TSV -> {}", p.display());
         }
     }
     if let Some(p) = audacity_out {
         export_audacity_labels(&records, p).map_err(|e| e.to_string())?;
-        if !json_stdout {
+        let requested_dbpp = matches!(p_str("threshold_mode"), Some("db_pp") | Some("dbpp"));
+    let sanity_report = compute_detector_sanity_report(
+        &mode_lc,
+        (scanned_end_sec - scan_start).max(1e-3),
+        total_detections_found,
+        &events,
+        &density_histogram,
+        duration_sec,
+        total_vetoed,
+        shrimp_veto,
+        requested_dbpp,
+        &cal,
+        None,
+    );
+    for w in &sanity_report.warnings {
+        if w.severity != soniclet_detect::SanitySeverity::Info {
+            eprintln!("[SANITY {:?}] {}: {} ({})", w.severity, w.code, w.title, w.suggested_action);
+        }
+    }
+
+    if !json_stdout {
             println!("Saved Audacity labels -> {}", p.display());
         }
     }
@@ -2540,7 +2691,27 @@ fn cmd_detect(
         } else {
             export_csv(&records, p).map_err(|e| e.to_string())?;
         }
-        if !json_stdout {
+        let requested_dbpp = matches!(p_str("threshold_mode"), Some("db_pp") | Some("dbpp"));
+    let sanity_report = compute_detector_sanity_report(
+        &mode_lc,
+        (scanned_end_sec - scan_start).max(1e-3),
+        total_detections_found,
+        &events,
+        &density_histogram,
+        duration_sec,
+        total_vetoed,
+        shrimp_veto,
+        requested_dbpp,
+        &cal,
+        None,
+    );
+    for w in &sanity_report.warnings {
+        if w.severity != soniclet_detect::SanitySeverity::Info {
+            eprintln!("[SANITY {:?}] {}: {} ({})", w.severity, w.code, w.title, w.suggested_action);
+        }
+    }
+
+    if !json_stdout {
             println!("Saved CSV -> {}", p.display());
         }
     }
@@ -2567,6 +2738,7 @@ fn cmd_detect(
             "fish_chorus": last_fish,
             "bearings_count": bearings_count,
             "localization_2d": last_loc,
+            "sanity_report": sanity_report,
         });
         let text = serde_json::to_string_pretty(&payload)
             .map_err(|e| format!("could not serialize detect JSON: {}", e))?;
@@ -2596,13 +2768,53 @@ fn cmd_detect(
         };
         if let Some(p) = xlsx_out {
             export_excel_xlsx(&bundle, p).map_err(|e| e.to_string())?;
-            if !json_stdout {
+            let requested_dbpp = matches!(p_str("threshold_mode"), Some("db_pp") | Some("dbpp"));
+    let sanity_report = compute_detector_sanity_report(
+        &mode_lc,
+        (scanned_end_sec - scan_start).max(1e-3),
+        total_detections_found,
+        &events,
+        &density_histogram,
+        duration_sec,
+        total_vetoed,
+        shrimp_veto,
+        requested_dbpp,
+        &cal,
+        None,
+    );
+    for w in &sanity_report.warnings {
+        if w.severity != soniclet_detect::SanitySeverity::Info {
+            eprintln!("[SANITY {:?}] {}: {} ({})", w.severity, w.code, w.title, w.suggested_action);
+        }
+    }
+
+    if !json_stdout {
                 println!("Saved Excel report -> {}", p.display());
             }
         }
         if let Some(p) = pdf_out {
             export_pdf_report(&bundle, p).map_err(|e| e.to_string())?;
-            if !json_stdout {
+            let requested_dbpp = matches!(p_str("threshold_mode"), Some("db_pp") | Some("dbpp"));
+    let sanity_report = compute_detector_sanity_report(
+        &mode_lc,
+        (scanned_end_sec - scan_start).max(1e-3),
+        total_detections_found,
+        &events,
+        &density_histogram,
+        duration_sec,
+        total_vetoed,
+        shrimp_veto,
+        requested_dbpp,
+        &cal,
+        None,
+    );
+    for w in &sanity_report.warnings {
+        if w.severity != soniclet_detect::SanitySeverity::Info {
+            eprintln!("[SANITY {:?}] {}: {} ({})", w.severity, w.code, w.title, w.suggested_action);
+        }
+    }
+
+    if !json_stdout {
                 println!("Saved PDF report -> {}", p.display());
             }
         }

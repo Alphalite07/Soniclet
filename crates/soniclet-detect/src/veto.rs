@@ -79,6 +79,27 @@ pub struct VetoResult {
     /// Explicit warning when the recording sample rate is too low to observe the full cavitation tail.
     #[serde(default)]
     pub nyquist_warning: Option<String>,
+    /// Sorted `[start_sec, end_sec]` time intervals of confirmed broadband cavitation snaps,
+    /// enabling monotonic timestamp-interval vetoing on click detectors without depressing
+    /// downstream adaptive noise floors.
+    #[serde(default)]
+    pub blanked_intervals_sec: Vec<(f64, f64)>,
+}
+
+/// Return `true` if `t_sec` falls within `pad_sec` of any sorted `[start_sec, end_sec]` veto interval.
+pub fn time_overlaps_veto_intervals(t_sec: f64, intervals: &[(f64, f64)], pad_sec: f64) -> bool {
+    if intervals.is_empty() || !t_sec.is_finite() {
+        return false;
+    }
+    let idx = intervals.partition_point(|&(s, _)| s <= t_sec + pad_sec);
+    let lo = idx.saturating_sub(4);
+    let hi = (idx + 1).min(intervals.len());
+    for &(s, e) in &intervals[lo..hi] {
+        if t_sec >= s - pad_sec && t_sec <= e + pad_sec {
+            return true;
+        }
+    }
+    false
 }
 
 /// Quantitative reef snapping-shrimp ecology time series and diel acoustic summary
@@ -196,9 +217,13 @@ pub fn detect_and_mask_impulses(
     sample_rate: f64,
     cfg: &VetoConfig,
 ) -> VetoResult {
-    if samples.len() < 32 || !sample_rate.is_finite() || sample_rate <= 0.0 {
+    let clean_in: Vec<f64> = samples
+        .iter()
+        .map(|&v| if v.is_finite() { v } else { 0.0 })
+        .collect();
+    if clean_in.len() < 32 || !sample_rate.is_finite() || sample_rate <= 0.0 {
         return VetoResult {
-            cleaned_samples: samples.to_vec(),
+            cleaned_samples: clean_in,
             impulses_blanked: 0,
             impulse_rate_hz: 0.0,
             blanked_fraction: 0.0,
@@ -209,6 +234,7 @@ pub fn detect_and_mask_impulses(
             precursor_doublets_detected: 0,
             preserved_nbhf_clicks: 0,
             nyquist_warning: None,
+            blanked_intervals_sec: Vec::new(),
         };
     }
 
@@ -222,38 +248,52 @@ pub fn detect_and_mask_impulses(
         None
     };
 
-    let n = samples.len();
+    let n = clean_in.len();
     let dur_sec = (n as f64 / sample_rate).max(1e-6);
-    let win = ((cfg.window_ms.clamp(0.25, 25.0) / 1000.0) * sample_rate).round() as usize;
+    // Use sub-millisecond (<= 0.40 ms) resolution on >= 48 kHz recordings so dense 200+ snaps/s
+    // coastal shrimp choruses stay well below 20% block occupancy and never mask nearby dolphin clicks.
+    let eff_win_ms = if sample_rate >= 48_000.0 {
+        cfg.window_ms.clamp(0.18, 0.20)
+    } else {
+        cfg.window_ms.clamp(0.25, 25.0)
+    };
+    let eff_taper_ms = if sample_rate >= 48_000.0 {
+        cfg.taper_ms.clamp(0.04, 0.08)
+    } else {
+        cfg.taper_ms.clamp(0.1, 10.0)
+    };
+    let win = ((eff_win_ms / 1000.0) * sample_rate).round() as usize;
     let win = win.clamp(8, (n / 4).max(8));
     let n_blocks = n.div_ceil(win);
 
     // 2–20 kHz excess kurtosis (standard reef impulsiveness metric, Versluis et al. 2000)
-    let bp_2_20 = bandpass_biquad(samples, sample_rate, 2_000.0, 20_000.0);
+    let bp_2_20 = bandpass_biquad(&clean_in, sample_rate, 2_000.0, 20_000.0);
     let excess_kurtosis_2_20khz = excess_kurtosis(&bp_2_20);
 
     // Precompute LF anchor (2–10 kHz) and HF (>= 2 kHz) channels when sample_rate >= 48 kHz
     let use_lf_anchor = cfg.lf_anchor_enabled && sample_rate >= 48_000.0;
     let lf_band = if use_lf_anchor {
-        bandpass_biquad(samples, sample_rate, 2_000.0, 10_000.0)
+        bandpass_biquad(&clean_in, sample_rate, 2_000.0, 10_000.0)
     } else {
         Vec::new()
     };
     let hp_2k = if use_lf_anchor || cfg.check_precursor_doublet {
-        highpass_biquad(samples, sample_rate, 2_000.0)
+        highpass_biquad(&clean_in, sample_rate, 2_000.0)
     } else {
         Vec::new()
     };
 
-    // Compute per-block high-frequency derivative RMS, crest factor, and kurtosis
+    // Compute per-block high-frequency derivative RMS, broadband RMS/peak, crest factor, and kurtosis
     let mut hf_rms = Vec::with_capacity(n_blocks);
+    let mut block_rms = Vec::with_capacity(n_blocks);
+    let mut block_peak = Vec::with_capacity(n_blocks);
     let mut crest = Vec::with_capacity(n_blocks);
     let mut kurtosis = Vec::with_capacity(n_blocks);
 
     for b in 0..n_blocks {
         let s0 = b * win;
         let s1 = (s0 + win).min(n);
-        let slice = &samples[s0..s1];
+        let slice = &clean_in[s0..s1];
         let m = slice.len() as f64;
         let mean = slice.iter().sum::<f64>() / m;
         let mut m2 = 0.0_f64;
@@ -268,6 +308,8 @@ pub fn detect_and_mask_impulses(
         }
         let rms = (m2 / m).sqrt().max(1e-18);
         let kurt = (m4 / m) / ((m2 / m).powi(2).max(1e-36));
+        block_rms.push(rms);
+        block_peak.push(peak);
         crest.push(peak / rms);
         kurtosis.push(kurt);
 
@@ -279,26 +321,76 @@ pub fn detect_and_mask_impulses(
         hf_rms.push((hf_sum / (slice.len().saturating_sub(1).max(1)) as f64).sqrt());
     }
 
-    // Robust median + MAD threshold on HF energy
+    // Bimodal-safe lower-quantile HF noise floor (q05..q25): immune to median/MAD self-masking
+    // even under dense 200-400 snaps/s coastal snapping-shrimp choruses.
     let mut sorted_hf = hf_rms.clone();
     sorted_hf.sort_by(|a, b| a.total_cmp(b));
+    let q05 = sorted_hf[sorted_hf.len() / 20];
+    let q25 = sorted_hf[sorted_hf.len() / 4];
     let med = sorted_hf[sorted_hf.len() / 2];
-    let mut abs_dev: Vec<f64> = sorted_hf.iter().map(|&v| (v - med).abs()).collect();
-    abs_dev.sort_by(|a, b| a.total_cmp(b));
-    let mad = (abs_dev[abs_dev.len() / 2] * 1.4826).max(1e-12);
-    let hf_thresh = med + cfg.mad_multiplier.max(1.0) * mad;
+    let sigma_lo = ((q25 - q05) / 0.9704).max(1e-12);
+    let center_lo = q25 + 0.6745 * sigma_lo;
+    let hf_thresh = (center_lo + (cfg.mad_multiplier * 0.65).max(1.0) * sigma_lo).max(center_lo * 1.50);
 
-    // Flag candidate impulsive blocks (high HF spike AND impulsive crest or high kurtosis)
+    let mut sorted_rms = block_rms.clone();
+    sorted_rms.sort_by(|a, b| a.total_cmp(b));
+    let amb_rms = sorted_rms[sorted_rms.len() / 4].max(1e-12);
+
+    // HF-band (>= 2 kHz) ambient floor for attenuation scaling so < 2 kHz swell/flow noise
+    // does not pin shrimp-blanking gain too high on real ocean recordings.
+    let amb_hf_rms = if !hp_2k.is_empty() {
+        let mut hf_blk_rms = Vec::with_capacity(n_blocks);
+        for b in 0..n_blocks {
+            let s0 = b * win;
+            let s1 = (s0 + win).min(n);
+            let ms = hp_2k[s0..s1].iter().map(|v| v * v).sum::<f64>()
+                / (s1 - s0).max(1) as f64;
+            hf_blk_rms.push(ms.sqrt().max(1e-12));
+        }
+        hf_blk_rms.sort_by(|a, b| a.total_cmp(b));
+        hf_blk_rms[hf_blk_rms.len() / 4].max(1e-12)
+    } else {
+        amb_rms
+    };
+
+    // Flag candidate impulsive blocks (high HF spike AND impulsive crest/kurtosis OR peak >> ambient)
     let mut flagged = vec![false; n_blocks];
     for b in 0..n_blocks {
-        if hf_rms[b] > hf_thresh && (crest[b] >= cfg.crest_threshold || kurtosis[b] >= 5.0) {
+        if hf_rms[b] > hf_thresh
+            && (crest[b] >= cfg.crest_threshold
+                || kurtosis[b] >= 5.0
+                || block_peak[b] >= 3.2 * amb_rms)
+        {
+            flagged[b] = true;
+        }
+    }
+
+    // Bridge 1-block (~0.4 ms) gaps between LF-anchored shrimp precursor and main cavitation collapse
+    // so a precursor doublet is masked and counted as 1 unified snap without touching nearby HF clicks.
+    if use_lf_anchor && n_blocks >= 3 {
+        let mut to_bridge = Vec::new();
+        for b in 1..(n_blocks - 1) {
+            if !flagged[b] && flagged[b - 1] && flagged[b + 1] {
+                let s0 = b * win;
+                let s1 = (s0 + win).min(n);
+                let lf_ms = lf_band[s0..s1].iter().map(|v| v * v).sum::<f64>()
+                    / (s1 - s0).max(1) as f64;
+                let hf_ms = hp_2k[s0..s1].iter().map(|v| v * v).sum::<f64>()
+                    / (s1 - s0).max(1) as f64;
+                let lf_ratio = lf_ms.sqrt() / hf_ms.sqrt().max(1e-18);
+                if lf_ratio >= cfg.lf_anchor_min_ratio * 0.5 {
+                    to_bridge.push(b);
+                }
+            }
+        }
+        for b in to_bridge {
             flagged[b] = true;
         }
     }
 
     // Evaluate contiguous impulsive events with cavitation LF anchor & precursor doublet physics
     let min_gain = 10.0_f64.powf(cfg.attenuation_db.clamp(-80.0, -3.0) / 20.0);
-    let taper_samps = ((cfg.taper_ms.clamp(0.1, 10.0) / 1000.0) * sample_rate).round() as usize;
+    let taper_samps = ((eff_taper_ms / 1000.0) * sample_rate).round() as usize;
     let taper_samps = taper_samps.clamp(2, win);
     let pre_min_off = ((150e-6) * sample_rate).round() as usize;
     let pre_max_off = ((400e-6) * sample_rate).round() as usize;
@@ -310,6 +402,7 @@ pub fn detect_and_mask_impulses(
     let mut blanked_samples = 0usize;
     let mut precursor_doublets_detected = 0usize;
     let mut preserved_nbhf_clicks = 0usize;
+    let mut blanked_intervals_sec: Vec<(f64, f64)> = Vec::new();
 
     let mut b = 0usize;
     while b < n_blocks {
@@ -322,10 +415,10 @@ pub fn detect_and_mask_impulses(
             let s0 = b_start * win;
             let s1 = (b_end * win).min(n);
 
-            // Check for 150–400 µs claw-closure precursor doublet before the main collapse peak
-            let has_precursor = if cfg.check_precursor_doublet && !hp_2k.is_empty() && pre_max_off > pre_min_off {
-                let mut peak_idx = s0;
-                let mut main_peak = 0.0_f64;
+            // Locate the exact impulse peak inside [s0..s1] for precursor & tight peak-core LF anchor check
+            let mut peak_idx = s0;
+            let mut main_peak = 0.0_f64;
+            if !hp_2k.is_empty() {
                 for (offset, &val) in hp_2k[s0..s1].iter().enumerate() {
                     let av = val.abs();
                     if av > main_peak {
@@ -333,6 +426,10 @@ pub fn detect_and_mask_impulses(
                         peak_idx = s0 + offset;
                     }
                 }
+            }
+
+            // Check for 150–400 µs claw-closure precursor doublet before the main collapse peak
+            let has_precursor = if cfg.check_precursor_doublet && !hp_2k.is_empty() && pre_max_off > pre_min_off {
                 if peak_idx >= pre_max_off && main_peak > 1e-12 {
                     let p0 = peak_idx - pre_max_off;
                     let p1 = peak_idx - pre_min_off;
@@ -360,17 +457,22 @@ pub fn detect_and_mask_impulses(
                 false
             };
 
-            // Verify 2–10 kHz low-frequency cavitation anchor to avoid blanking NBHF odontocete clicks
+            // Verify 2–10 kHz low-frequency cavitation anchor on the ±100 µs peak core
+            // (clamped to [0..n] so boundary peaks still capture a clean 2–10 kHz cycle without
+            // pulling in distant neighboring clicks).
             if use_lf_anchor {
-                let lf_ms = lf_band[s0..s1].iter().map(|v| v * v).sum::<f64>()
-                    / (s1 - s0).max(1) as f64;
-                let hf_ms = hp_2k[s0..s1].iter().map(|v| v * v).sum::<f64>()
-                    / (s1 - s0).max(1) as f64;
+                let core_half = ((100e-6) * sample_rate).round().max(4.0) as usize;
+                let c0 = peak_idx.saturating_sub(core_half);
+                let c1 = (peak_idx + core_half + 1).min(n).max(c0 + 1);
+                let lf_ms = lf_band[c0..c1].iter().map(|v| v * v).sum::<f64>()
+                    / (c1 - c0).max(1) as f64;
+                let hf_ms = hp_2k[c0..c1].iter().map(|v| v * v).sum::<f64>()
+                    / (c1 - c0).max(1) as f64;
                 let lf_ratio = (lf_ms.sqrt()) / (hf_ms.sqrt().max(1e-18));
                 let effective_min = if has_precursor {
-                    cfg.lf_anchor_min_ratio * 0.5
+                    cfg.lf_anchor_min_ratio.max(0.22)
                 } else {
-                    cfg.lf_anchor_min_ratio
+                    cfg.lf_anchor_min_ratio.max(0.28)
                 };
                 if lf_ratio < effective_min {
                     preserved_nbhf_clicks += 1;
@@ -383,9 +485,23 @@ pub fn detect_and_mask_impulses(
             }
             impulses_blanked += 1;
             blanked_samples += s1 - s0;
+            blanked_intervals_sec.push((s0 as f64 / sample_rate, s1 as f64 / sample_rate));
+
+            // Attenuate flagged shrimp snap smoothly down to HF ambient floor rather than
+            // punching a -40 dB dead-silence crater that collapses downstream median noise floors.
+            let span_hf_rms = if !hp_2k.is_empty() {
+                (hp_2k[s0..s1].iter().map(|v| v * v).sum::<f64>() / (s1 - s0).max(1) as f64)
+                    .sqrt()
+                    .max(1e-12)
+            } else {
+                (clean_in[s0..s1].iter().map(|v| v * v).sum::<f64>() / (s1 - s0).max(1) as f64)
+                    .sqrt()
+                    .max(1e-12)
+            };
+            let eff_gain = min_gain.max((amb_hf_rms * 0.70 / span_hf_rms).min(0.18));
 
             for slot in &mut gain[s0..s1] {
-                *slot = min_gain;
+                *slot = (*slot).min(eff_gain);
             }
             // Smooth raised-cosine fade-out before s0
             let fade_in_start = s0.saturating_sub(taper_samps);
@@ -393,7 +509,7 @@ pub fn detect_and_mask_impulses(
             for i in 0..len_l {
                 let frac = (i as f64 + 1.0) / (len_l as f64 + 1.0);
                 let w = 0.5 * (1.0 + (PI * frac).cos()); // 1 -> 0
-                let g = min_gain + (1.0 - min_gain) * w;
+                let g = eff_gain + (1.0 - eff_gain) * w;
                 gain[fade_in_start + i] = gain[fade_in_start + i].min(g);
             }
             // Smooth raised-cosine fade-in after s1
@@ -402,7 +518,7 @@ pub fn detect_and_mask_impulses(
             for i in 0..len_r {
                 let frac = (i as f64 + 1.0) / (len_r as f64 + 1.0);
                 let w = 0.5 * (1.0 - (PI * frac).cos()); // 0 -> 1
-                let g = min_gain + (1.0 - min_gain) * w;
+                let g = eff_gain + (1.0 - eff_gain) * w;
                 gain[s1 + i] = gain[s1 + i].min(g);
             }
         } else {
@@ -410,7 +526,7 @@ pub fn detect_and_mask_impulses(
         }
     }
 
-    let cleaned_samples: Vec<f64> = samples
+    let cleaned_samples: Vec<f64> = clean_in
         .iter()
         .zip(gain.iter())
         .map(|(&s, &g)| s * g)
@@ -449,6 +565,7 @@ pub fn detect_and_mask_impulses(
         precursor_doublets_detected,
         preserved_nbhf_clicks,
         nyquist_warning,
+        blanked_intervals_sec,
     }
 }
 

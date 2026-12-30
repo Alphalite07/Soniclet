@@ -71,7 +71,7 @@ pub fn classify_clicks_pamguard(
         PamGuardClickPreset::NbhfPorpoiseKogia => ((110_000.0, 150_000.0), (40_000.0, 90_000.0), 6.0, -999.0),
         PamGuardClickPreset::BeakedWhaleSweep => ((25_000.0, 55_000.0), (2_000.0, 18_000.0), 10.0, 3.0),
         PamGuardClickPreset::SpermWhale => ((2_000.0, 15_000.0), (20_000.0, 40_000.0), 4.0, -999.0),
-        PamGuardClickPreset::Delphinid => ((15_000.0, 80_000.0), (1_000.0, 10_000.0), 3.0, -999.0),
+        PamGuardClickPreset::Delphinid => ((15_000.0, 80_000.0), (1_000.0, 10_000.0), 6.0, -999.0),
     };
 
     // Pre-design bandpass filter for Beaked Whale FM sweep core measurement
@@ -525,7 +525,10 @@ pub fn denoise_spectrogram_4stage(
         }
     }
 
-    // Stage 2: Per-frequency dual-alpha adaptive background subtraction (q25 init)
+    // Stage 2: Per-frequency Huber-clamped dual-alpha adaptive background subtraction
+    // Initialized at per-frequency temporal median (not q25) and symmetrically clamped on
+    // downward Rayleigh fades so deep -20 dB spectral nulls cannot latch `bg[b]` downward
+    // and fabricate phantom horizontal whistles in stationary noise.
     let mut bg = vec![0.0_f64; nb];
     let mut col_buf = Vec::with_capacity(nt);
     for b in 0..nb {
@@ -534,21 +537,21 @@ pub fn denoise_spectrogram_4stage(
             col_buf.push(s1[t * nb + b]);
         }
         col_buf.sort_by(|a, c| a.total_cmp(c));
-        bg[b] = col_buf[col_buf.len() / 4];
+        bg[b] = col_buf[col_buf.len() / 2];
     }
 
     let mut s2 = vec![0.0_f64; nt * nb];
-    let alpha_below = 0.15_f64;
-    let alpha_above = 0.01_f64;
+    let alpha_bg = 0.05_f64;
+    let alpha_sig = 0.005_f64;
     for t in 0..nt {
         for b in 0..nb {
             let val = s1[t * nb + b];
             let snr = val - bg[b];
             s2[t * nb + b] = snr;
-            if snr >= 5.0 {
-                bg[b] += alpha_above * (val - bg[b]);
+            if snr >= 6.0 {
+                bg[b] += alpha_sig * snr.min(6.0);
             } else {
-                bg[b] += alpha_below * (val - bg[b]);
+                bg[b] += alpha_bg * snr.clamp(-3.0, 3.0);
             }
         }
     }
@@ -825,7 +828,7 @@ pub fn run_whistle_and_moan(
             let mut devs: Vec<f64> = sample.iter().map(|&v| (v - grid_med).abs()).collect();
             devs.sort_by(|a, b| a.total_cmp(b));
             let grid_sigma = 1.4826 * devs[devs.len() / 2];
-            (cfg.snr_threshold_db + 3.0).max(grid_med + 5.0 * grid_sigma)
+            (cfg.snr_threshold_db + 3.0).max(grid_med + 6.0 * grid_sigma)
         } else {
             cfg.snr_threshold_db + 3.0
         }
@@ -840,7 +843,12 @@ pub fn run_whistle_and_moan(
         }
         let max_snr = tr.snrs.iter().copied().fold(0.0_f64, f64::max);
         let mean_snr = tr.snrs.iter().sum::<f64>() / tr.snrs.len() as f64;
-        if max_snr < min_peak_snr || mean_snr < cfg.snr_threshold_db + 1.0 {
+        let req_mean = if tr.points.len() <= 8 {
+            cfg.snr_threshold_db + 2.5
+        } else {
+            cfg.snr_threshold_db + 1.5
+        };
+        if max_snr < min_peak_snr || mean_snr < req_mean {
             continue;
         }
         let start_t = tr.points.first().unwrap().0;
@@ -868,7 +876,7 @@ pub fn run_whistle_and_moan(
                 err_cnt += 1;
             }
             let mean_curv_hz = err_sum / err_cnt.max(1) as f64;
-            let max_curv_hz = (df * 3.5).max(180.0);
+            let max_curv_hz = (df * 2.5).max(150.0);
             if mean_curv_hz > max_curv_hz {
                 continue;
             }
@@ -1324,6 +1332,9 @@ pub fn estimate_tdoa_bearing_gcc_phat(
     if n < 16 || sample_rate <= 0.0 || hydrophone_spacing_m <= 0.0 || sound_speed_mps <= 0.0 {
         return None;
     }
+    if ch0[..n].iter().any(|v| !v.is_finite()) || ch1[..n].iter().any(|v| !v.is_finite()) {
+        return None;
+    }
     let max_delay_sec = hydrophone_spacing_m / sound_speed_mps;
     let max_lag = ((max_delay_sec * sample_rate).ceil() as isize).clamp(1, (n / 2) as isize);
 
@@ -1438,6 +1449,9 @@ pub fn estimate_tdoa_bearing(
     if n < 16 || sample_rate <= 0.0 || hydrophone_spacing_m <= 0.0 || sound_speed_mps <= 0.0 {
         return None;
     }
+    if ch0[..n].iter().any(|v| !v.is_finite()) || ch1[..n].iter().any(|v| !v.is_finite()) {
+        return None;
+    }
     let max_delay_sec = hydrophone_spacing_m / sound_speed_mps;
     let max_lag = ((max_delay_sec * sample_rate).ceil() as isize).clamp(1, (n / 3) as isize);
 
@@ -1445,7 +1459,10 @@ pub fn estimate_tdoa_bearing(
     let m1 = ch1[..n].iter().sum::<f64>() / n as f64;
     let norm0 = ch0[..n].iter().map(|&v| (v - m0).powi(2)).sum::<f64>().sqrt();
     let norm1 = ch1[..n].iter().map(|&v| (v - m1).powi(2)).sum::<f64>().sqrt();
-    let denom = (norm0 * norm1).max(1e-18);
+    if !norm0.is_finite() || !norm1.is_finite() || norm0 <= 1e-12 || norm1 <= 1e-12 {
+        return None;
+    }
+    let denom = norm0 * norm1;
 
     let mut xcorr = Vec::with_capacity((2 * max_lag + 1) as usize);
     let mut best_idx = 0usize;

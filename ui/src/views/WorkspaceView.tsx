@@ -33,6 +33,7 @@ import { sonicBackend } from '../backend/SonicBackend';
 import { DetectorConfigDrawer } from '../components/DetectorConfigDrawer';
 import type { MicroscopeTarget } from '../components/DetectionMicroscopeModal';
 import { GlassBoxPanel } from '../components/GlassBoxPanel';
+import { SanityGuardBanner } from '../components/SanityGuardBanner';
 import { SpectrogramCanvas } from '../components/SpectrogramCanvas';
 import { Surface3DCanvas } from '../components/Surface3DCanvas';
 import { WaveformStrip } from '../components/WaveformStrip';
@@ -355,6 +356,7 @@ interface WorkspaceViewProps {
       rangeEndSec?: number;
       replace?: boolean;
       paramsJson?: string;
+      shrimpVetoOverride?: boolean;
     },
   ) => void;
   onCancelDetector?: () => void;
@@ -489,6 +491,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   const [detAdvancedParams, setDetAdvancedParams] = useState<Record<string, number | boolean | string>>(
     () => buildDefaultDetectorParams('bled'),
   );
+  const [sanityDismissed, setSanityDismissed] = useState(false);
   const [multiLineRows, setMultiLineRows] = useState(3);
   const nyqHz = Math.max(50, (summary?.sampleRateHz ?? 48000) * 0.5);
   const totalDur = summary?.durationSec ?? 0;
@@ -839,6 +842,55 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   const nyqWarning = Boolean(activeDetOpt?.minNyqHz && nyqHz < activeDetOpt.minNyqHz);
 
   const title = summary?.name ?? 'Untitled Recording';
+
+  // Reset Sanity Guard banner dismissal whenever fresh detector telemetry arrives
+  React.useEffect(() => {
+    setSanityDismissed(false);
+  }, [telemetry]);
+
+  const handleSanityAction = (actionParam: string) => {
+    const safeStart = Math.max(0, Math.min(totalDur, rangeStartSec));
+    const safeEnd = Math.max(safeStart + 0.1, Math.min(totalDur, rangeEndSec));
+    const baseOpts = {
+      lowHz: detLowHz,
+      highHz: detHighHz,
+      fullFile: detScope === 'full',
+      scope: detScope,
+      rangeStartSec: detScope === 'range' ? safeStart : undefined,
+      rangeEndSec: detScope === 'range' ? safeEnd : undefined,
+      replace: true,
+    };
+    if (actionParam === 'enable_shrimp_veto') {
+      onChangeParams({ shrimpVetoEnabled: true });
+      onRunDetector(detectorMethod, detectorSnrDb, {
+        ...baseOpts,
+        paramsJson: JSON.stringify(detAdvancedParams),
+        shrimpVetoOverride: true,
+      });
+    } else if (actionParam === 'raise_threshold_4db') {
+      const nextSnr = Math.min(30, Number((detectorSnrDb + 4).toFixed(1)));
+      setDetectorSnrDb(nextSnr);
+      const nextAdv: Record<string, number | boolean | string> = { ...detAdvancedParams };
+      if ('snr_threshold_db' in nextAdv) nextAdv.snr_threshold_db = nextSnr;
+      if ('snr_db' in nextAdv) nextAdv.snr_db = nextSnr;
+      if ('threshold_db' in nextAdv) nextAdv.threshold_db = nextSnr;
+      setDetAdvancedParams(nextAdv);
+      onRunDetector(detectorMethod, nextSnr, {
+        ...baseOpts,
+        paramsJson: JSON.stringify(nextAdv),
+      });
+    } else if (actionParam === 'switch_snr_mode') {
+      const nextAdv: Record<string, number | boolean | string> = {
+        ...detAdvancedParams,
+        threshold_mode: 'snr_db',
+      };
+      setDetAdvancedParams(nextAdv);
+      onRunDetector(detectorMethod, detectorSnrDb, {
+        ...baseOpts,
+        paramsJson: JSON.stringify(nextAdv),
+      });
+    }
+  };
 
   const triggerDetectorRun = () => {
     const safeStart = Math.max(0, Math.min(totalDur, rangeStartSec));
@@ -1527,6 +1579,15 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             </button>
           )}
         </div>
+      )}
+
+      {/* Runtime Sanity & Saturation Guard Banner (visible across all 14 workspace submodes) */}
+      {!sanityDismissed && (
+        <SanityGuardBanner
+          report={telemetry?.sanity_report}
+          onAction={handleSanityAction}
+          onDismiss={() => setSanityDismissed(true)}
+        />
       )}
 
       {/* Wave 3: Compact Manual Whistle Contour Tracer & ROCCA/NLP Analysis Card */}

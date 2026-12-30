@@ -57,6 +57,12 @@ pub fn localize_2d_tdoa(
     if n < 3 || !sound_speed_mps.is_finite() || sound_speed_mps <= 0.0 {
         return None;
     }
+    if hydrophone_xy
+        .iter()
+        .any(|p| !p[0].is_finite() || !p[1].is_finite())
+    {
+        return None;
+    }
 
     let dt_rel: Vec<f64> = if tdoas_sec.len() == n - 1 {
         tdoas_sec.to_vec()
@@ -67,6 +73,16 @@ pub fn localize_2d_tdoa(
     };
     if dt_rel.iter().any(|v| !v.is_finite()) {
         return None;
+    }
+    // Physical triangle-inequality guard: |t_i - t_0| cannot exceed baseline ||h_i - h_0|| / c
+    for i in 1..n {
+        let baseline = ((hydrophone_xy[i][0] - hydrophone_xy[0][0]).powi(2)
+            + (hydrophone_xy[i][1] - hydrophone_xy[0][1]).powi(2))
+        .sqrt();
+        let max_dt = baseline / sound_speed_mps;
+        if dt_rel[i - 1].abs() > max_dt * 1.05 + 1e-6 {
+            return None;
+        }
     }
 
     // Compute array centroid and characteristic baseline radius for multi-start seeding
@@ -559,6 +575,22 @@ pub fn localize_3d_tdoa_with_uncertainty(
     }
     if dt_slice.iter().any(|t| !t.is_finite()) {
         return Err("TDOA values must all be finite".into());
+    }
+    // Physical triangle-inequality guard: |t_i - t_0| cannot exceed baseline ||h_i - h_0|| / c
+    for i in 1..n {
+        let baseline = ((hydrophones[i][0] - hydrophones[0][0]).powi(2)
+            + (hydrophones[i][1] - hydrophones[0][1]).powi(2)
+            + (hydrophones[i][2] - hydrophones[0][2]).powi(2))
+        .sqrt();
+        let max_dt = baseline / sound_speed;
+        if dt_slice[i - 1].abs() > max_dt * 1.05 + 1e-6 {
+            return Err(format!(
+                "Physically impossible TDOA for hydrophone {}: |{:.4} s| exceeds max acoustic baseline/c ({:.4} s)",
+                i,
+                dt_slice[i - 1],
+                max_dt
+            ));
+        }
     }
 
     let cx = hydrophones.iter().map(|p| p[0]).sum::<f64>() / n as f64;
