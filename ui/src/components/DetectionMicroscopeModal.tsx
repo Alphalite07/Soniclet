@@ -65,16 +65,17 @@ export const DetectionMicroscopeModal: React.FC<DetectionMicroscopeModalProps> =
         target.snrDb ?? 0,
       )
       .then((res) => {
-        if (!cancelled) setBundle(res);
+        if (!cancelled) {
+          setBundle(res);
+          setLoading(false);
+        }
       })
       .catch((err) => {
         if (!cancelled) {
           setError(err instanceof Error ? err.message : String(err));
           setBundle(null);
+          setLoading(false);
         }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
       });
     return () => {
       cancelled = true;
@@ -223,7 +224,7 @@ export const DetectionMicroscopeModal: React.FC<DetectionMicroscopeModalProps> =
       ctx.fillText(`${tVal.toFixed(2)}ms`, Math.max(padL, x - 16 * dpr), h - 6 * dpr);
     }
     ctx.fillText('Amp', 4 * dpr, padT + 10 * dpr);
-  }, [bundle]);
+  }, [bundle, loading]);
 
   // Q2: Calibrated PSD Spectrum with -3 dB and -10 dB Bandwidth Guides + Peak/Centroid Callouts
   useEffect(() => {
@@ -363,7 +364,7 @@ export const DetectionMicroscopeModal: React.FC<DetectionMicroscopeModalProps> =
     }
     ctx.fillText(`${yMax.toFixed(0)}dB`, 3 * dpr, padT + 9 * dpr);
     ctx.fillText(`${yMin.toFixed(0)}dB`, 3 * dpr, padT + ph);
-  }, [bundle]);
+  }, [bundle, loading]);
 
   // Q3: Analytic-Signal SPWVD Wigner-Ville Distribution Heatmap
   useEffect(() => {
@@ -400,7 +401,7 @@ export const DetectionMicroscopeModal: React.FC<DetectionMicroscopeModalProps> =
       }
     }
     ctx.putImageData(img, 0, 0);
-  }, [bundle, colormap]);
+  }, [bundle, loading, colormap]);
 
   if (!target) return null;
 

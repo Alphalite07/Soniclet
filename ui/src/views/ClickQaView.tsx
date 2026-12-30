@@ -90,6 +90,9 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
   const [bulkIds, setBulkIds] = useState<Set<string>>(new Set());
   const [relabelText, setRelabelText] = useState('');
   const [loading, setLoading] = useState(false);
+  const [reclassBusy, setReclassBusy] = useState(false);
+  const [reclassSummary, setReclassSummary] = useState<string | null>(null);
+  const [mhtTrainCount, setMhtTrainCount] = useState<number | null>(null);
 
   // Wave 3: 3D Volumetric TDOA state
   const [tdoaHydrophones, setTdoaHydrophones] = useState<[number, number, number][]>(
@@ -169,9 +172,30 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
     }
   };
 
+  const handleOfflineReclassify = async (mode: 'mht' | 'matched_template') => {
+    if (clicks.length === 0) return;
+    setReclassBusy(true);
+    try {
+      const res = await sonicBackend.reclassifyClicksOffline(mode);
+      setReclassSummary(res.summary);
+      if (res.mht) {
+        setMhtTrainCount(res.mht.trains.length);
+      }
+      onLog?.(res.summary);
+    } catch (err) {
+      setReclassSummary(
+        `Offline re-classification failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setReclassBusy(false);
+    }
+  };
+
   const runAnalysis = useCallback(async () => {
     if (!summary) return;
     setLoading(true);
+    setReclassSummary(null);
+    setMhtTrainCount(null);
     try {
       const fullFile = scope === 'full';
       const span = fullFile ? summary.durationSec : Math.min(summary.durationSec, 15.0);
@@ -433,10 +457,42 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
             {loading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
             Run Click QA
           </button>
+          <button
+            type="button"
+            disabled={clicks.length === 0 || reclassBusy || loading}
+            onClick={() => void handleOfflineReclassify('mht')}
+            title="PAMGuard Offline Adaptive MHT Click Train Detector (re-runs on cached clicks)"
+            className="px-2 py-1.5 rounded-sm bg-[var(--bg-surface)] border border-[var(--border)] hover:border-[var(--accent)] text-[11px] text-[var(--text-primary)] disabled:opacity-40"
+          >
+            Offline MHT Trains
+          </button>
+          <button
+            type="button"
+            disabled={clicks.length === 0 || reclassBusy || loading}
+            onClick={() => void handleOfflineReclassify('matched_template')}
+            title="PAMGuard Offline Matched-Template Match/Reject Click Re-Classifier"
+            className="px-2 py-1.5 rounded-sm bg-[var(--bg-surface)] border border-[var(--border)] hover:border-[var(--accent)] text-[11px] text-[var(--text-primary)] disabled:opacity-40"
+          >
+            Offline Match/Reject
+          </button>
             </>
           )}
         </div>
       </div>
+
+      {subTab === 'qa' && reclassSummary && (
+        <div
+          data-testid="clickqa-reclassify-summary"
+          className="px-3 py-2 rounded-sm bg-[var(--accent-soft)] border border-[var(--accent)]/40 text-[11.5px] font-mono-num text-[var(--text-primary)] flex items-center justify-between gap-2"
+        >
+          <span>{reclassSummary}</span>
+          {mhtTrainCount !== null && (
+            <span className="px-2 py-0.5 rounded-xs bg-[var(--bg-surface)] border border-[var(--border)] text-[var(--accent)] shrink-0">
+              {mhtTrainCount} MHT train{mhtTrainCount === 1 ? '' : 's'}
+            </span>
+          )}
+        </div>
+      )}
 
       {subTab === 'localization' ? (
         <div className="space-y-4">

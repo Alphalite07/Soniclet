@@ -248,9 +248,17 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
       ? Math.max(0.02, Math.min(0.98, splitX))
       : -1;
 
+  // Compute independent display dB range ONCE per altTile (0 IPC, 0 texImage2D on split drag!)
+  const altDbRange = useMemo(() => {
+    if (!altTile || altTile.data.length === 0) return null;
+    return computeAutoDbRange(altTile, 0, 1, 0, 1);
+  }, [altTile]);
+
   const uniformsRef = useRef<SpectrogramRenderUniforms>({
     minDb: params.minDb,
     maxDb: params.maxDb,
+    altMinDb: altDbRange?.minDb,
+    altMaxDb: altDbRange?.maxDb,
     brightness: params.brightness,
     contrast: params.contrast,
     colormap: params.colormap,
@@ -268,6 +276,8 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
   uniformsRef.current = {
     minDb: params.minDb,
     maxDb: params.maxDb,
+    altMinDb: altDbRange?.minDb,
+    altMaxDb: altDbRange?.maxDb,
     brightness: params.brightness,
     contrast: params.contrast,
     colormap: params.colormap,

@@ -29,6 +29,10 @@ import {
 } from 'lucide-react';
 import { parseUrlLaunchConfig, sonicBackend } from './backend/SonicBackend';
 import { type CommandItem, CommandPalette } from './components/CommandPalette';
+import {
+  DetectionMicroscopeModal,
+  type MicroscopeTarget,
+} from './components/DetectionMicroscopeModal';
 import { DiagnosticsDrawer } from './components/DiagnosticsDrawer';
 import { PanelErrorBoundary } from './components/ErrorBoundary';
 import { InspectorDrawer } from './components/InspectorDrawer';
@@ -42,8 +46,10 @@ import type {
   ClearCacheResult,
   DetectorHit,
   DetectorScope,
+  DetectorTelemetryBundle,
   DiagnosticEntry,
   DspParams,
+  GroundTruthEvent,
   HpssMode,
   HubTabId,
   PcenParams,
@@ -56,6 +62,7 @@ import type {
   SpeciesPreset,
   SpectrogramTile,
   SubModeId,
+  SyntheticSceneMeta,
   TelemetryState,
   ThemeId,
   UserSettings,
@@ -318,6 +325,10 @@ export const App: React.FC = () => {
   const [selectedRowId, setSelectedRowId] = useState<string | null>(null);
   const [hits, setHits] = useState<DetectorHit[]>([]);
   const [densityHistogram, setDensityHistogram] = useState<number[] | undefined>(undefined);
+  const [lastTelemetry, setLastTelemetry] = useState<DetectorTelemetryBundle | null>(null);
+  const [groundTruth, setGroundTruth] = useState<GroundTruthEvent[]>([]);
+  const [syntheticSceneMeta, setSyntheticSceneMeta] = useState<SyntheticSceneMeta | null>(null);
+  const [microscopeTarget, setMicroscopeTarget] = useState<MicroscopeTarget | null>(null);
 
   // Strict 1-in-flight tile coalescer & lock-free scrubbing refs
   interface TileFetchRequest {
@@ -742,6 +753,10 @@ export const App: React.FC = () => {
       setIsPaused(false);
       setHits([]);
       setDensityHistogram(undefined);
+      setLastTelemetry(null);
+      setGroundTruth([]);
+      setSyntheticSceneMeta(null);
+      setMicroscopeTarget(null);
       setLtsaTile(null);
       ltsaTileRef.current = null;
       ltsaCacheKeyRef.current = null;
@@ -790,6 +805,10 @@ export const App: React.FC = () => {
     setSelectedRowId(null);
     setHits([]);
     setDensityHistogram(undefined);
+    setLastTelemetry(null);
+    setGroundTruth([]);
+    setSyntheticSceneMeta(null);
+    setMicroscopeTarget(null);
     tileGenRef.current++;
     pendingTileReqRef.current = null;
     if (settledTimerRef.current !== null) {
@@ -1918,6 +1937,11 @@ export const App: React.FC = () => {
         })
         .then((res) => {
           setHits((prev) => (shouldReplace ? res.hits : [...prev, ...res.hits]));
+          if (res.telemetry) {
+            setLastTelemetry(res.telemetry);
+          } else if (shouldReplace) {
+            setLastTelemetry(null);
+          }
           if (res.densityHistogram && res.densityHistogram.length > 0) {
             setDensityHistogram(res.densityHistogram);
           } else if (shouldReplace) {
@@ -1991,9 +2015,113 @@ export const App: React.FC = () => {
     ],
   );
 
+  const handleLoadSyntheticScene = useCallback(
+    async (sceneId: string, snrDb: number) => {
+      try {
+        const res = await sonicBackend.loadSyntheticProofScene(sceneId, snrDb);
+        applyLoadedSummary(
+          res.summary,
+          true,
+          `Loaded synthetic proof scene: ${res.scene.title} (+${res.scene.snr_db} dB)`,
+        );
+        setGroundTruth(res.ground_truth);
+        setSyntheticSceneMeta(res.scene);
+
+        const rec = (res.scene.recommended_detector ?? '').toLowerCase();
+        const nyq = Math.max(50, res.summary.sampleRateHz * 0.5);
+        let detId = 'bled';
+        let lowHz = nyq <= 2500 ? 15 : 200;
+        let highHz = nyq <= 2500 ? Math.min(nyq * 0.9, 300) : Math.min(nyq * 0.95, 4000);
+        let detSnr = 6.0;
+        if (rec.includes('whistle')) {
+          detId = 'whistle';
+          lowHz = Math.min(nyq * 0.25, 1500);
+          highHz = Math.min(nyq * 0.96, 18000);
+          detSnr = 6.0;
+        } else if (rec.includes('spice') || rec.includes('click')) {
+          detId = 'spice';
+          lowHz = Math.min(nyq * 0.3, 10000);
+          highHz = Math.min(nyq * 0.96, 48000);
+          detSnr = 8.0;
+        } else if (rec.includes('sperm') || rec.includes('ipi')) {
+          detId = 'sperm_ipi';
+          lowHz = Math.min(nyq * 0.2, 2000);
+          highHz = Math.min(nyq * 0.95, 16000);
+          detSnr = 6.0;
+        } else if (rec.includes('bearing') || rec.includes('tdoa') || rec.includes('loc')) {
+          detId = 'bearing';
+          lowHz = Math.min(nyq * 0.1, 50);
+          highHz = Math.min(nyq * 0.9, 4000);
+          detSnr = 6.0;
+        } else if (nyq <= 2500) {
+          detId = 'bled';
+          lowHz = 15;
+          highHz = Math.min(nyq * 0.9, 300);
+          detSnr = 5.0;
+        }
+
+        setDetectorBusy(true);
+        try {
+          const detOut = await sonicBackend.runDetectorsAsync(
+            detId,
+            0,
+            0,
+            res.summary.durationSec,
+            params,
+            detSnr,
+            { lowHz, highHz, fullFile: false },
+          );
+          setHits(detOut.hits);
+          setLastTelemetry(detOut.telemetry ?? null);
+          if (detOut.densityHistogram && detOut.densityHistogram.length > 0) {
+            setDensityHistogram(detOut.densityHistogram);
+          }
+          const rows: SelectionRow[] = detOut.hits.map((h) => ({
+            id: h.id,
+            beginTimeSec: Number(h.tStart.toFixed(3)),
+            endTimeSec: Number(h.tEnd.toFixed(3)),
+            lowFreqHz: Math.round(h.fLow),
+            highFreqHz: Math.round(h.fHigh),
+            peakFreqHz: Math.round(h.peakFreqHz ?? (h.fLow + h.fHigh) * 0.5),
+            deltaTimeMs: Math.max(1, Math.round((h.tEnd - h.tStart) * 1000)),
+            deltaFreqHz: Math.max(1, Math.round(h.fHigh - h.fLow)),
+            snrDb: h.snrDb ?? 0,
+            label: h.detector,
+            species: h.label,
+            status: 'unreviewed',
+            confidence: h.score,
+            source: 'detector',
+            channel: 0,
+            notes: h.notes ?? '',
+          }));
+          setSelections(rows);
+          showToast(
+            `${res.scene.title}: ${detOut.hits.length} detections vs ${res.ground_truth.length} ground-truth events`,
+            'ok',
+          );
+          logDiag(
+            `Glass-Box proof scene '${res.scene.id}' (+${res.scene.snr_db} dB): ran ${detId} → ${detOut.hits.length} hits vs ${res.ground_truth.length} GT [${detOut.computeMs.toFixed(1)} ms]`,
+            'info',
+            'GlassBox',
+          );
+        } finally {
+          setDetectorBusy(false);
+        }
+      } catch (err) {
+        logDiag(
+          `Synthetic proof scene failed: ${err instanceof Error ? err.message : String(err)}`,
+          'error',
+          'GlassBox',
+        );
+      }
+    },
+    [applyLoadedSummary, params, showToast, logDiag],
+  );
+
   const handleClearHits = useCallback(() => {
     setHits([]);
     setDensityHistogram(undefined);
+    setLastTelemetry(null);
     const hasDetectorRows = selections.some((s) => s.source === 'detector');
     if (hasDetectorRows) {
       const remaining = selections.filter((s) => s.source !== 'detector');
@@ -3131,6 +3259,9 @@ export const App: React.FC = () => {
                 selections={selections}
                 selectedRowId={selectedRowId}
                 hits={hits}
+                telemetry={lastTelemetry}
+                groundTruth={groundTruth}
+                syntheticSceneMeta={syntheticSceneMeta}
                 densityHistogram={densityHistogram}
                 segmentationMask={segmentationMask}
                 globalWaveformPeak={globalWaveformPeak}
@@ -3200,6 +3331,12 @@ export const App: React.FC = () => {
                 onExportRaven={() => void sonicBackend.exportSelections('raven_tsv', selections)}
                 onLoadDemo={(idx) => void handleLoadDemo(idx)}
                 onOpenFile={triggerOpenFile}
+                onInspectDetection={setMicroscopeTarget}
+                onLoadSyntheticScene={handleLoadSyntheticScene}
+                onClearGroundTruth={() => {
+                  setGroundTruth([]);
+                  setSyntheticSceneMeta(null);
+                }}
               />
             )}
             {view === 'flowchart' && (
@@ -3461,6 +3598,18 @@ export const App: React.FC = () => {
       />
 
       <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+
+      <DetectionMicroscopeModal
+        target={microscopeTarget}
+        channel={activeChannel}
+        colormap={params.colormap}
+        onClose={() => setMicroscopeTarget(null)}
+        onPlayRange={(s, e) => handlePlayRange(s, e, false)}
+        onVerifySelection={(id, status) =>
+          pushSelectionHistory(selections.map((row) => (row.id === id ? { ...row, status } : row)))
+        }
+        onRelabelSelection={(id, sp) => handleUpdateSelection(id, { species: sp })}
+      />
 
       {/* Go To Time Quick Jump Popover (Ctrl+G) */}
       {goToOpen && summary && (

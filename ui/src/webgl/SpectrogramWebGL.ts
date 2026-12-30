@@ -32,6 +32,8 @@ uniform int u_hasAltTex;
 uniform float u_splitX;
 uniform float u_minDb;
 uniform float u_maxDb;
+uniform float u_altMinDb;
+uniform float u_altMaxDb;
 uniform float u_brightness;
 uniform float u_contrast;
 uniform int u_colormap;
@@ -131,6 +133,8 @@ void main() {
 
   float ux = v_uv.x * u_uvScale.x + u_uvOffset.x;
   float db;
+  float effMinDb = u_minDb;
+  float effMaxDb = u_maxDb;
   bool useAlt = (u_hasAltTex == 1) && (u_splitX >= 0.0) && (v_uv.x > u_splitX);
   if (ux < 0.0 || ux > 1.0) {
     if (u_hasUnderlay == 1) {
@@ -148,6 +152,8 @@ void main() {
     float aux = v_uv.x * u_altUvScale.x + u_altUvOffset.x;
     if (aux >= 0.0 && aux <= 1.0) {
       db = texture(u_altTex, vec2(aux, y)).r;
+      effMinDb = u_altMinDb;
+      effMaxDb = u_altMaxDb;
     } else {
       db = texture(u_tex, vec2(ux, y)).r;
     }
@@ -155,8 +161,8 @@ void main() {
     db = texture(u_tex, vec2(ux, y)).r;
   }
 
-  float span = max(1.0, u_maxDb - u_minDb);
-  float norm = (db - u_minDb) / span;
+  float span = max(1.0, effMaxDb - effMinDb);
+  float norm = (db - effMinDb) / span;
   norm = (norm - 0.5) * u_contrast + 0.5 + u_brightness;
   vec3 rgb = applyColormap(norm, u_colormap);
   if ((u_hasAltTex == 1) && (u_splitX >= 0.0) && abs(v_uv.x - u_splitX) < 0.0022) {
@@ -240,6 +246,9 @@ export interface SpectrogramRenderUniforms {
   freqMaxNorm?: number;
   /** Normalized `[0..1]` horizontal split curtain position (disabled when `< 0` or omitted). */
   splitX?: number;
+  /** Optional independent dB range for the Split Curtain alternate tile (`4-Stage WMD` / `PCEN`). */
+  altMinDb?: number;
+  altMaxDb?: number;
 }
 
 /**
@@ -314,6 +323,8 @@ interface CachedUniformLocations {
   u_splitX: WebGLUniformLocation | null;
   u_minDb: WebGLUniformLocation | null;
   u_maxDb: WebGLUniformLocation | null;
+  u_altMinDb: WebGLUniformLocation | null;
+  u_altMaxDb: WebGLUniformLocation | null;
   u_brightness: WebGLUniformLocation | null;
   u_contrast: WebGLUniformLocation | null;
   u_colormap: WebGLUniformLocation | null;
@@ -388,6 +399,8 @@ export class SpectrogramWebGL {
       u_splitX: gl.getUniformLocation(prog, 'u_splitX'),
       u_minDb: gl.getUniformLocation(prog, 'u_minDb'),
       u_maxDb: gl.getUniformLocation(prog, 'u_maxDb'),
+      u_altMinDb: gl.getUniformLocation(prog, 'u_altMinDb'),
+      u_altMaxDb: gl.getUniformLocation(prog, 'u_altMaxDb'),
       u_brightness: gl.getUniformLocation(prog, 'u_brightness'),
       u_contrast: gl.getUniformLocation(prog, 'u_contrast'),
       u_colormap: gl.getUniformLocation(prog, 'u_colormap'),
@@ -535,6 +548,8 @@ export class SpectrogramWebGL {
 
       gl.uniform1f(loc.u_minDb, uniforms.minDb);
       gl.uniform1f(loc.u_maxDb, uniforms.maxDb);
+      gl.uniform1f(loc.u_altMinDb, uniforms.altMinDb ?? uniforms.minDb);
+      gl.uniform1f(loc.u_altMaxDb, uniforms.altMaxDb ?? uniforms.maxDb);
       gl.uniform1f(loc.u_brightness, uniforms.brightness);
       gl.uniform1f(loc.u_contrast, uniforms.contrast);
       gl.uniform1i(loc.u_colormap, COLORMAP_INDEX[uniforms.colormap]);

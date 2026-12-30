@@ -233,8 +233,8 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
     baseThresh: 6,
   });
 
-  // Track 4: Switchable Acoustic Physics Strip
-  const [physicsMode, setPhysicsMode] = useState<PhysicsTrackMode>('ici');
+  // Track 4: Switchable Acoustic Physics Strip (default Peak Freq works across all call types)
+  const [physicsMode, setPhysicsMode] = useState<PhysicsTrackMode>('peak_freq');
   const physicsCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const physicsPointsRef = useRef<Array<{ xPx: number; yPx: number; hit: DetectorHit }>>([]);
 
@@ -525,12 +525,15 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
       ctx.stroke();
     }
 
-    // Y-axis labels
+    // Y-axis labels (compact unit so it never overlaps the frame border)
     ctx.fillStyle = textMuted;
     ctx.font = `${Math.round(8.5 * dpr)}px "JetBrains Mono", monospace`;
+    const shortUnit = (telemetry.stat_unit || 'dB').includes('dB')
+      ? 'dB'
+      : (telemetry.stat_unit || 'Stat').slice(0, 6);
     ctx.fillText(yMax.toFixed(1), 4 * dpr, padT + 8 * dpr);
     ctx.fillText(yMin.toFixed(1), 4 * dpr, padT + ph);
-    ctx.fillText(telemetry.stat_unit || 'dB', 4 * dpr, padT + ph * 0.55);
+    ctx.fillText(shortUnit, 4 * dpr, padT + ph * 0.55);
 
     // Right legend
     const rx = padL + pw + 4 * dpr;
@@ -614,7 +617,7 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
       if (physicsMode === 'ici') {
         if (i === 0) continue;
         const iciMs = (hit.tStart - visibleHits[i - 1].tStart) * 1000;
-        if (iciMs > 0.2 && iciMs < 5000) pts.push({ t: tMid, v: iciMs, hit });
+        if (iciMs > 0.2 && iciMs < 60000) pts.push({ t: tMid, v: iciMs, hit });
       } else if (physicsMode === 'peak_freq') {
         const fpKhz = (hit.peakFreqHz ?? (hit.fLow + hit.fHigh) * 0.5) / 1000;
         pts.push({ t: tMid, v: fpKhz, hit });

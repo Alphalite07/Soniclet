@@ -630,6 +630,7 @@ pub fn run_whistle_and_moan(
         last_f_hz: f64,
         slope_hz_s: f64,
         misses: usize,
+        consec_shared: usize,
     }
 
     let mut active: Vec<ActiveTrack> = Vec::new();
@@ -719,46 +720,60 @@ pub fn run_whistle_and_moan(
         let mut track_matched = vec![false; active.len()];
         let mut peak_owner: Vec<Option<usize>> = vec![None; peaks.len()];
 
-        for (ti, pi, cost) in pairs {
+        // Pass 1: Exclusive (unshared) kinematic assignment so distinct tracks always claim their own
+        // diverging peaks immediately after an X-crossing rather than latching onto a crossing partner.
+        for &(ti, pi, _) in &pairs {
+            if track_matched[ti] || peak_owner[pi].is_some() {
+                continue;
+            }
+            peak_owner[pi] = Some(ti);
+            track_matched[ti] = true;
+            let (f_pk, snr_pk) = peaks[pi];
+            let tr = &mut active[ti];
+            let elapsed = (t_sec - tr.last_t_sec).max(1e-6);
+            let inst_slope = (f_pk - tr.last_f_hz) / elapsed;
+            if tr.points.len() == 1 {
+                tr.slope_hz_s = inst_slope.clamp(-50_000.0, 50_000.0);
+            } else {
+                tr.slope_hz_s =
+                    (0.65 * tr.slope_hz_s + 0.35 * inst_slope).clamp(-50_000.0, 50_000.0);
+            }
+            tr.points.push((t_sec, f_pk));
+            tr.snrs.push(snr_pk);
+            tr.last_t_idx = t;
+            tr.last_t_sec = t_sec;
+            tr.last_f_hz = f_pk;
+            tr.misses = 0;
+            tr.consec_shared = 0;
+        }
+
+        // Pass 2: Bounded X-crossing peak sharing (<= 3 consecutive frames, tight crossing gate)
+        // only for unmatched established tracks with genuinely opposing slopes.
+        let cross_gate_hz = (df * 3.5).max(220.0);
+        for &(ti, pi, cost) in &pairs {
             if track_matched[ti] {
                 continue;
             }
-            let allow_crossing_share = match peak_owner[pi] {
-                None => true,
-                Some(other_ti) => {
-                    // Allow two established tracks with distinct slopes to share a single X-crossing peak!
-                    let slope_diff = (active[ti].slope_hz_s - active[other_ti].slope_hz_s).abs();
-                    active[ti].points.len() >= 3
-                        && active[other_ti].points.len() >= 3
-                        && slope_diff >= 400.0
-                        && cost <= gate_base_hz
-                }
+            let Some(other_ti) = peak_owner[pi] else {
+                continue;
             };
-            if allow_crossing_share {
-                let shared = peak_owner[pi].is_some();
-                if !shared {
-                    peak_owner[pi] = Some(ti);
-                }
+            let slope_diff = (active[ti].slope_hz_s - active[other_ti].slope_hz_s).abs();
+            if active[ti].points.len() >= 3
+                && active[other_ti].points.len() >= 3
+                && active[ti].consec_shared < 3
+                && slope_diff >= 400.0
+                && cost <= cross_gate_hz
+            {
                 track_matched[ti] = true;
                 let (f_pk, snr_pk) = peaks[pi];
                 let tr = &mut active[ti];
-                let elapsed = (t_sec - tr.last_t_sec).max(1e-6);
-                let inst_slope = (f_pk - tr.last_f_hz) / elapsed;
-                if !shared {
-                    // Smooth kinematic slope estimate (alpha=0.35 prevents jitter while tracking sweeps)
-                    if tr.points.len() == 1 {
-                        tr.slope_hz_s = inst_slope.clamp(-50_000.0, 50_000.0);
-                    } else {
-                        tr.slope_hz_s =
-                            (0.65 * tr.slope_hz_s + 0.35 * inst_slope).clamp(-50_000.0, 50_000.0);
-                    }
-                }
                 tr.points.push((t_sec, f_pk));
                 tr.snrs.push(snr_pk);
                 tr.last_t_idx = t;
                 tr.last_t_sec = t_sec;
                 tr.last_f_hz = f_pk;
                 tr.misses = 0;
+                tr.consec_shared += 1;
             }
         }
 
@@ -787,11 +802,34 @@ pub fn run_whistle_and_moan(
                     last_f_hz: f_pk,
                     slope_hz_s: 0.0,
                     misses: 0,
+                    consec_shared: 0,
                 });
             }
         }
     }
     finished.extend(active);
+
+    // Robust CFAR background noise scale of the 4-stage denoised grid (subsampled <= 8192 points)
+    let min_peak_snr = {
+        let total = snr_grid.len();
+        let stride = (total / 8192).max(1);
+        let mut sample: Vec<f64> = snr_grid
+            .iter()
+            .step_by(stride)
+            .copied()
+            .filter(|v| v.is_finite())
+            .collect();
+        if sample.len() >= 16 {
+            sample.sort_by(|a, b| a.total_cmp(b));
+            let grid_med = sample[sample.len() / 2];
+            let mut devs: Vec<f64> = sample.iter().map(|&v| (v - grid_med).abs()).collect();
+            devs.sort_by(|a, b| a.total_cmp(b));
+            let grid_sigma = 1.4826 * devs[devs.len() / 2];
+            (cfg.snr_threshold_db + 3.0).max(grid_med + 5.0 * grid_sigma)
+        } else {
+            cfg.snr_threshold_db + 3.0
+        }
+    };
 
     // Filter candidate tracks by duration, bin count, and SNR quality (honoring cfg.min_duration_sec directly)
     let min_pts = cfg.min_contour_bins.max(4);
@@ -802,7 +840,7 @@ pub fn run_whistle_and_moan(
         }
         let max_snr = tr.snrs.iter().copied().fold(0.0_f64, f64::max);
         let mean_snr = tr.snrs.iter().sum::<f64>() / tr.snrs.len() as f64;
-        if max_snr < cfg.snr_threshold_db + 3.0 || mean_snr < cfg.snr_threshold_db + 1.0 {
+        if max_snr < min_peak_snr || mean_snr < cfg.snr_threshold_db + 1.0 {
             continue;
         }
         let start_t = tr.points.first().unwrap().0;
@@ -810,6 +848,30 @@ pub fn run_whistle_and_moan(
         let dur = end_t - start_t;
         if dur < cfg.min_duration_sec {
             continue;
+        }
+        // Reject sparse disconnected Gaussian-noise chains bridged across multi-frame miss gaps:
+        // real tonal whistles maintain >= 55% frame occupancy AND smooth piecewise-linear trajectories
+        // (small second-difference curvature error vs erratic random bin jumps in white noise).
+        let span_frames = ((dur / dt).round() as usize).max(1) + 1;
+        let occupancy = tr.points.len() as f64 / span_frames as f64;
+        if occupancy < 0.55 {
+            continue;
+        }
+        if tr.points.len() >= 4 {
+            let mut err_sum = 0.0_f64;
+            let mut err_cnt = 0usize;
+            for w in tr.points.windows(3) {
+                let dt_tot = (w[2].0 - w[0].0).max(1e-9);
+                let frac = ((w[1].0 - w[0].0) / dt_tot).clamp(0.0, 1.0);
+                let f_interp = w[0].1 + frac * (w[2].1 - w[0].1);
+                err_sum += (w[1].1 - f_interp).abs();
+                err_cnt += 1;
+            }
+            let mean_curv_hz = err_sum / err_cnt.max(1) as f64;
+            let max_curv_hz = (df * 3.5).max(180.0);
+            if mean_curv_hz > max_curv_hz {
+                continue;
+            }
         }
 
         let start_f = tr.points.first().unwrap().1;
@@ -2258,5 +2320,129 @@ mod pamguard_and_triton_remora_tests {
         assert!(res[0].accepted, "Beaked whale click must pass Beaked template: {:?}", res[0]);
         assert_eq!(clicks[0].species_class, "BeakedWhale_Template");
         assert!(!res[1].accepted, "Broadband shrimp click must fail Beaked vs Shrimp margin: {:?}", res[1]);
+    }
+
+    #[test]
+    fn whistle_crossing_short_call_and_zero_noise_fp_regression() {
+        use crate::physics_bench::{match_events_iou, scene_dolphin_whistles_overlapping};
+
+        let sr = 48_000.0;
+        let spec_cfg = SpectrogramConfig {
+            nfft: 1024,
+            overlap_pct: 75.0,
+            window: WindowKind::HannSymmetric,
+            detrend_mean: true,
+            window_len: None,
+        };
+
+        // 1. Short legitimate 100 ms dolphin whistle (6.0 -> 7.5 kHz, 15 kHz/s) at +6 dB SNR MUST be preserved
+        let n = (sr * 1.5) as usize;
+        let mut seed: u64 = 0x5EED_1001;
+        let mut next_gauss = || -> f64 {
+            let mut u = || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((seed >> 11) as f64 / (1u64 << 53) as f64).max(1e-12)
+            };
+            (-2.0 * u().ln()).sqrt() * (2.0 * PI * u()).cos()
+        };
+        let sig_amp = 0.25_f64;
+        let noise_rms = (sig_amp / std::f64::consts::SQRT_2) / 10.0_f64.powf(6.0 / 20.0);
+        let mut short_sig: Vec<f64> = (0..n).map(|_| noise_rms * next_gauss()).collect();
+        let mut phase = 0.0_f64;
+        for (i, slot) in short_sig.iter_mut().enumerate() {
+            let t = i as f64 / sr;
+            if (0.60..=0.70).contains(&t) {
+                let u = (t - 0.60) / 0.10;
+                let f = 6_000.0 + 1_500.0 * u;
+                phase += 2.0 * PI * f / sr;
+                let env = (PI * u).sin().powf(0.35).clamp(0.0, 1.0);
+                *slot += sig_amp * env * phase.sin();
+            }
+        }
+        let spec_short = compute_spectrogram(
+            &short_sig,
+            sr,
+            &spec_cfg,
+            &CalibrationMode::Uncalibrated,
+            SampleRepresentation::NormalizedFullScale,
+        )
+        .unwrap();
+        let short_hits = run_whistle_and_moan(
+            &spec_short,
+            &WhistleMoanConfig {
+                low_freq_hz: 1_500.0,
+                high_freq_hz: 18_000.0,
+                snr_threshold_db: 6.0,
+                min_duration_sec: 0.08,
+                min_contour_bins: 6,
+            },
+        );
+        assert_eq!(
+            short_hits.len(),
+            1,
+            "Short 100 ms whistle at +6 dB SNR must be detected cleanly without FP: {:?}",
+            short_hits.iter().map(|c| &c.event).collect::<Vec<_>>()
+        );
+
+        // 2. Stationary white Gaussian noise (3.0 s, 48 kHz) MUST produce 0 false positives
+        let n_noise = (sr * 3.0) as usize;
+        let noise_only: Vec<f64> = (0..n_noise).map(|_| 0.05 * next_gauss()).collect();
+        let spec_noise = compute_spectrogram(
+            &noise_only,
+            sr,
+            &spec_cfg,
+            &CalibrationMode::Uncalibrated,
+            SampleRepresentation::NormalizedFullScale,
+        )
+        .unwrap();
+        let noise_hits = run_whistle_and_moan(
+            &spec_noise,
+            &WhistleMoanConfig {
+                low_freq_hz: 1_500.0,
+                high_freq_hz: 18_000.0,
+                snr_threshold_db: 6.0,
+                min_duration_sec: 0.08,
+                min_contour_bins: 6,
+            },
+        );
+        assert_eq!(
+            noise_hits.len(),
+            0,
+            "Pure Gaussian noise must produce 0 whistle FPs, got {}",
+            noise_hits.len()
+        );
+
+        // 3. Crossing whistles + 2nd harmonic at +0, +6, +12, +20 dB MUST all score F1 = 1.000
+        for &snr in &[0.0_f64, 6.0, 12.0, 20.0] {
+            let sc = scene_dolphin_whistles_overlapping(snr);
+            let spec = compute_spectrogram(
+                &sc.samples_channels[0],
+                sc.sample_rate,
+                &spec_cfg,
+                &CalibrationMode::Uncalibrated,
+                SampleRepresentation::NormalizedFullScale,
+            )
+            .unwrap();
+            let cs = run_whistle_and_moan(
+                &spec,
+                &WhistleMoanConfig {
+                    low_freq_hz: 2_500.0,
+                    high_freq_hz: 14_000.0,
+                    snr_threshold_db: 7.0,
+                    min_duration_sec: 0.25,
+                    min_contour_bins: 6,
+                },
+            );
+            let evs: Vec<DetectionEvent> = cs.iter().map(|c| c.event.clone()).collect();
+            let rep = match_events_iou(&sc.ground_truth, &evs, 0.30, None);
+            assert!(
+                (rep.f1 - 1.0).abs() < 1e-9,
+                "Expected F1=1.000 at +{snr} dB crossing whistles, got TP={} FP={} FN={} F1={:.3}",
+                rep.tp,
+                rep.fp,
+                rep.fn_count,
+                rep.f1
+            );
+        }
     }
 }

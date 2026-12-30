@@ -31,6 +31,8 @@ import {
 } from 'lucide-react';
 import { sonicBackend } from '../backend/SonicBackend';
 import { DetectorConfigDrawer } from '../components/DetectorConfigDrawer';
+import type { MicroscopeTarget } from '../components/DetectionMicroscopeModal';
+import { GlassBoxPanel } from '../components/GlassBoxPanel';
 import { SpectrogramCanvas } from '../components/SpectrogramCanvas';
 import { Surface3DCanvas } from '../components/Surface3DCanvas';
 import { WaveformStrip } from '../components/WaveformStrip';
@@ -40,7 +42,9 @@ import type {
   CalibrationState,
   DetectorHit,
   DetectorScope,
+  DetectorTelemetryBundle,
   DspParams,
+  GroundTruthEvent,
   PcenParams,
   PitchContourResult,
   ProgressEventPayload,
@@ -48,6 +52,7 @@ import type {
   SelectionRow,
   SpectrogramTile,
   SubModeId,
+  SyntheticSceneMeta,
   TracedContourResult,
   WaveformData,
   WorkspaceTool,
@@ -305,6 +310,9 @@ interface WorkspaceViewProps {
   selections: SelectionRow[];
   selectedRowId: string | null;
   hits: DetectorHit[];
+  telemetry?: DetectorTelemetryBundle | null;
+  groundTruth?: GroundTruthEvent[];
+  syntheticSceneMeta?: SyntheticSceneMeta | null;
   densityHistogram?: number[];
   segmentationMask?: SegmentationScanResult | null;
   globalWaveformPeak?: number;
@@ -353,6 +361,9 @@ interface WorkspaceViewProps {
   onExportRaven: () => void;
   onLoadDemo: (idx: 1 | 2 | 3) => void;
   onOpenFile: () => void;
+  onInspectDetection?: (target: MicroscopeTarget) => void;
+  onLoadSyntheticScene?: (sceneId: string, snrDb: number) => Promise<void>;
+  onClearGroundTruth?: () => void;
 }
 
 const SUBMODES: { id: SubModeId; label: string }[] = [
@@ -369,6 +380,7 @@ const SUBMODES: { id: SubModeId; label: string }[] = [
   { id: 'triton', label: 'Triton 4-Panel' },
   { id: 'raven', label: 'Raven Pro' },
   { id: 'compare', label: 'Compare A | B' },
+  { id: 'glassbox', label: 'Glass-Box' },
 ];
 
 const DETECTOR_OPTIONS: {
@@ -425,6 +437,9 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   selections,
   selectedRowId,
   hits,
+  telemetry = null,
+  groundTruth = [],
+  syntheticSceneMeta = null,
   densityHistogram,
   segmentationMask = null,
   globalWaveformPeak,
@@ -459,6 +474,9 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   onExportRaven,
   onLoadDemo,
   onOpenFile,
+  onInspectDetection,
+  onLoadSyntheticScene,
+  onClearGroundTruth,
 }) => {
   const [detectorMethod, setDetectorMethod] = useState('bled');
   const [detectorSnrDb, setDetectorSnrDb] = useState(6.0);
@@ -804,6 +822,18 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   React.useEffect(() => {
     applyDetectorDefaults(detectorMethod, nyqHz);
   }, [detectorMethod, nyqHz]);
+
+  // Sync active detector dropdown when a Synthetic Proof Scene loads
+  React.useEffect(() => {
+    const rec = syntheticSceneMeta?.recommended_detector?.toLowerCase();
+    if (!rec) return;
+    if (rec.includes('whistle')) setDetectorMethod('whistle');
+    else if (rec.includes('spice') || rec.includes('click')) setDetectorMethod('spice');
+    else if (rec.includes('sperm') || rec.includes('ipi')) setDetectorMethod('sperm_ipi');
+    else if (rec.includes('bearing') || rec.includes('tdoa') || rec.includes('loc')) setDetectorMethod('bearing');
+    else if (rec.includes('gpl')) setDetectorMethod('gpl');
+    else setDetectorMethod('bled');
+  }, [syntheticSceneMeta?.id, syntheticSceneMeta?.recommended_detector]);
 
   const activeDetOpt = DETECTOR_OPTIONS.find((d) => d.id === detectorMethod);
   const nyqWarning = Boolean(activeDetOpt?.minNyqHz && nyqHz < activeDetOpt.minNyqHz);
@@ -1714,6 +1744,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 selections={selections}
                 selectedRowId={selectedRowId}
                 hits={hits}
+                contours={telemetry?.accepted_contours}
+                vetoedCandidates={telemetry?.vetoed_candidates}
                 densityHistogram={densityHistogram}
                 segmentationMask={segmentationMask}
                 showOverlays={showOverlays}
@@ -1737,9 +1769,63 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 onPlaySelection={onPlaySelection}
                 onPlaySelectionLoop={onPlaySelectionLoop}
                 onRunQuickDetector={triggerDetectorRun}
+                onInspectDetection={onInspectDetection}
               />
             </div>
           </>
+        )}
+
+        {submode === 'glassbox' && (
+          <GlassBoxPanel
+            summary={summary}
+            tile={tile}
+            ltsaTile={ltsaTile}
+            waveform={waveform}
+            params={params}
+            channel={channel}
+            viewStartSec={viewStartSec}
+            viewEndSec={viewEndSec}
+            freqMinHz={freqMinHz}
+            freqMaxHz={freqMaxHz}
+            activeTool={activeTool}
+            playheadSec={playheadSec}
+            selections={selections}
+            selectedRowId={selectedRowId}
+            hits={hits}
+            telemetry={telemetry}
+            groundTruth={groundTruth}
+            syntheticSceneMeta={syntheticSceneMeta}
+            densityHistogram={densityHistogram}
+            globalWaveformPeak={globalWaveformPeak}
+            showOverlays={showOverlays}
+            activeProgress={activeProgress}
+            onChangeParams={onChangeParams}
+            onChangeViewRange={onChangeViewRange}
+            onChangeFreqRange={onChangeFreqRange}
+            onAutoDb={onAutoDb}
+            onScrubbingChange={onScrubbingChange}
+            onSeek={onSeek}
+            onAddSelection={onAddSelection}
+            onSelectSelection={onSelectSelection}
+            onTriageSelection={onTriageSelection}
+            onDeleteSelection={onDeleteSelection}
+            onPlaySelection={onPlaySelection}
+            onPlaySelectionLoop={onPlaySelectionLoop}
+            onInspectDetection={(tgt) => onInspectDetection?.(tgt)}
+            onLoadSyntheticScene={async (sid, snr) => {
+              if (onLoadSyntheticScene) await onLoadSyntheticScene(sid, snr);
+            }}
+            onClearGroundTruth={() => onClearGroundTruth?.()}
+            onRunDetectorQuick={(detId, snrOverride) =>
+              onRunDetector(detId ?? detectorMethod, snrOverride ?? detectorSnrDb, {
+                lowHz: detLowHz,
+                highHz: detHighHz,
+                scope: detScope,
+                replace: true,
+                paramsJson: JSON.stringify(detAdvancedParams),
+              })
+            }
+          />
         )}
 
         {submode === 'waveform' && (

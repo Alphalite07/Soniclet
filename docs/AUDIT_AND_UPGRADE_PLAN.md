@@ -266,4 +266,109 @@ Captured live via `cargo test -p soniclet-detect --test golden_physics_benchmark
 2. **Milestone 2 (Core Math, Physics & Detector Accuracy Fixes):** Implement all 18 Pillar A fixes across `soniclet-core`, `soniclet-dsp`, `soniclet-detect`, `soniclet-ai`, and byte-identical Desktop/WASM `engine.rs`; prove dramatic AFTER improvements on `golden_physics_benchmark` with zero regressions.
 3. **Milestone 3 (PAMGuard v2.02.13–2.02.19 Parity & Diagnostic Telemetry Core):** Implement Adaptive MHT Click Train Detector, Matched Template Click Classifier (Match/Reject pairs), delphinID Encounter Classifier + Contact Collator, Analytic-Signal SPWVD, Flowchart Mel & Zero-Phase FFT Filter nodes, Tethys `>100k` auto-chunking + expanded `.pgdf` import, and real-Rust `DetectorTelemetryBundle` + `DetectionMicroscopeBundle` + `load_synthetic_proof_scene` exposed on Desktop IPC & `soniclet-wasm`.
 4. **Milestone 4 ("At-a-Glance" Glass-Box Visual Verification Studio):** Implement GPU Split-Curtain in `SpectrogramWebGL.ts`, Synchronized 4-Track Glass-Box View, 4-Quadrant Detection Microscope, Detector A vs B / `.pgdf` Visual Diff overlay, and 1-Click Synthetic Visual Proof mode across all 4 Studio themes at 120 FPS.
-5. **Milestone 5 (Final Principal Scientific Proof Gate):** Full workspace tests, `wasm32` clippy + `wasm-pack`, `tsc --noEmit` + Vite build, Playwright E2E + WebGL2 frame-budget check, and append final **BEFORE vs AFTER Scientific Verification Summary** to this document.
+5. **Milestone 5 (Complete — Final Principal Scientific Proof Gate):** Full workspace tests (`181/181`), Desktop & `wasm32` clippy (`0` warnings), `wasm-pack`, `tsc --noEmit` + Vite build, Playwright E2E + 120 FPS WebGL2 frame-budget audit (`dTileIPC = 0`, `dTexUpload = 0`) in `Obsidian` & `Daylight`, and final BEFORE vs AFTER summary appended below.
+
+---
+
+## Final Verification & BEFORE vs AFTER Scientific Summary (Milestone 5)
+
+All 5 milestones of the Principal Physics, Accuracy, PAMGuard Parity & Visual Verification Directive have been implemented and verified end-to-end across Rust, WebAssembly, and React 19 + WebGL2.
+
+### 1. Verbatim BEFORE vs AFTER Golden Physics Benchmark (`golden_physics_benchmark`)
+
+Captured live via `cargo test -p soniclet-detect --test golden_physics_benchmark -- --nocapture`:
+
+#### Spectral, Calibration & Filter Physics
+| Metric | BEFORE | AFTER | Target / Result |
+|---|---|---|---|
+| Parseval Welch PSD Error (1 kHz sine) | `5.665810e-11 dB` | `5.665810e-11 dB` | PASS (`< 1e-4 dB`) |
+| Median-Welch DC (`k=0`, χ²₁) Bias | `-1.619 dB` | **`+0.192 dB`** | PASS (`|bias| < 0.35 dB`) |
+| Median-Welch Nyquist (`k=N/2`, χ²₁) Bias | `-1.127 dB` | **`+0.684 dB`** | Improved (`-1.13 → +0.68 dB`; real-bin χ²₁ finite-sample variance) |
+| Median-Welch Finite-Segment (`M=1`) Bias | `+1.592 dB` | **`+0.000 dB`** | PASS (exact `0.000 dB`) |
+| Median-Welch Finite-Segment (`M=3`) Bias | `+0.806 dB` | **`+0.006 dB`** | PASS (`|bias| < 0.30 dB`) |
+| Slaney Mel NFFT Drift (`nfft=512` vs `2048`) | `+6.376 dB` | **`+0.355 dB`** | PASS (`|drift| < 0.50 dB`) |
+| HMS 435 Hz Seam Double-Count Excess | `+0.5654 dB` | **`+0.0000 dB`** | PASS (`< 0.01 dB`) |
+| 2–20 kHz Excess Kurtosis on DC-Offset Gaussian Noise | `+2513.871` | **`+0.004`** (true `0.000`) | PASS (`|κ| < 0.25`) |
+
+#### Click Detection & Snapping-Shrimp Cavitation Veto
+| Metric | BEFORE (TP/FP/FN, F1, RMSE) | AFTER (TP/FP/FN, F1, RMSE) |
+|---|---|---|
+| SPICE Batch @ 48 kHz (120 µs clicks) | `10/23/0` · `F1 = 0.465` · `0.5809 ms` | **`10/0/0` · `F1 = 1.000` · `0.0429 ms`** |
+| SPICE Batch @ 96 kHz (120 µs clicks) | `10/97/0` · `F1 = 0.171` · `0.2377 ms` | **`10/0/0` · `F1 = 1.000` · `0.0373 ms`** |
+| SPICE Batch @ 192 kHz (120 µs clicks) | `10/223/0` · `F1 = 0.082` · `0.2544 ms` | **`10/0/0` · `F1 = 1.000` · `0.0334 ms`** |
+| Shrimp Veto Rejection (300 kHz) / Precursors | `100.0%` / `100.0%` | **`100.0%` / `100.0%`** |
+| Delphinid Preserved (48 kHz) / NBHF 130 kHz (300 kHz) | **`0.0%`** / `100.0%` | **`90.0%` / `100.0%`** |
+
+#### Sperm Whale Cepstral IPI
+| Test Case | BEFORE IPI Error | AFTER IPI Error |
+|---|---|---|
+| Adult `4.50 ms` IPI (clean) | `0.0006 ms` | **`0.0006 ms`** |
+| Adult `4.50 ms` IPI + Drifting `6.0–8.1 ms` Surface Echo | `0.0009 ms` | **`0.0009 ms`** (echo rejected) |
+| Calf `1.80 ms` IPI (`< 2.0 ms` legacy cutoff) | **`MISSED (None)`** | **`0.0026 ms`** |
+
+#### Crossing Dolphin Whistles (X-Crossing + 2nd Harmonic)
+| SNR (dB) | BEFORE (Found, F1, Freq RMSE) | AFTER (Found, F1, Freq RMSE) |
+|---|---|---|
+| `+0 dB` | `1/2` · `F1 = 0.667` · `187.5 Hz` | **`2/2` · `F1 = 1.000` · `16.1 Hz`** |
+| `+6 dB` | `1/2` · `F1 = 0.667` · `187.5 Hz` | **`2/2` · `F1 = 1.000` · `31.8 Hz`** |
+| `+12 dB` | `1/2` · `F1 = 0.667` · `117.2 Hz` | **`2/2` · `F1 = 1.000` · `24.3 Hz`** |
+| `+20 dB` | `1/2` · `F1 = 0.667` · `257.8 Hz` | **`2/2` · `F1 = 1.000` · `35.5 Hz`** |
+
+#### Baleen 8 s Long Call (Self-Masking Trap) & Right Whale Upcall
+| SNR (dB) | BEFORE BLED / GPL F1 (IoU) | AFTER BLED / GPL F1 (IoU) | AFTER VAD / Right Whale F1 |
+|---|---|---|---|
+| `+0 dB` | **`0.000 (0.00)` / `0.000 (0.00)`** | **`1.000 (0.98)` / `1.000 (0.98)`** | **`1.000 (0.88)` / `1.000`** |
+| `+6 dB` | **`0.000 (0.00)` / `0.000 (0.00)`** | **`1.000 (1.00)` / `1.000 (0.98)`** | **`1.000 (0.98)` / `1.000`** |
+| `+12 dB` | **`0.000 (0.00)` / `0.000 (0.00)`** | **`1.000 (0.98)` / `1.000 (0.98)`** | **`1.000 (1.00)` / `1.000`** |
+
+#### Multi-Hydrophone Localization & Failure Modes
+| Metric | BEFORE | AFTER |
+|---|---|---|
+| 4-Hydrophone Near-Surface 3D TDOA Dual-Root Error | **`78.82 m`** | **`0.00 m`** (`ambiguous_dual_root = true` + `alternate_solution`) |
+| 5-Hydrophone Perturbed 3D TDOA RMSE (Total / Depth) | `8.00 m` / `1.69 m` | **`8.00 m` / `1.69 m`** + 95% Jacobian `sigma_xyz_m` & `condition_number` |
+| Near-Coplanar Seafloor 5-Hyd Depth Amplification | `44.58 m` (silent) | **`44.58 m`** + explicit `uncertainty_warning` |
+| 2D Triangle TDOA Error | `0.0000 m` | **`0.0000 m`** + 95% error ellipse |
+| Delay-and-Sum Beamformer HF (`fs/3`) Half-Sample Atten. | **`-2.499 dB`** | **`-0.270 dB`** (8-tap Hann-sinc fractional delay) |
+| Stereo TDOA Bearing Error in Coherent Ship Rumble | `0.21 deg` | **`0.21 deg`** (GCC-PHAT + endfire-safe `bearing_error_deg`) |
+| Moving-Boat TMA Error (`1.5 deg` bearing noise) | `3.27 m` | **`3.27 m`** + 95% uncertainty ellipse |
+
+---
+
+### 2. PAMGuard v2.02.13–2.02.19 Parity Verification (B1–B8)
+
+| Pillar | Implementation | Verification |
+|---|---|---|
+| **B1** Adaptive MHT Click Train Detector + Pre-Classifier | `crates/soniclet-detect/src/click_train.rs` + `reclassify_clicks_offline` | Interleaved dual-train Rust test + live Playwright Click QA Offline MHT Trains E2E |
+| **B2** Matched-Template Click Classifier (Match/Reject) | `crates/soniclet-detect/src/pamguard.rs` (`classify_clicks_matched_template`) | Beaked-vs-Shrimp Rust test + live Playwright Click QA Offline Match/Reject E2E |
+| **B4** `delphinID` Multi-Detector Encounter Fusion | `crates/soniclet-detect/src/fusion.rs` (`collate_and_classify_encounters`) | Multi-detector corroboration & shrimp-veto suppression unit test |
+| **B5** Analytic-Signal SPWVD (Wigner-Ville) | `crates/soniclet-dsp/src/spwvd.rs` (`compute_spwvd`) | FM chirp ridge tracking + `> 12 dB` cross-term suppression test + Microscope Q3 heatmap |
+| **B7** Flowchart Mel/PCEN & Zero-Phase FFT Filter | `crates/soniclet-ai/src/flowchart.rs` + `ui/src/views/FlowchartView.tsx` | Rust DAG execution unit test + exact 1-to-1 serde node catalog |
+| **B8** Tethys `>100k` Auto-Chunking & `.pgdf` Decoders | `crates/soniclet-store/src/tethys.rs` + `crates/soniclet-io/src/pgdf.rs` | 3-part Tethys XML chunk split test + Click Train (`3000`) / GPL (`4000`) / DL (`5000`) `.pgdf` round-trip tests |
+
+---
+
+### 3. Glass-Box Visual Verification Studio & 120 FPS WebGL2 E2E Audit (`scripts/verify_glassbox_m5.py`)
+
+Verified live in headless Chromium (`1366×768`) against the compiled `ui/dist` + `soniclet-wasm` bundle across BOTH **`Obsidian`** dark and **`Daylight`** light themes with **`0` console errors** and **`0` uncaught page errors**:
+
+| E2E Gate | Measured Result | Status |
+|---|---|---|
+| **Test 1 — `Obsidian` Crossing Whistles (`+12 dB`)** | `TP=2, FP=1, FN=0, F1=0.800, IoU=0.89, RMSE=98.1 ms`; Track 3 canvas `1042×87` active | **PASS** |
+| **Test 2 — 120 FPS GPU Split Curtain (`4-Stage WMD`)** | 15-step drag: **`dTileIPC = 0`**, **`dTexUpload = 0`**, **`dRender = 15`** (independent GPU `u_altMinDb`/`u_altMaxDb` normalization) | **PASS** |
+| **Test 3 — Track 3 Draggable Threshold Line** | Live `ΔThresh` preview & F1 recalculation: **`dTileIPC = 0`**, **`dTexUpload = 0`** | **PASS** |
+| **Test 4 — 4-Quadrant Detection Microscope** | Q1 (`398×143`), Q2 (`398×143`), Q3 SPWVD (`96×128`) all non-blank; Q4 scorecard `8` rows; clean `Escape` close | **PASS** |
+| **Test 5 — Click QA Offline Re-Classifier** | MHT tracked `1` train across `325` Demo #1 clicks; Matched Template ran `3` Match/Reject pairs with 0 errors | **PASS** |
+| **Test 6 — `Daylight` Baleen 8 s Long Call (`+12 dB`)** | `TP=2, FP=0, FN=0, F1=1.000, IoU=0.96, RMSE=63.2 ms`; Split Curtain **`dTileIPC = 0`**, **`dTexUpload = 0`**, **`dRender = 10`**; visually verified in `Daylight` | **PASS** |
+
+---
+
+### 4. Final Quality & Integrity Gates
+
+- **`cargo test --workspace --quiet`:** **181 / 181 PASS** (`0` failed, `0` ignored)
+- **`cargo clippy --workspace --all-targets -- -D warnings`:** **0 warnings**
+- **`cargo clippy -p soniclet-wasm --target wasm32-unknown-unknown -- -D warnings`:** **0 warnings**
+- **`wasm-pack build crates/soniclet-wasm --target web --out-dir ../../ui/public/wasm`:** **PASS** (`wasm-opt` optimized)
+- **`ui/` `npx tsc --noEmit` & `npm run build`:** **0 TypeScript errors**, Vite production build green (`2.02 s`)
+- **Desktop & WASM `engine.rs` parity:** Byte-identical SHA-256 (`97AE63D63D9C41E5FF61DCF1BBC4DB2753705ED60FFCFA1734342E1D0B442C23`)
+- **Standalone Desktop packaging guardrail:** `default = ["custom-protocol"]` verified in `crates/soniclet-desktop/Cargo.toml`
+- **Privacy & Git hygiene:** Zero private local paths or filenames in committed documentation/code; `recording/`, `_ref_repos/`, `validation_data/` strictly `.gitignore`d; existing tag `v1.0.0` untouched.
