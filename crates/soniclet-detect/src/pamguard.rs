@@ -741,6 +741,30 @@ pub fn run_whistle_and_moan(
         let mut track_matched = vec![false; active.len()];
         let mut peak_owner: Vec<Option<usize>> = vec![None; peaks.len()];
 
+        // Identify peaks inside a shared X-crossing zone (within cross_gate_hz of >=2 established
+        // tracks with opposing slopes >= 400 Hz/s) so NEITHER track corrupts its kinematic velocity
+        // vector while passing through the merged crossing bins.
+        let cross_gate_hz = (df * 3.5).max(220.0);
+        let mut is_crossing_peak = vec![false; peaks.len()];
+        for (pi, _) in peaks.iter().enumerate() {
+            let mut near_tracks: Vec<usize> = Vec::new();
+            for &(ti, p_idx, cost) in &pairs {
+                if p_idx == pi && cost <= cross_gate_hz && active[ti].points.len() >= 3 {
+                    near_tracks.push(ti);
+                }
+            }
+            'pair_chk: for a in 0..near_tracks.len() {
+                for b in (a + 1)..near_tracks.len() {
+                    if (active[near_tracks[a]].slope_hz_s - active[near_tracks[b]].slope_hz_s).abs()
+                        >= 400.0
+                    {
+                        is_crossing_peak[pi] = true;
+                        break 'pair_chk;
+                    }
+                }
+            }
+        }
+
         // Pass 1: Exclusive (unshared) kinematic assignment so distinct tracks always claim their own
         // diverging peaks immediately after an X-crossing rather than latching onto a crossing partner.
         for &(ti, pi, _) in &pairs {
@@ -752,12 +776,17 @@ pub fn run_whistle_and_moan(
             let (f_pk, snr_pk) = peaks[pi];
             let tr = &mut active[ti];
             let elapsed = (t_sec - tr.last_t_sec).max(1e-6);
-            let inst_slope = (f_pk - tr.last_f_hz) / elapsed;
-            if tr.points.len() == 1 {
-                tr.slope_hz_s = inst_slope.clamp(-50_000.0, 50_000.0);
+            if !is_crossing_peak[pi] {
+                let inst_slope = (f_pk - tr.last_f_hz) / elapsed;
+                if tr.points.len() == 1 {
+                    tr.slope_hz_s = inst_slope.clamp(-50_000.0, 50_000.0);
+                } else {
+                    tr.slope_hz_s =
+                        (0.65 * tr.slope_hz_s + 0.35 * inst_slope).clamp(-50_000.0, 50_000.0);
+                }
+                tr.consec_shared = 0;
             } else {
-                tr.slope_hz_s =
-                    (0.65 * tr.slope_hz_s + 0.35 * inst_slope).clamp(-50_000.0, 50_000.0);
+                tr.consec_shared += 1;
             }
             tr.points.push((t_sec, f_pk));
             tr.snrs.push(snr_pk);
@@ -765,12 +794,10 @@ pub fn run_whistle_and_moan(
             tr.last_t_sec = t_sec;
             tr.last_f_hz = f_pk;
             tr.misses = 0;
-            tr.consec_shared = 0;
         }
 
-        // Pass 2: Bounded X-crossing peak sharing (<= 3 consecutive frames, tight crossing gate)
+        // Pass 2: Bounded X-crossing peak sharing (<= 6 consecutive frames, tight crossing gate)
         // only for unmatched established tracks with genuinely opposing slopes.
-        let cross_gate_hz = (df * 3.5).max(220.0);
         for &(ti, pi, cost) in &pairs {
             if track_matched[ti] {
                 continue;
@@ -781,7 +808,7 @@ pub fn run_whistle_and_moan(
             let slope_diff = (active[ti].slope_hz_s - active[other_ti].slope_hz_s).abs();
             if active[ti].points.len() >= 3
                 && active[other_ti].points.len() >= 3
-                && active[ti].consec_shared < 3
+                && active[ti].consec_shared < 6
                 && slope_diff >= 400.0
                 && cost <= cross_gate_hz
             {

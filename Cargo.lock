@@ -4021,6 +4021,7 @@ dependencies = [
  "byteorder",
  "chrono",
  "clap",
+ "serde",
  "serde_json",
  "soniclet-ai",
  "soniclet-cache",

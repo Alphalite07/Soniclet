@@ -46,7 +46,7 @@ Use the left navigation rail to switch views instantaneously without closing you
 | **AI Studio** | **ROCCA** 50-feature Random Forest whistle classification, BirdNET v2.4 ONNX + Geo-Filter & **2D Segmentation-Mask ONNX (`YAWN`, `1.192e-07` vs `onnxruntime`)**, native Rust Agile MLP / 2D CNN training with **Zero-Leakage Hard-Negative Mining + `±25%` Time-Shift Jitter** & **Interactive `PR-AUC` (`2.853e-08` vs `sklearn`) + Threshold-vs-F1 Slider**, interactive 2D PCA Cluster Plot (click dot → jump to time), Cosine Similarity Search, and PyTorch recipe export |
 | **Live Capture** | Real-time scrolling spectrogram, VU meter, Start/Stop Recording, Save WAV, Discard, and 1-click **Open Recording in Workspace** |
 | **Batch Queue** | Multi-file / folder-level queue with Add Files/Folder, per-row Remove, Clear Queue, Cancel, and **9 operations** (`BatchLTSA`, `TriHyb HMS`, `Flowchart`, `Decimate`, `Batch Clips`, etc.) |
-| **Proof & References** | Live **14/14** numerical self-verification (`67.95 ms` native), 25-detector external ground-truth audit, 28/28 Visual Truth pixel-registration & 4-way cross-surface parity card, 20-benchmark metrology scorecard, dataset provenance, **79** live-verified BibTeX references, PDF/JSON Verification Certificate, and 1-click `.zip` Reproducibility Pack |
+| **Proof & References** | Live **20/20** numerical self-verification (`73.8 ms` native), 25-detector external ground-truth audit, 28/28 Visual Truth pixel-registration & 4-way cross-surface parity card, 20-benchmark metrology scorecard, dataset provenance, **79** live-verified BibTeX references, PDF/JSON Verification Certificate, and 1-click `.zip` Reproducibility Pack |
 | **Tutorial** | Embedded offline 10-chapter searchable guide + native embedded PDF viewer & external launcher for `Tutorial.pdf`, `Verification_Dossier.pdf`, and `Engineering_Chronicle.pdf` (Desktop & WebAssembly) |
 
 ### Human-First Studio Ergonomics, Keyboard Shortcuts (`?`), `Ctrl+K`, `A/B` Bypass & Saved Workspaces
@@ -144,7 +144,7 @@ soniclet-cli detect recording.wav --mode bled --low-hz 70 --high-hz 300 --snr-db
 soniclet-cli spice-batch recording.wav --tf hydrophone.tf --dbpp 118 --rm-loners --rm-echos \
   --save-tpws TPWS1.mat --raven spice_clicks.txt
 
-# 6. Execute all 14/14 live metrology self-verification checks and emit a PDF 1.4 certificate
+# 6. Execute all 20/20 live metrology self-verification checks and emit a PDF 1.4 certificate
 soniclet-cli verify --pdf cert.pdf --json cert.json --bib refs.bib
 ```
 
@@ -152,12 +152,12 @@ soniclet-cli verify --pdf cert.pdf --json cert.json --bib refs.bib
 
 ## Chapter 7: Gold-Standard Proof Hub, Embedded Tutorial & Complete Bibliography
 
-1. Open **Proof & References** from the left rail and click **Run Live 14-Check Self-Test** to execute all **14/14** analytical DSP, calibration, zero-phase filter, TDOA/2D/3D/TMA localization, ROCCA, Crossing Whistles (`F1=1.000`), Monotonic Shrimp Veto, Sperm IPI, Wiener Denoise, Analytic SPWVD, and ONNX parity checks live on your hardware (`67.95 ms` native Rust).
-2. Switch to **Tab 5 (`5. 1-to-1 Cross-Tool & External Proof (25 Detectors)`)** inside **Proof & References** to inspect the **12/12 Live 1-to-1 Cross-Tool Differential Proof** against LIVE headless MATLAB R2026b Triton (`SPICE-Detector` `F1=1.0000` / `0.9959`, Welch+`.tf` `2.84e-14 dB`, `butter(5)` `1.43e-12 dB`), PAMGuard, Raven/BirdNET (`onnxruntime`), PyPAM, and LIVE `scikit-maad 1.5.2`, the **25/25 External Ground-Truth & Ocean Null-Test Audit** (`203/203` Rust tests, `0` null-test FP across ocean/ambient/Nyquist traps, `5/5` YAWN upgrades, `5/5` analytical localizers, `28/28` Visual Truth pixel-registration & `4-way` cross-surface parity checks — see [`docs/VISUAL_AND_SYSTEM_VERIFICATION.md`](VISUAL_AND_SYSTEM_VERIFICATION.md), plus Full-File 345 MB Streaming `6/6` five-minute bins), plus the complete detector cross-validation table, Figure 7 & Figure 8, and a 1-click **Run Live Detector Smoke Test** button.
+1. Open **Proof & References** from the left rail and click **Run Live 20-Check Self-Test** to execute all **20/20** analytical DSP, calibration, zero-phase filter, TDOA/2D/3D/TMA localization, ROCCA, Crossing Whistles (`F1=1.000`), Monotonic Shrimp Veto, Sperm IPI, Wiener Denoise, Analytic SPWVD, and ONNX parity checks live on your hardware (`73.8 ms` native Rust).
+2. Switch to **Tab 5 (`5. 1-to-1 Cross-Tool & External Proof (25 Detectors)`)** inside **Proof & References** to inspect the **12/12 Live 1-to-1 Cross-Tool Differential Proof** against LIVE headless MATLAB R2026b Triton (`SPICE-Detector` `F1=1.0000` / `0.9959`, Welch+`.tf` `2.84e-14 dB`, `butter(5)` `1.43e-12 dB`), PAMGuard, Raven/BirdNET (`onnxruntime`), PyPAM, and LIVE `scikit-maad 1.5.2`, the **25/25 External Ground-Truth & Ocean Null-Test Audit** (`208/208` Rust tests, `0` null-test FP across ocean/ambient/Nyquist traps, `5/5` YAWN upgrades, `5/5` analytical localizers, `28/28` Visual Truth pixel-registration & `4-way` cross-surface parity checks — see [`docs/VISUAL_AND_SYSTEM_VERIFICATION.md`](VISUAL_AND_SYSTEM_VERIFICATION.md), plus Full-File 345 MB Streaming `6/6` five-minute bins), plus the complete detector cross-validation table, Figure 7 & Figure 8, and a 1-click **Run Live Detector Smoke Test** button.
 3. Export a **Verification Certificate (PDF / JSON)** or a **1-Click Journal Reproducibility Pack (`.zip`)** containing session parameters, detection tables, PDF 1.4 Verification Certificate, and all **79** live-verified BibTeX entries (`docs/REFERENCES.bib`).
 4. Open **Tutorial** from the left rail for offline searchable 10-chapter documentation and native embedded PDF viewing + 1-click Open External / Download of `Tutorial.pdf`, `Verification_Dossier.pdf`, and `Engineering_Chronicle.pdf` in both standalone `Soniclet.exe` and WebAssembly.
 
-![Figure 7.1 — Soniclet Proof & References Hub displaying live 14/14 self-verification residuals, cross-software scorecard, and 1-click PDF export](../assets/screenshots/gold_standard_hub.png)
+![Figure 7.1 — Soniclet Proof & References Hub displaying live 20/20 self-verification residuals, cross-software scorecard, and 1-click PDF export](../assets/screenshots/gold_standard_hub.png)
 
 ![Figure 7.2 — 1-to-1 Cross-Tool Differential Proof vs Live MATLAB R2026b Triton, PAMGuard, Raven/BirdNET, PyPAM & scikit-maad 1.5.2](../assets/validation_charts/fig8_one_to_one_cross_tool_proof.png)
 

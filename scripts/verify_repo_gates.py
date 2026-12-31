@@ -262,6 +262,35 @@ def check_identity_and_test_count_sync() -> tuple[bool, str]:
     return True, f"Identity invariants intact; synchronized test count = {only_count}"
 
 
+def check_one_to_one_provenance() -> tuple[bool, str]:
+    prov = json.loads(
+        (REPO_ROOT / "crates" / "soniclet-core" / "data" / "gold_standard_provenance.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    entries = prov.get("one_to_one_all_features", [])
+    if len(entries) < 34:
+        return False, f"Expected >= 34 one_to_one_all_features entries, found {len(entries)}"
+    failed = [e.get("id") for e in entries if not e.get("passed")]
+    if failed:
+        return False, f"Failed one_to_one_all_features entries: {failed}"
+    req_domains = {
+        "AI & ML Studio",
+        "Core DSP & ISO 18405",
+        "Detectors & PAMGuard Parity",
+        "Localization & Sonar Physics",
+        "Archival I/O & Cross-Surface",
+    }
+    seen_domains = {str(e.get("domain", "")) for e in entries}
+    missing = sorted(req_domains - seen_domains)
+    if missing:
+        return False, f"Missing 1-on-1 proof domains: {missing}"
+    return (
+        True,
+        f"{len(entries)}/{len(entries)} 1-on-1 All-AI & All-Features proofs verified across 5 domains",
+    )
+
+
 def main() -> int:
     tracked = git_ls_files()
     gates = [
@@ -271,6 +300,7 @@ def main() -> int:
         ("4. Case-exact Markdown & workflow links", check_case_exact_links(tracked)),
         ("5. Zero privacy / local path leaks", check_privacy_leaks(tracked)),
         ("6. Identity & test count sync", check_identity_and_test_count_sync()),
+        ("7. Complete 1-on-1 All-AI & Feature provenance", check_one_to_one_provenance()),
     ]
     failed = 0
     for name, (ok, detail) in gates:

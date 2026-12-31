@@ -643,24 +643,42 @@ pub fn run_nonlinear_detector(samples: &[f64], sr: f64, cfg: &NlpConfig) -> NlpA
     // =========================================================================
     // 3. ABRUPT FREQUENCY JUMPS (|Δf0| >= jump_hz with stable pitch before & after)
     // =========================================================================
+    // Allow 0 or 1 straddling transition frame (`gap in 0..=1`) because an instantaneous pitch
+    // discontinuity frequently lands inside a single YIN analysis window, momentarily reducing
+    // periodicity on that lone boundary frame while both flanking 2-frame segments remain stable.
     let mut last_jump_t = -1.0_f64;
     for t in 2..ntime.saturating_sub(2) {
-        if !(frame_voiced[t - 2] && frame_voiced[t - 1] && frame_voiced[t] && frame_voiced[t + 1]) {
+        if !(frame_voiced[t - 2] && frame_voiced[t - 1]) {
             continue;
         }
         let pre = 0.5 * (frame_f0[t - 2] + frame_f0[t - 1]);
-        let post = 0.5 * (frame_f0[t] + frame_f0[t + 1]);
         let pre_stable = (frame_f0[t - 1] - frame_f0[t - 2]).abs() < (pre * 0.08).max(40.0);
-        let post_stable = (frame_f0[t + 1] - frame_f0[t]).abs() < (post * 0.08).max(40.0);
-        let jump = (post - pre).abs();
-        if pre_stable && post_stable && jump >= cfg.jump_hz {
+        if !pre_stable {
+            continue;
+        }
+        let mut matched_jump: Option<(f64, usize, f64)> = None;
+        for gap in 0..=1usize {
+            let p0 = t + gap;
+            let p1 = p0 + 1;
+            if p1 >= ntime || !(frame_voiced[p0] && frame_voiced[p1]) {
+                continue;
+            }
+            let post = 0.5 * (frame_f0[p0] + frame_f0[p1]);
+            let post_stable = (frame_f0[p1] - frame_f0[p0]).abs() < (post * 0.08).max(40.0);
+            let jump = (post - pre).abs();
+            if post_stable && jump >= cfg.jump_hz {
+                matched_jump = Some((post, p1, jump));
+                break;
+            }
+        }
+        if let Some((post, p1, jump)) = matched_jump {
             let t_jump = spec.times_sec[t];
             if t_jump - last_jump_t < 0.05 {
                 continue;
             }
             last_jump_t = t_jump;
             let i0 = t.saturating_sub(2);
-            let i1 = (t + 2).min(ntime - 1);
+            let i1 = (p1 + 1).min(ntime - 1);
             let hnr_mean = frame_hnr[i0..=i1].iter().sum::<f64>() / (i1 - i0 + 1) as f64;
             let ent_mean = frame_entropy_bits[i0..=i1].iter().sum::<f64>() / (i1 - i0 + 1) as f64;
             let snr_max = frame_snr_db[i0..=i1]
@@ -1198,5 +1216,30 @@ mod tests {
             "Red ocean noise + Poisson shrimp must yield 0 NLP FPs, got {:?}",
             res.events
         );
+    }
+
+    #[test]
+    fn frequency_jump_is_shift_invariant_across_frame_boundaries() {
+        let sr = 16_000.0;
+        for &(dur_s, jump_t) in &[(1.0_f64, 0.505_f64), (1.5_f64, 0.750_f64)] {
+            let n = (sr * dur_s) as usize;
+            let mut phase = 0.0_f64;
+            let sig: Vec<f64> = (0..n)
+                .map(|i| {
+                    let t = i as f64 / sr;
+                    let f = if t < jump_t { 750.0 } else { 1350.0 };
+                    phase += TAU * f / sr;
+                    0.4 * phase.sin()
+                })
+                .collect();
+            let res = run_nonlinear_detector(&sig, sr, &NlpConfig::default());
+            assert!(
+                res.events
+                    .iter()
+                    .any(|e| e.kind == NlpKind::FrequencyJump && e.jump_hz >= 250.0),
+                "Expected shift-invariant FrequencyJump at t={jump_t}s (dur={dur_s}s), got {:?}",
+                res.events
+            );
+        }
     }
 }

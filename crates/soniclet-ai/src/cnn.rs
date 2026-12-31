@@ -64,6 +64,18 @@ pub struct SpecCnnModel {
     pub fc_b: Vec<f32>,    // [nc]
 }
 
+/// Analytical single-sample cross-entropy gradients for `SpecCnnModel`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpecCnnSampleGrads {
+    pub loss: f32,
+    pub d_conv1_w: Vec<f32>,
+    pub d_conv1_b: Vec<f32>,
+    pub d_conv2_w: Vec<f32>,
+    pub d_conv2_b: Vec<f32>,
+    pub d_fc_w: Vec<f32>,
+    pub d_fc_b: Vec<f32>,
+}
+
 struct ForwardCache {
     c1_pre: Vec<f32>,
     p1_out: Vec<f32>,
@@ -206,6 +218,35 @@ impl SpecCnnModel {
             *d = if s.is_finite() { s } else { 0.0 };
         }
         self.forward_with_cache(&fixed).probs
+    }
+
+    /// Compute exact single-sample cross-entropy loss and analytical parameter gradients
+    /// (`sample_weight = 1.0`, no augmentation) for external finite-difference verification.
+    pub fn compute_sample_gradients(
+        &self,
+        patch: &[f32],
+        target_class: usize,
+    ) -> SpecCnnSampleGrads {
+        let target = target_class.min(self.labels.len().saturating_sub(1));
+        let expected = self.in_height * self.in_width;
+        let g = if patch.len() == expected && patch.iter().all(|v| v.is_finite()) {
+            sample_grads(self, patch, target, 1.0)
+        } else {
+            let mut fixed = vec![0.0_f32; expected];
+            for (d, &s) in fixed.iter_mut().zip(patch.iter()) {
+                *d = if s.is_finite() { s } else { 0.0 };
+            }
+            sample_grads(self, &fixed, target, 1.0)
+        };
+        SpecCnnSampleGrads {
+            loss: g.loss,
+            d_conv1_w: g.conv1_w,
+            d_conv1_b: g.conv1_b,
+            d_conv2_w: g.conv2_w,
+            d_conv2_b: g.conv2_b,
+            d_fc_w: g.fc_w,
+            d_fc_b: g.fc_b,
+        }
     }
 
     pub fn save_onnx(&self, path: &Path) -> AiResult<()> {

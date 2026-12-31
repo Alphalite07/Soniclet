@@ -109,9 +109,127 @@ impl AgileModel {
         softmax(&self.predict_logits(emb))
     }
 
+    /// Compute exact single-sample cross-entropy loss and analytical parameter gradients
+    /// (zero weight decay, zero label smoothing, zero dropout) for external finite-difference verification.
+    pub fn compute_sample_gradients(&self, emb: &[f32], target_class: usize) -> AgileSampleGrads {
+        let nc = self.labels.len();
+        let target = target_class.min(nc.saturating_sub(1));
+        let in_dim = self.input_dim;
+        let x: Vec<f32> = (0..in_dim)
+            .map(|i| {
+                let v = emb.get(i).copied().unwrap_or(0.0);
+                if v.is_finite() {
+                    v
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+
+        if let (Some(ref w1), Some(ref b1)) = (&self.w1, &self.b1) {
+            let hid = b1.len();
+            let mut pre = b1.clone();
+            for (i, &xi) in x.iter().enumerate() {
+                let row = i * hid;
+                for (j, pj) in pre.iter_mut().enumerate().take(hid) {
+                    *pj += xi * w1.get(row + j).copied().unwrap_or(0.0);
+                }
+            }
+            let act: Vec<f32> = pre.iter().map(|&v| v.max(0.0)).collect();
+            let mut logits = self.b_out.clone();
+            for (j, &aj) in act.iter().enumerate().take(hid) {
+                let row = j * nc;
+                for (c, lc) in logits.iter_mut().enumerate().take(nc) {
+                    *lc += aj * self.w_out.get(row + c).copied().unwrap_or(0.0);
+                }
+            }
+            let probs = softmax(&logits);
+            let loss = if nc == 0 {
+                0.0
+            } else {
+                -probs[target].max(1e-12).ln()
+            };
+            let mut d_logits = probs;
+            if nc > 0 {
+                d_logits[target] -= 1.0;
+            }
+            let mut dw_out = vec![0.0_f32; self.w_out.len()];
+            let db_out = d_logits.clone();
+            let mut d_act = vec![0.0_f32; hid];
+            for j in 0..hid {
+                let aj = act[j];
+                let row = j * nc;
+                let mut back = 0.0_f32;
+                for c in 0..nc {
+                    if row + c < dw_out.len() {
+                        dw_out[row + c] = aj * d_logits[c];
+                    }
+                    back += self.w_out.get(row + c).copied().unwrap_or(0.0) * d_logits[c];
+                }
+                d_act[j] = if pre[j] > 0.0 { back } else { 0.0 };
+            }
+            let db1 = d_act.clone();
+            let mut dw1 = vec![0.0_f32; w1.len()];
+            for (i, &xi) in x.iter().enumerate() {
+                let row = i * hid;
+                for (j, &da) in d_act.iter().enumerate().take(hid) {
+                    if row + j < dw1.len() {
+                        dw1[row + j] = xi * da;
+                    }
+                }
+            }
+            AgileSampleGrads {
+                loss,
+                dw1: Some(dw1),
+                db1: Some(db1),
+                dw_out,
+                db_out,
+            }
+        } else {
+            let logits = self.predict_logits(&x);
+            let probs = softmax(&logits);
+            let loss = if nc == 0 {
+                0.0
+            } else {
+                -probs[target].max(1e-12).ln()
+            };
+            let mut d_logits = probs;
+            if nc > 0 {
+                d_logits[target] -= 1.0;
+            }
+            let mut dw_out = vec![0.0_f32; self.w_out.len()];
+            let db_out = d_logits.clone();
+            for (i, &xi) in x.iter().enumerate() {
+                let row = i * nc;
+                for (c, &dl) in d_logits.iter().enumerate().take(nc) {
+                    if row + c < dw_out.len() {
+                        dw_out[row + c] = xi * dl;
+                    }
+                }
+            }
+            AgileSampleGrads {
+                loss,
+                dw1: None,
+                db1: None,
+                dw_out,
+                db_out,
+            }
+        }
+    }
+
     pub fn save_onnx(&self, path: &Path) -> AiResult<()> {
         export_agile_mlp_to_onnx(self, path)
     }
+}
+
+/// Analytical single-sample cross-entropy gradients for `AgileModel`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgileSampleGrads {
+    pub loss: f32,
+    pub dw1: Option<Vec<f32>>,
+    pub db1: Option<Vec<f32>>,
+    pub dw_out: Vec<f32>,
+    pub db_out: Vec<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -601,5 +719,62 @@ mod agile_tests {
         assert!(
             train_agile_classifier(&x, &y, &x, &y, vec!["a".into(), "b".into()], &badcfg).is_err()
         );
+    }
+
+    #[test]
+    fn agile_sample_gradients_match_central_finite_differences() {
+        let model = AgileModel {
+            input_dim: 3,
+            labels: vec!["a".into(), "b".into(), "c".into()],
+            w1: Some(vec![
+                0.4, -0.2, 0.7, 0.1, //
+                -0.3, 0.6, 0.2, -0.5, //
+                0.5, 0.3, -0.4, 0.8,
+            ]),
+            b1: Some(vec![0.1, 0.2, -0.05, 0.15]),
+            w_out: vec![
+                0.2, -0.4, 0.3, //
+                -0.1, 0.5, -0.2, //
+                0.6, 0.1, -0.3, //
+                -0.2, 0.3, 0.4,
+            ],
+            b_out: vec![0.05, -0.05, 0.02],
+        };
+        let emb = vec![0.8_f32, -0.4, 0.6];
+        let target = 1usize;
+        let grads = model.compute_sample_gradients(&emb, target);
+        let eps = 1e-3_f32;
+        let loss_fn = |m: &AgileModel| -m.predict_probs(&emb)[target].max(1e-12).ln();
+
+        // Check every w_out and w1 weight
+        let dw1 = grads.dw1.as_ref().unwrap();
+        for (idx, &g_ana) in dw1.iter().enumerate() {
+            let mut m = model.clone();
+            m.w1.as_mut().unwrap()[idx] += eps;
+            let lp = loss_fn(&m);
+            m.w1.as_mut().unwrap()[idx] = model.w1.as_ref().unwrap()[idx] - eps;
+            let lm = loss_fn(&m);
+            let num = (lp - lm) / (2.0 * eps);
+            assert!(
+                (g_ana - num).abs() < 1e-3,
+                "w1[{idx}] analytic={} numeric={}",
+                g_ana,
+                num
+            );
+        }
+        for (idx, &g_ana) in grads.dw_out.iter().enumerate() {
+            let mut m = model.clone();
+            m.w_out[idx] += eps;
+            let lp = loss_fn(&m);
+            m.w_out[idx] = model.w_out[idx] - eps;
+            let lm = loss_fn(&m);
+            let num = (lp - lm) / (2.0 * eps);
+            assert!(
+                (g_ana - num).abs() < 1e-3,
+                "w_out[{idx}] analytic={} numeric={}",
+                g_ana,
+                num
+            );
+        }
     }
 }

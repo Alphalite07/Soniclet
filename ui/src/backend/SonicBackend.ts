@@ -70,7 +70,7 @@ export function parseUrlLaunchConfig(): UrlLaunchConfig {
   const submode = params.get('submode') as SubModeId | null;
   if (submode) cfg.submode = submode;
   const hubtab = Number(params.get('hubtab'));
-  if (hubtab >= 1 && hubtab <= 4) cfg.hubtab = hubtab as HubTabId;
+  if (hubtab >= 1 && hubtab <= 5) cfg.hubtab = hubtab as HubTabId;
   const theme = params.get('theme') as ThemeId | null;
   if (theme && ['obsidian', 'ocean', 'daylight', 'night'].includes(theme)) {
     cfg.theme = theme;
@@ -2605,6 +2605,20 @@ export class SonicBackend {
     }
   }
 
+  public async getProvenanceOneToOneAllFeatures(): Promise<OneToOneFeatureProof[]> {
+    try {
+      await this.init();
+      const raw = this.isTauri
+        ? await this.invokeTauri<string>('get_provenance_json')
+        : this.requireWasm().get_provenance_json();
+      const parsed = JSON.parse(raw) as { one_to_one_all_features?: OneToOneFeatureProof[] };
+      return Array.isArray(parsed.one_to_one_all_features) ? parsed.one_to_one_all_features : [];
+    } catch (err) {
+      this.reportError('OneToOneAllFeatures', err);
+      return [];
+    }
+  }
+
   public async getProvenanceDetectorValidations(): Promise<DetectorValidationEntry[]> {
     try {
       await this.init();
@@ -3318,6 +3332,21 @@ export interface CrossToolProofEntry {
   primary_metric: string;
   proof_detail: string;
   passed: boolean;
+}
+
+export interface OneToOneFeatureProof {
+  id: string;
+  domain: string;
+  module_name: string;
+  soniclet_value: string;
+  reference_tool: string;
+  reference_value: string;
+  delta_or_error: string;
+  tolerance: string;
+  runtime_ms: number;
+  passed: boolean;
+  detail: string;
+  repro_anchor: string;
 }
 
 export const sonicBackend = new SonicBackend();

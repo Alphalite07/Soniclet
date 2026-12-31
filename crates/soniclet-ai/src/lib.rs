@@ -15,10 +15,11 @@ pub mod self_test;
 pub mod similarity;
 
 pub use agile::{
-    train_agile_classifier, AgileModel, AgileTrainConfig, AgileTrainOutput, EpochMetrics,
+    train_agile_classifier, AgileModel, AgileSampleGrads, AgileTrainConfig, AgileTrainOutput,
+    EpochMetrics,
 };
 pub use birdnet::{scan_audio_with_onnx, BirdNetScanConfig, GeoTemporalFilter};
-pub use cnn::{train_spec_cnn, SpecCnnConfig, SpecCnnModel, SpecCnnOutput};
+pub use cnn::{train_spec_cnn, SpecCnnConfig, SpecCnnModel, SpecCnnOutput, SpecCnnSampleGrads};
 pub use error::{AiError, AiResult};
 pub use eval::{
     apply_temperature_softmax, compute_binary_average_precision, compute_ece,
@@ -46,4 +47,4 @@ pub use segmentation::{
     SegmentedWhistleContour,
 };
 pub use self_test::run_live_gold_standard_self_test;
-pub use similarity::{ClusterPoint2D, EmbeddingItem, SimilarityHit, SimilarityIndex};
+pub use similarity::{ClusterPoint2D, EmbeddingItem, Pca2dResult, SimilarityHit, SimilarityIndex};

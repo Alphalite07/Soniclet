@@ -34,7 +34,16 @@ PROVENANCE_PATH = REPO_ROOT / "crates" / "soniclet-core" / "data" / "gold_standa
 RAW_VALIDATION_PATH = REPO_ROOT / "validation_data" / "soniclet_validation_results.json"
 LEGACY_RAW_VALIDATION_PATH = REPO_ROOT / "validation_data" / "aquasonic_validation_results.json"
 CROSS_VALIDATION_PATH = REPO_ROOT / "validation_data" / "cross_validation_summary.json"
+ONE_TO_ONE_ALL_PATH = REPO_ROOT / "validation_data" / "one_to_one_all_features.json"
 REFERENCES_BIB_PATH = REPO_ROOT / "docs" / "REFERENCES.bib"
+
+REQUIRED_ONE_TO_ONE_DOMAINS = {
+    "AI & ML Studio",
+    "Core DSP & ISO 18405",
+    "Detectors & PAMGuard Parity",
+    "Localization & Sonar Physics",
+    "Archival I/O & Cross-Surface",
+}
 
 EXPECTED_INVARIANTS = {
     "version": "1.0.0",
@@ -120,6 +129,20 @@ def validate_schema_and_invariants(prov: dict[str, Any]) -> list[str]:
     missing_cats = REQUIRED_REF_CATEGORIES - seen_categories
     if missing_cats:
         errors.append(f"Missing reference categories: {sorted(missing_cats)}")
+
+    all_1to1 = prov.get("one_to_one_all_features", [])
+    if len(all_1to1) < 34:
+        errors.append(
+            f"Expected >= 34 one_to_one_all_features entries, found {len(all_1to1)}"
+        )
+    else:
+        seen_domains = {str(e.get("domain", "")) for e in all_1to1}
+        missing_doms = REQUIRED_ONE_TO_ONE_DOMAINS - seen_domains
+        if missing_doms:
+            errors.append(f"Missing one_to_one_all_features domains: {sorted(missing_doms)}")
+        failed_1to1 = [e.get("id") for e in all_1to1 if not e.get("passed")]
+        if failed_1to1:
+            errors.append(f"Failed one_to_one_all_features entries: {failed_1to1}")
 
     return errors
 
@@ -330,6 +353,21 @@ def main() -> int:
         return 1
 
     prov = load_json(PROVENANCE_PATH)
+
+    one_to_one_data: dict[str, Any] | None = None
+    if ONE_TO_ONE_ALL_PATH.is_file():
+        one_to_one_data = load_json(ONE_TO_ONE_ALL_PATH)
+    else:
+        print(f"[INFO] Optional 1-on-1 all-features file not present: {ONE_TO_ONE_ALL_PATH}")
+
+    one_to_one_updated = False
+    if args.sync and not args.check and one_to_one_data is not None:
+        new_entries = one_to_one_data.get("entries", [])
+        if isinstance(new_entries, list) and len(new_entries) >= 34:
+            if prov.get("one_to_one_all_features") != new_entries:
+                prov["one_to_one_all_features"] = new_entries
+                one_to_one_updated = True
+
     schema_errors = validate_schema_and_invariants(prov)
     if schema_errors:
         print("[FAIL] Provenance registry schema/invariant violations:", file=sys.stderr)
@@ -370,6 +408,19 @@ def main() -> int:
                         f"{eid}.{field}: registry={actual_val!r} != measured={exp_val!r}"
                     )
 
+    if one_to_one_data is not None:
+        measured_1to1 = one_to_one_data.get("entries", [])
+        reg_1to1 = prov.get("one_to_one_all_features", [])
+        # Compare deterministic verification fields (excluding volatile runtime_ms)
+        def _strip_rt(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            return [{k: v for k, v in it.items() if k != "runtime_ms"} for it in items]
+
+        if _strip_rt(reg_1to1) != _strip_rt(measured_1to1):
+            mismatches.append(
+                f"one_to_one_all_features: registry ({len(reg_1to1)} entries) differs from "
+                f"{ONE_TO_ONE_ALL_PATH.name} ({len(measured_1to1)} entries)"
+            )
+
     bib_text = format_references_bibtex(prov["references"])
     bib_out_of_sync = False
     if REFERENCES_BIB_PATH.is_file():
@@ -399,13 +450,20 @@ def main() -> int:
         )
         return 0
 
-    if args.sync and updated_count > 0:
+    if args.sync and (updated_count > 0 or one_to_one_updated):
         PROVENANCE_PATH.write_text(
             json.dumps(prov, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
-        print(f"[SYNC] Updated {updated_count} field(s) in {PROVENANCE_PATH}")
+        print(
+            f"[SYNC] Updated {updated_count} metric field(s) "
+            f"(one_to_one_all_features={'updated' if one_to_one_updated else 'unchanged'}) "
+            f"in {PROVENANCE_PATH}"
+        )
     elif args.sync:
-        print(f"[SYNC] {PROVENANCE_PATH} is already up to date ({len(expected_metrics)} metrics checked).")
+        print(
+            f"[SYNC] {PROVENANCE_PATH} is already up to date "
+            f"({len(expected_metrics)} metrics + {len(prov.get('one_to_one_all_features', []))} 1-on-1 proofs checked)."
+        )
 
     if args.write_bib:
         REFERENCES_BIB_PATH.parent.mkdir(parents=True, exist_ok=True)

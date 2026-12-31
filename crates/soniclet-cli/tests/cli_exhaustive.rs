@@ -152,7 +152,7 @@ fn cli_help_version_presets_and_verify_json_stdout_purity() {
     let verify_val: serde_json::Value =
         serde_json::from_slice(&out_verify.stdout).expect("verify --json - must be pure JSON");
     assert_eq!(verify_val["all_passed"].as_bool(), Some(true));
-    assert_eq!(verify_val["total_count"].as_u64(), Some(14));
+    assert_eq!(verify_val["total_count"].as_u64(), Some(20));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

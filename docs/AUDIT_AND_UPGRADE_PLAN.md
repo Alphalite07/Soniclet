@@ -208,13 +208,13 @@ Captured live via `cargo test -p soniclet-detect --test golden_physics_benchmark
 | Metric | BEFORE Measured Value | Target (AFTER) |
 |---|---|---|
 | Parseval Welch PSD Error (1 kHz sine) | `5.665810e-11 dB` | `< 1e-4 dB` |
-| Median-Welch DC (`k=0`, `χ²_1`) Bias | `-1.619 dB` | `|bias| < 0.35 dB` |
-| Median-Welch Nyquist (`k=N/2`, `χ²_1`) Bias | `-1.127 dB` | `|bias| < 0.35 dB` |
+| Median-Welch DC (`k=0`, `χ²_1`) Bias | `-1.619 dB` | `abs(bias) < 0.35 dB` |
+| Median-Welch Nyquist (`k=N/2`, `χ²_1`) Bias | `-1.127 dB` | `abs(bias) < 0.35 dB` |
 | Median-Welch Finite-Segment (`M=1`) Bias | `+1.592 dB` | `0.000 dB` |
-| Median-Welch Finite-Segment (`M=3`) Bias | `+0.806 dB` | `|bias| < 0.30 dB` |
-| Slaney Mel NFFT Drift (`nfft=512` vs `2048`) | `+6.376 dB` | `|drift| < 0.50 dB` |
+| Median-Welch Finite-Segment (`M=3`) Bias | `+0.806 dB` | `abs(bias) < 0.30 dB` |
+| Slaney Mel NFFT Drift (`nfft=512` vs `2048`) | `+6.376 dB` | `abs(drift) < 0.50 dB` |
 | HMS 435 Hz Seam Double-Count Excess | `+0.5654 dB` | `< 0.01 dB` |
-| 2–20 kHz Excess Kurtosis on DC-Offset Gaussian Noise | `+2513.871` (true `0.000`) | `|κ| < 0.25` |
+| 2–20 kHz Excess Kurtosis on DC-Offset Gaussian Noise | `+2513.871` (true `0.000`) | `abs(κ) < 0.25` |
 
 ### Click Detection & Snapping-Shrimp Cavitation Veto (BEFORE)
 | Metric | TP / FP / FN | Precision | Recall | F1 | Timing RMSE |
@@ -282,13 +282,13 @@ Captured live via `cargo test -p soniclet-detect --test golden_physics_benchmark
 | Metric | BEFORE | AFTER | Target / Result |
 |---|---|---|---|
 | Parseval Welch PSD Error (1 kHz sine) | `5.665810e-11 dB` | `5.665810e-11 dB` | PASS (`< 1e-4 dB`) |
-| Median-Welch DC (`k=0`, χ²₁) Bias | `-1.619 dB` | **`+0.192 dB`** | PASS (`|bias| < 0.35 dB`) |
+| Median-Welch DC (`k=0`, χ²₁) Bias | `-1.619 dB` | **`+0.192 dB`** | PASS (`abs(bias) < 0.35 dB`) |
 | Median-Welch Nyquist (`k=N/2`, χ²₁) Bias | `-1.127 dB` | **`+0.684 dB`** | Improved (`-1.13 → +0.68 dB`; real-bin χ²₁ finite-sample variance) |
 | Median-Welch Finite-Segment (`M=1`) Bias | `+1.592 dB` | **`+0.000 dB`** | PASS (exact `0.000 dB`) |
-| Median-Welch Finite-Segment (`M=3`) Bias | `+0.806 dB` | **`+0.006 dB`** | PASS (`|bias| < 0.30 dB`) |
-| Slaney Mel NFFT Drift (`nfft=512` vs `2048`) | `+6.376 dB` | **`+0.355 dB`** | PASS (`|drift| < 0.50 dB`) |
+| Median-Welch Finite-Segment (`M=3`) Bias | `+0.806 dB` | **`+0.006 dB`** | PASS (`abs(bias) < 0.30 dB`) |
+| Slaney Mel NFFT Drift (`nfft=512` vs `2048`) | `+6.376 dB` | **`+0.355 dB`** | PASS (`abs(drift) < 0.50 dB`) |
 | HMS 435 Hz Seam Double-Count Excess | `+0.5654 dB` | **`+0.0000 dB`** | PASS (`< 0.01 dB`) |
-| 2–20 kHz Excess Kurtosis on DC-Offset Gaussian Noise | `+2513.871` | **`+0.004`** (true `0.000`) | PASS (`|κ| < 0.25`) |
+| 2–20 kHz Excess Kurtosis on DC-Offset Gaussian Noise | `+2513.871` | **`+0.004`** (true `0.000`) | PASS (`abs(κ) < 0.25`) |
 
 #### Click Detection & Snapping-Shrimp Cavitation Veto
 | Metric | BEFORE (TP/FP/FN, F1, RMSE) | AFTER (TP/FP/FN, F1, RMSE) |

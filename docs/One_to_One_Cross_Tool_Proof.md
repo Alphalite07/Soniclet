@@ -57,7 +57,7 @@ Executed via [`scripts/run_matlab_triton_reference.m`](../scripts/run_matlab_tri
 
 ## 5. Continuous Streaming Playback & Multi-GB Constant-RAM Verification
 - **Continuous Multi-Hour Disk Streaming (`cpal` + Web Audio):** Verified streaming **`65+` continuous seconds** of a 345 MB / 96 kHz / 30-minute coastal SoundTrap WAV through a bounded **`1.0 MiB` (`262,144` `f32`) ring buffer** with locked constant gain (zero volume pumping), `±0.15 s` overlap-halo zero-phase filtering (zero chunk-boundary clicks), and `0` dropouts (`cargo test -p soniclet-desktop`).
-- **True `O(1)` Streaming CLI & 64-Bit RF64:** `soniclet-cli ltsa` computes full 30-minute 345 MB LTSA in `1.53 s`, and 64-bit RF64 `> 4.5 GB` offset arithmetic passes without `u32` truncation (**`203/203`** workspace tests).
+- **True `O(1)` Streaming CLI & 64-Bit RF64:** `soniclet-cli ltsa` computes full 30-minute 345 MB LTSA in `1.53 s`, and 64-bit RF64 `> 4.5 GB` offset arithmetic passes without `u32` truncation (**`208/208`** workspace tests).
 
 ---
 
@@ -103,7 +103,7 @@ All **24** detector pipelines were audited end-to-end across four independent ve
 
 To eliminate any residual false positives under extreme field conditions, every single one of the **24** UI detector modes was independently audited 1-to-1 against **LIVE MATLAB R2026b Triton / `Bm-Bcall-Detector`**, **Upstream PAMGuard**, and **Raven Pro / SciPy / Lillis (2017) / WebRTC** references, AND stressed against **3 adversarial false-positive traps** plus a **Chunk-Seam Zero-Glitch check** and **Pro Settings / Cache / Session / 2-Step Factory Reset / Recent Files Playwright E2E**:
 
-- **Direct 1-to-1 External Reference (`25/25 PASS`):** Verified on calibrated targets and real NOAA DCLDE 2011/2013/2027, SanctSound `PM01_01`/`PM01_02`, BirdNET, and `scikit-maad` recordings (`0` blocking defects; **`203/203`** passing Rust workspace tests; **`14/14`** live self-tests in `67.95 ms`; **`28/28`** strict visual pixel-registration & 4-way cross-surface proofs in [`docs/VISUAL_AND_SYSTEM_VERIFICATION.md`](VISUAL_AND_SYSTEM_VERIFICATION.md); full per-detector external URLs, TP/FP/FN/F1, and portable CLI commands in [`docs/Verification_Dossier.md`](Verification_Dossier.md)).
+- **Direct 1-to-1 External Reference (`25/25 PASS`):** Verified on calibrated targets and real NOAA DCLDE 2011/2013/2027, SanctSound `PM01_01`/`PM01_02`, BirdNET, and `scikit-maad` recordings (`0` blocking defects; **`208/208`** passing Rust workspace tests; **`20/20`** live self-tests in `73.8 ms`; **`28/28`** strict visual pixel-registration & 4-way cross-surface proofs in [`docs/VISUAL_AND_SYSTEM_VERIFICATION.md`](VISUAL_AND_SYSTEM_VERIFICATION.md); full per-detector external URLs, TP/FP/FN/F1, and portable CLI commands in [`docs/Verification_Dossier.md`](Verification_Dossier.md)).
 - **Trap 1 (`-70 dBFS` Stationary Gaussian Noise):** **`24/24 PASS` (`0` FP)** — every detector respects the `-62.0 dBFS RMS / -48.0 dBFS peak` noise floor (or Nyquist guard) and emits an actionable `diagnostic_note`.
 - **Trap 2 (Real 96 kHz Coastal SoundTrap Reef Recording — Snapping Shrimp):** **`8/8 PASS` (`0` FP)** across all 8 non-shrimp cetacean & low-frequency detectors (`beaked`, `nbhf`, `airgun`, `fin_whale`, `ship`, `sperm_ipi`, `right_whale`, `xcorr_blue_bcall`). Broadband impulsive click/reef/energy modes respond as expected to real reef activity.
 - **Trap 3 (Out-of-Band Tone / Wrong-Species / Below-Nyquist / Mono / Digital Silence):** **`24/24 PASS` (`0` FP)** — every mode rejects out-of-band energy, non-periodic transients, pure sines, below-Nyquist sample rates, and mono inputs cleanly.
@@ -136,7 +136,7 @@ To eliminate any residual false positives under extreme field conditions, every 
 | 22 | `beamformer` | Delay-and-Sum 4-ch ULA Beamformer (unified `+x = 0°` convention: `60.0°`, MAE `0.0°`) | `0` FP | `0` (mono guard) | `0` FP (mono guard) | **PASS** |
 | 23 | `reef_snap` | Lillis et al. (2017) / SciPy Reef Snap Rate (`10.0 vs 10.0 snaps/s`, MAE `0.0/s`) | `0` FP | `10` reef bouts | `0` FP (500 Hz sine) | **PASS** |
 | 24 | `vad` | WebRTC / SciPy Short-Time Energy VAD (`3/3`, `F1=1.000`, MAE `2.5 ms`) | `0` FP | `2` active segs | `0` FP (digital silence) | **PASS** |
-| 25 | `nonlinear_nlp` | Wilden et al. (1998) / Fitch et al. (2002) / Tyson et al. (2007) / Sun (2002) SHR, Biphonation `f₀+g₀`, `|Δf₀|` Jumps, Chaos, Burst-Pulses, Jitter % & Shimmer dB | `0` FP | Reef impulse-gated | `0` FP (pure sine) | **PASS** |
+| 25 | `nonlinear_nlp` | Wilden et al. (1998) / Fitch et al. (2002) / Tyson et al. (2007) / Sun (2002) SHR, Biphonation `f₀+g₀`, `abs(Δf₀)` Jumps, Chaos, Burst-Pulses, Jitter % & Shimmer dB | `0` FP | Reef impulse-gated | `0` FP (pure sine) | **PASS** |
 
 ---
 
@@ -158,3 +158,80 @@ To eliminate any residual false positives under extreme field conditions, every 
 - **5 Analytical Localizers (`5/5 PASS`) & Pro Bioacoustics Toolkit:**
   - **Stereo TDOA** (`60.00°`, `0.00°` err + `20` DCLDE 2027 bearings), **2D Beamformer + Gauss-Newton** (`60.0°`, `0.0°` err, unified `+x = 0°` sign convention), **3D Volumetric TDOA + GDOP** (`0.0 m` err), **Moving-Boat TMA (Kalman-RTS)** (`0.0 m` / `0.0°` err), and **Single-Hydrophone Multipath Echo Ranging** (`4.00 ms` / `0.0 ms` err, `175.0 m` slant range, `0` FP on noise/sine; Thode 2004; Nosal & Frazer 2006).
   - **HPSS (`Off | Harmonic | Percussive`, FitzGerald 2010):** `≥ 8 dB` harmonic/percussive separation gain; **Live `f₀` / HNR Overlay**; **Manual Point-Click Whistle Contour Tracer** (50 ROCCA + NLP metrics); **Francois-Garrison Passive Sonar Detection-Range Calculator** (Francois & Garrison 1982); **Acoustic Presence & Call-Bout Matrix + CSV**; **`Glass-Box` Verification** (4 synced tracks + GPU Split Curtain + 4-Quadrant Detection Microscope) & Side-by-Side **`Compare A | B`** (**`14`** Workspace submodes, **`26`** Flowchart node types, **`79`** live-verified references).
+
+---
+
+## 9. Complete 1-on-1 Cross-Tool Proof Matrix — All AI & All Features (36/36 PASS)
+
+Reproducibly generated by [`scripts/verify_one_to_one_all_features.py`](../scripts/verify_one_to_one_all_features.py) against live external reference packages (`NumPy 2.5.5`, `SciPy 1.18.1`, `scikit-learn 1.10.0`, `librosa 1.0.1`, `onnxruntime 1.32.0`, `scipy.io.loadmat`, `scipy.io.wavfile`, and Python `xml.etree.ElementTree` / `struct.unpack`), synchronized into `crates/soniclet-core/data/gold_standard_provenance.json` and surfaced interactively in the in-app **Gold-Standard Proof Hub (Tab 5)**.
+
+### Four Real-World Rust Defects Caught & Fixed First (Golden Rule of 1-on-1 Proof)
+
+| # | Module & File | Defect Exposed by 1-on-1 External Proof | Permanent Fix & Verified Post-Fix Parity |
+| :-: | :--- | :--- | :--- |
+| **1** | **STFT Wiener Denoise** (`crates/soniclet-dsp/src/denoise.rs`) | Unpadded periodic Hann (`win[0]=0`, `win[1]^2≈8e-11`) caused a `1802.5×` edge spike at sample index `1`, collapsing full-file SNR to `-37.1 dB`. | Added `nfft/2` odd-reflection padding before STFT/ISTFT overlap-add + full-signal regression test; now matches NumPy STFT Wiener within **`5.55e-16`** across all `32,000` samples (`+9.02 dB` SNR gain). |
+| **2** | **Tethys ITIS Lookup** (`crates/soniclet-store/src/tethys.rs`) | Scientific binomial `"Ziphius cavirostris"` fell through to generic `180403` instead of Cuvier's beaked whale (`180498`). | Added scientific genus/binomial aliases (`ziphius`, `cavirostris`, `physeter`, `eubalaena`, `megaptera`, `phocoena`, `orcinus`) + unit test; `ElementTree` verifies exact `180426`/`180498` across `105,000` rows. |
+| **3** | **WMD X-Crossing Tracker** (`crates/soniclet-detect/src/pamguard.rs`) | Steep `±6.7 kHz/s` crossing whistles swapped IDs because Pass 1 damped the first track's slope on merged crossing bins while Pass 2 froze only the second track. | Froze kinematic `slope_hz_s` symmetrically for **both** opposing-slope tracks inside shared crossing zones (`consec_shared < 6`); recovers `2/2` unswapped X-crossing whistles (`F1 = 1.000`). |
+| **4** | **Nonlinear Frequency Jump** (`crates/soniclet-detect/src/nonlinear.rs`) | Instantaneous pitch jumps landing inside a single YIN frame window were missed when that lone straddling frame lost voicing. | Added `gap in 0..=1` straddling-frame tolerance + shift-invariance unit test; detects all `5/5` NLP phenomena with `0` null-sine & `0` null-noise FPs. |
+
+### AI & Machine Learning Studio (11/11 Modules)
+
+| ID | Module | Soniclet Measured | External Reference Tool | Delta / Error | Tolerance | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- | :-: |
+| `ai-rocca-50` | ROCCA 50-Feature Contour Extractor | 50 features (infl=3, steps=12) | Independent Python Oswald (2007/2013) + NumPy 2.5.5 | `max abs(Δ) = 7.11e-15` | `<= 1e-6 & exact integer counts` | **PASS** (0.0 ms) |
+| `ai-rocca-rf-ood` | ROCCA Random Forest & OOD Rejection | Acc=100.0%, OOD=10/10 (100%) | scikit-learn 1.10.0 RandomForestClassifier | `abs(ΔAcc)=0.0%, Σp err=2.2e-16` | `abs(ΔAcc) <= 10%, Σp err < 1e-9, 100% OOD` | **PASS** (1.4 ms) |
+| `ai-agile-mlp-math` | Agile MLP Forward, Backprop & Convergence | Val Acc=100.0%, fwd/grad verified | NumPy 2.5.5 + scikit-learn 1.10.0 MLPClassifier | `fwd=6.00e-08, grad=4.16e-08` | `fwd < 1e-6, grad < 1e-5, Acc >= 95%` | **PASS** (6.3 ms) |
+| `ai-hard-negative-mining` | Zero-Leakage Hard-Negative Mining & Jitter | 0% overlap, F1 0.576->1.000, AP 1.000->1.000 | Independent Interval Guard & PR-AUC Verifier (NumPy 2.5.5) | `ΔF1=+0.424, ΔAP=+0.000` | `0% leakage, ΔF1 > +0.05` | **PASS** (2.2 ms) |
+| `ai-spec-cnn-math` | 2D Spectrogram CNN Forward, Gradients & Convergence | 4-Class Val Acc=100.0%, Conv2D/Pool/GAP | SciPy 1.18.1 correlate2d + NumPy 2.5.5 central FD | `fwd=5.36e-08, grad=1.27e-07` | `fwd < 1e-5, grad < 1e-4, Acc >= 90%` | **PASS** (20.1 ms) |
+| `ai-onnx-classifiers` | ONNX Runtime Classifiers (Agile MLP & 2D CNN) | tract-onnx MLP/CNN exact match | Microsoft ONNX Runtime 1.32.0 | `MLP=1.19e-07, CNN=2.56e-09` | `max abs(Δ) < 1e-5` | **PASS** (13.8 ms) |
+| `ai-onnx-seg2d-mask` | ONNX 2D Segmentation Mask & Contour Extractor | 1 contour, IoU=1.000, 50 ROCCA feats, null=0 | ONNX Runtime 1.32.0 + SciPy 1.18.1 ndimage.label | `mask abs(Δ)=5.96e-08, IoU=1.0000` | `mask < 1e-5, IoU = 1.000, null = 0` | **PASS** (1.3 ms) |
+| `ai-pca-similarity-cw` | Convergent 2D PCA, Similarity Index & Chinese Whispers | EVR=[0.8000,0.1438], CW ARI=1.000 | scikit-learn 1.10.0 PCA & adjusted_rand_score + NumPy | `PCA max abs(Δ)=6.66e-16, cos=1.23e-07` | `PCA < 1e-7, cos < 1e-6, ARI >= 0.95` | **PASS** (0.4 ms) |
+| `ai-eval-metrics` | AI Evaluation Metrics (PR-AUC, ROC-AUC, F1, ECE, Temp) | F1=0.8381, ROC=1.0000, AP=0.8529 | scikit-learn 1.10.0 metrics + NumPy ECE | `max abs(Δ)=2.96e-08` | `max abs(Δ) < 1e-6 & NLL strictly drops` | **PASS** (0.1 ms) |
+| `ai-encounter-fusion` | delphinID Encounter Fusion & Contact Collator | Encounter Acc=75.0% vs single 61.0% | Independent Python Bayesian Log-Odds Verifier | `posterior abs(Δ)=0.00e+00, gain=+14.0%` | `posterior < 1e-9, gain > +8%, veto active` | **PASS** (0.1 ms) |
+| `ai-geo-prior` | Bioacoustic Geo-Temporal Species Prior | Reweighted=[0.762,0.000,0.238,0.000] | Independent Bayesian Prior Math (NumPy 2.5.5) | `meta=1.21e-08, prob=1.42e-08` | `max abs(Δ) < 1e-6, OOB=0.0, Σp=1.0` | **PASS** (0.0 ms) |
+
+### Localization & Underwater Sonar Physics (6/6 Modules)
+
+| ID | Module | Soniclet Measured | External Reference Tool | Delta / Error | Tolerance | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- | :-: |
+| `loc-stereo-gcc-phat` | Stereo TDOA GCC-PHAT Bearing Localizer | TDOA=-0.5000 ms, θ=67.976° | SciPy 1.18.1 / NumPy FFT GCC-PHAT | `abs(Δt)=0.00 µs, abs(Δθ)=0.0000°` | `< 100 µs & < 0.05°` | **PASS** (0.3 ms) |
+| `loc-2d-tdoa-beamformer` | 2D TDOA Gauss-Newton & Delay-and-Sum Beamformer | (180.00,140.00) m, BF=68.0° | SciPy 1.18.1 optimize.least_squares | `pos=1.381e-10 m, BF abs(Δθ)=0.02°` | `pos < 0.05 m, BF < 1.0°` | **PASS** (2.2 ms) |
+| `loc-3d-tdoa-crlb` | 3D Volumetric TDOA, CRLB Uncertainty & 4-Hyd Dual-Root | pos err=1.33e-12m, MC95=96.5% | SciPy 1.18.1 least_squares + Analytic Fisher CRLB | `pos=1.33e-12 m, σ95 rel=0.000%` | `pos < 0.05m, σ95 < 5%, MC95 in [90,99]%` | **PASS** (33.7 ms) |
+| `loc-tma-kalman-rts` | Moving-Boat TMA Bearings-Only & Kalman-RTS Smoother | TMA=(250.00,220.00) m, side=starboard | Independent NumPy 2.5.5 RTS Smoother & TMA Geometry | `TMA=0.000 m, RTS abs(Δ)=2.49e-14` | `TMA < 0.5 m, RTS < 1e-5, L/R disambiguated` | **PASS** (0.0 ms) |
+| `loc-multipath-range` | Single-Hydrophone Multipath Image-Source Ranging | R=2532.56 m, Δt=50.542 ms | Exact Lloyd-Mirror Image-Source Slant-Range Equations | `ΔR=1.527%, Δt=0.0036 ms` | `ΔR < 2.0%, Δt < 0.10 ms` | **PASS** (2.6 ms) |
+| `phys-sonar-absorption-speed` | Francois-Garrison (1982), Mackenzie (1981) & Sonar TL | 5 α(f,T,S,pH,z) + 4 c(T,S,z) + 3 TL regimes | Exact Francois-Garrison (1982) & Mackenzie (1981) Equations | `α=0.00e+00 dB/km, c=0.00e+00 m/s, TL=9.24e-06 dB` | `α < 1e-4, c < 1e-3, TL < 1e-3` | **PASS** (0.0 ms) |
+
+### Detectors & PAMGuard Engines (6/6 Modules)
+
+| ID | Module | Soniclet Measured | External Reference Tool | Delta / Error | Tolerance | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- | :-: |
+| `det-mht-click-train` | PAMGuard Adaptive MHT Click Train Detector | 2 trains (ICIs=[80.0, 140.0] ms), rej 5 shrimp / 6 echo | Calibrated 2-Train Interleaved Ground Truth (80 & 140 ms) | `ICI max abs(Δ) = 0.00 ms` | `2 trains, ICI < 2.0 ms, shrimp & echo rejected` | **PASS** (0.1 ms) |
+| `det-matched-template` | PAMGuard Matched Template Click Classifier | r_match=0.998460, r_rej=0.055470 | Independent NumPy 2.5.5 Normalized Cross-Correlation | `max abs(Δ) = 2.22e-16` | `max abs(Δ) < 1e-9 & ratio passed` | **PASS** (0.0 ms) |
+| `det-wmd-4stage-crossing` | PAMGuard 4-Stage Whistle Denoiser & X-Crossing Tracker | 2/2 tracks (up+down unswapped), F1=1.000 | Calibrated X-Crossing Whistle GT (5<->13 kHz) + SciPy | `TP=2, FP=0, FN=0 (Δbg=-80.8 dB)` | `F1 = 1.000, 2/2 unswapped tracks` | **PASS** (20.5 ms) |
+| `det-gpl-bled` | GPL (Helble 2012) & Band-Limited Energy Detector (BLED) | GPL=2/2 (null=0), BLED=2/2 (null=0) | Calibrated 2-Call Chirp GT + Null Noise Floor | `F1=1.000 (0 FP, 0 FN)` | `F1 = 1.000 & 0 null FP` | **PASS** (2.9 ms) |
+| `det-nonlinear-nlp` | Nonlinear Vocalizations Detector (NLP #25) | 5/5 phenomena, null_sine=0, null_noise=0 | Wilden (1998) / Fitch (2002) 5-Phenomena Calibrated GT | `5/5 TP, 0 null FP` | `5/5 phenomena & 0 null FP` | **PASS** (28.3 ms) |
+| `det-specialized-suite` | Specialized Suite (Sperm IPI, Shrimp Tilt/Veto, Fin/Airgun/Ship/Fish/VAD/XCorr) | 8/8 PASS (IPI=4.50ms, shrimp_veto=True, dolphin_kept=True) | SciPy 1.18.1 Welch + Gordon (1991) + 6-Detector Null GT | `ΔIPI=0.000ms, ΔGordon=0.00e+00m` | `8/8 active TP & 0/6 null FP` | **PASS** (76.8 ms) |
+
+### Core DSP & Pro Bioacoustics Toolkit (7/7 Modules)
+
+| ID | Module | Soniclet Measured | External Reference Tool | Delta / Error | Tolerance | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- | :-: |
+| `dsp-spwvd-analytic` | Analytic-Signal SPWVD (PAMGuard Wigner Plot) | FM chirp 33.0->48.0 kHz | SciPy 1.18.1 signal.hilbert + NumPy SPWVD | `max abs(Δ) = 1.90e-06 dB` | `max abs(Δ) < 1e-3 dB & Δf > 10 kHz` | **PASS** (0.1 ms) |
+| `dsp-mel-librosa` | Slaney-Normalized Mel Spectrogram Filterbank | 32-band Mel (15x32 frames) | librosa 1.0.1 filters.mel(htk=True, norm='slaney') | `max abs(Δ) = 3.85e-06 dB` | `max abs(Δ) < 1e-4 dB` | **PASS** (0.6 ms) |
+| `dsp-zero-phase-fft-filter` | Zero-Phase Arbitrary FFT Filter (PAMGuard Parity) | lag=0 samp, stopband=-181.2 dB | SciPy 1.18.1 / NumPy FFT Spectral Reference | `interior RMS=2.75e-06, lag=0` | `lag == 0, RMS < 0.01, stopband < -60 dB` | **PASS** (0.6 ms) |
+| `dsp-hpss` | Harmonic-Percussive Source Separation (Fitzgerald 2010) | r_H=1.0000, P-click SNR=52.6 dB | Fitzgerald (2010) Partition-of-Unity + SciPy 1.18.1 | `recon abs(Δ)=3.44e-11, r_H=1.0000` | `recon < 1e-4, r_H > 0.95, sep >= 10 dB` | **PASS** (9.3 ms) |
+| `dsp-pitch-yin-hnr` | YIN Pitch Tracker (f0) & Autocorrelation HNR | f0 MAE=0.91 Hz, HNR=24.4 dB | de Cheveigné (2002) YIN + Analytical Vibrato f0(t) | `f0 MAE=0.91 Hz` | `f0 MAE < 3.0 Hz, HNR > 18 dB` | **PASS** (2.7 ms) |
+| `dsp-cwt-cepstrogram` | Morlet Wavelet CWT & Power Cepstrum / Cepstrogram | CWT pk=987.7 Hz, Cepstrum lag=4.000 ms | NumPy 2.5.5 FFT Real Cepstrum + Exact 1 kHz / 4.0 ms GT | `CWT=1.23%, Δq=0.0000 ms` | `CWT < 5%, Δq < 0.05 ms` | **PASS** (0.8 ms) |
+| `dsp-wiener-denoise` | STFT Wiener Spectral-Gating Denoiser | SNR 7.6->16.6 dB (+9.0 dB), r=0.9962 | NumPy 2.5.5 STFT Wiener Reference + Exact SNR | `wave abs(Δ)=5.55e-16, ΔSNR=+9.02 dB` | `wave < 1e-6, ΔSNR >= +6 dB, r > 0.90` | **PASS** (2.4 ms) |
+
+### External Third-Party Archival I/O & Cross-Surface Parity (6/6 Modules)
+
+| ID | Module | Soniclet Measured | External Reference Tool | Delta / Error | Tolerance | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- | :-: |
+| `io-tpws-matlab` | MATLAB Level-5 TPWS1.mat Exporter | MTT/MPP/MSN/MSP/f binary Level-5 .mat | SciPy 1.18.1 scipy.io.loadmat | `max abs(Δ) = 0.00e+00` | `max abs(Δ) < 1e-12` | **PASS** (0.5 ms) |
+| `io-tethys-xml-multipart` | NOAA/SDSU Tethys XML (>100k Multi-Part Auto-Chunking) | 2 parts (100000+5000=105000) | Python stdlib xml.etree.ElementTree Parser | `Δrows = 0` | `exact 105,000 rows across 2 valid XML parts` | **PASS** (226.0 ms) |
+| `io-pgdf-binary` | PAMGuard .pgdf Binary Spec Parser (fileFormat 6) | 3 clicks + 2 whistles parsed (UIDs 2001/1001) | Python stdlib struct.unpack('>iii') Big-Endian Spec Checker | `0 byte/field discrepancies` | `exact magic, format=6, 3+2 round-trip` | **PASS** (0.5 ms) |
+| `io-raven-tf-wav` | Raven Pro TSV & External PCM16/F32 WAV Parity | 2/2 TSV rows, PCM16/F32 exact sample match | Python csv.DictReader + SciPy 1.18.1 scipy.io.wavfile | `PCM16=0.0e+00, F32=0.0e+00` | `max abs(Δ) == 0.0 & 0 TSV field loss` | **PASS** (2.3 ms) |
+| `surf-flowchart-dag-parity` | Flowchart DAG Pipeline vs Direct Rust Core Parity | 6 nodes -> 2 events (FFT->Spec->BLED+Mel) | Direct Rust Core API Execution | `max abs(Δt) = 0.00e+00 s` | `exact count & abs(Δt) < 1e-9 s` | **PASS** (10.8 ms) |
+| `surf-cli-core-parity` | Compiled soniclet-cli vs Direct Rust Core Parity | CLI detect=2/2, verify=20/20 | Direct Rust Core API + Pure JSON stdout Parser | `max abs(Δt) = 0.00e+00 s` | `exact count, abs(Δt) < 1e-6 s, 100% pure JSON` | **PASS** (360.0 ms) |
+

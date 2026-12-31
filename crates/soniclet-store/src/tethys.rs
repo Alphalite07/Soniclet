@@ -17,21 +17,25 @@ pub fn lookup_itis_tsn(label: &str) -> (u32, &'static str) {
         (180527, "Balaenoptera physalus")
     } else if l.contains("humpback") && l.contains("dolphin") || l.contains("sousa") {
         (180421, "Sousa plumbea")
-    } else if l.contains("humpback") {
+    } else if l.contains("humpback") || l.contains("megaptera") {
         (180530, "Megaptera novaeangliae")
-    } else if l.contains("minke") {
+    } else if l.contains("minke") || l.contains("acutorostrata") {
         (180524, "Balaenoptera acutorostrata")
-    } else if l.contains("right") {
+    } else if l.contains("right") || l.contains("eubalaena") {
         (180537, "Eubalaena glacialis")
-    } else if l.contains("sperm") {
+    } else if l.contains("sperm") || l.contains("physeter") {
         (180488, "Physeter macrocephalus")
     } else if l.contains("blainville") || l.contains("mesoplodon") {
         (180509, "Mesoplodon densirostris")
-    } else if l.contains("cuvier") || l.contains("beaked") {
+    } else if l.contains("cuvier")
+        || l.contains("beaked")
+        || l.contains("ziphius")
+        || l.contains("cavirostris")
+    {
         (180498, "Ziphius cavirostris")
-    } else if l.contains("porpoise") || l.contains("nbhf") {
+    } else if l.contains("porpoise") || l.contains("nbhf") || l.contains("phocoena") {
         (180473, "Phocoena phocoena")
-    } else if l.contains("orca") || l.contains("killer") {
+    } else if l.contains("orca") || l.contains("killer") || l.contains("orcinus") {
         (180469, "Orcinus orca")
     } else if l.contains("aduncus") {
         (612594, "Tursiops aduncus")
@@ -227,5 +231,14 @@ mod tests {
             assert!(txt.contains("180421"));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lookup_itis_tsn_matches_scientific_binomials() {
+        assert_eq!(lookup_itis_tsn("Ziphius cavirostris").0, 180498);
+        assert_eq!(lookup_itis_tsn("Tursiops truncatus").0, 180426);
+        assert_eq!(lookup_itis_tsn("Physeter macrocephalus").0, 180488);
+        assert_eq!(lookup_itis_tsn("Eubalaena glacialis").0, 180537);
+        assert_eq!(lookup_itis_tsn("Megaptera novaeangliae").0, 180530);
     }
 }

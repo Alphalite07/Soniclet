@@ -22,6 +22,26 @@ pub struct GoldStandardProvenance {
     pub detector_validations: Vec<DetectorValidationEntry>,
     #[serde(default)]
     pub cross_tool_proof: Vec<CrossToolProofEntry>,
+    #[serde(default)]
+    pub one_to_one_all_features: Vec<OneToOneFeatureProof>,
+}
+
+/// Complete 1-on-1 external cross-tool verification entry spanning all AI/ML, DSP, Detector,
+/// Localization, Archival I/O, and Cross-Surface modules.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OneToOneFeatureProof {
+    pub id: String,
+    pub domain: String,
+    pub module_name: String,
+    pub soniclet_value: String,
+    pub reference_tool: String,
+    pub reference_value: String,
+    pub delta_or_error: String,
+    pub tolerance: String,
+    pub runtime_ms: f64,
+    pub passed: bool,
+    pub detail: String,
+    pub repro_anchor: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -204,6 +224,33 @@ mod tests {
             prov.cross_tool_proof.iter().all(|c| c.passed),
             "All 12 1-to-1 cross-tool proof entries must pass"
         );
+        assert!(
+            prov.one_to_one_all_features.len() >= 34,
+            "Expected >= 34 complete 1-on-1 all-feature proofs, found {}",
+            prov.one_to_one_all_features.len()
+        );
+        assert!(
+            prov.one_to_one_all_features.iter().all(|e| e.passed),
+            "All complete 1-on-1 all-feature proofs must pass"
+        );
+        let domains: HashSet<&str> = prov
+            .one_to_one_all_features
+            .iter()
+            .map(|e| e.domain.as_str())
+            .collect();
+        for req_dom in [
+            "AI & ML Studio",
+            "Core DSP & ISO 18405",
+            "Detectors & PAMGuard Parity",
+            "Localization & Sonar Physics",
+            "Archival I/O & Cross-Surface",
+        ] {
+            assert!(
+                domains.contains(req_dom),
+                "Missing 1-on-1 proof domain '{}' in provenance registry",
+                req_dom
+            );
+        }
         for vm in &prov.validation_results {
             assert!(
                 !vm.why_chosen.trim().is_empty(),

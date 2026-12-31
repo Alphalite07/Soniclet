@@ -6897,7 +6897,7 @@ mod tests {
         let cert_json = eng.run_live_self_test().unwrap();
         let cert: SelfTestCertificate = serde_json::from_str(&cert_json).unwrap();
         assert!(cert.all_passed);
-        assert_eq!(cert.total_count, 14);
+        assert_eq!(cert.total_count, 20);
 
         let pdf = eng.export_certificate_pdf_bytes();
         assert!(pdf.starts_with(b"%PDF-1.4"));

@@ -54,15 +54,50 @@ pub fn spectral_gate_wiener(samples: &[f64], sample_rate: f64, cfg: &DenoiseConf
     let nfreq = nfft / 2 + 1;
     let (win, _) = generate_window(WindowKind::HannPeriodic, nfft);
 
-    // Pad slightly at the end so the final samples are covered by overlap-add frames
+    // Odd-reflection pad by nfft/2 on both sides so boundary samples (especially i=0,1 where
+    // Hann(0)=0) maintain full COLA overlap weight and never suffer 1/win[1]^2 edge spikes.
+    let n = samples.len();
+    let pad = (nfft / 2).min(n.saturating_sub(1));
+    let mut padded = Vec::with_capacity(n + 2 * pad);
+    for i in (1..=pad).rev() {
+        let s0 = if samples[0].is_finite() {
+            samples[0]
+        } else {
+            0.0
+        };
+        let si = if samples[i].is_finite() {
+            samples[i]
+        } else {
+            0.0
+        };
+        padded.push(2.0 * s0 - si);
+    }
+    for &s in samples {
+        padded.push(if s.is_finite() { s } else { 0.0 });
+    }
+    for i in 1..=pad {
+        let sn = if samples[n - 1].is_finite() {
+            samples[n - 1]
+        } else {
+            0.0
+        };
+        let si = if samples[n - 1 - i].is_finite() {
+            samples[n - 1 - i]
+        } else {
+            0.0
+        };
+        padded.push(2.0 * sn - si);
+    }
+    let plen = padded.len();
+
     let mut frame_starts = Vec::new();
     let mut pos = 0usize;
-    while pos + nfft <= samples.len() {
+    while pos + nfft <= plen {
         frame_starts.push(pos);
         pos += hop;
     }
-    if frame_starts.last().copied().unwrap_or(0) + nfft < samples.len() {
-        frame_starts.push(samples.len() - nfft);
+    if frame_starts.last().copied().unwrap_or(0) + nfft < plen {
+        frame_starts.push(plen - nfft);
     }
     let nframes = frame_starts.len();
     if nframes == 0 {
@@ -79,8 +114,7 @@ pub fn spectral_gate_wiener(samples: &[f64], sample_rate: f64, cfg: &DenoiseConf
 
     for &start in &frame_starts {
         for i in 0..nfft {
-            let s = samples[start + i];
-            input[i] = if s.is_finite() { s * win[i] } else { 0.0 };
+            input[i] = padded[start + i] * win[i];
         }
         let mut spec = r2c.make_output_vec();
         let _ = r2c.process_with_scratch(&mut input, &mut spec, &mut scratch_f);
@@ -105,8 +139,8 @@ pub fn spectral_gate_wiener(samples: &[f64], sample_rate: f64, cfg: &DenoiseConf
     let min_gain = 10.0_f64.powf(cfg.spectral_floor_db.clamp(-60.0, -3.0) / 20.0);
     let inv_nfft = 1.0 / nfft as f64;
 
-    let mut out = vec![0.0_f64; samples.len()];
-    let mut weight = vec![0.0_f64; samples.len()];
+    let mut out_pad = vec![0.0_f64; plen];
+    let mut weight = vec![0.0_f64; plen];
     let mut frame_out = c2r.make_output_vec();
     let mut scratch_i = c2r.make_scratch_vec();
 
@@ -127,20 +161,23 @@ pub fn spectral_gate_wiener(samples: &[f64], sample_rate: f64, cfg: &DenoiseConf
         let _ = c2r.process_with_scratch(&mut spec, &mut frame_out, &mut scratch_i);
         for i in 0..nfft {
             let idx = start + i;
-            if idx < samples.len() {
+            if idx < plen {
                 let w = win[i];
-                out[idx] += frame_out[i] * inv_nfft * w;
+                out_pad[idx] += frame_out[i] * inv_nfft * w;
                 weight[idx] += w * w;
             }
         }
     }
 
-    for i in 0..samples.len() {
-        if weight[i] > 1e-12 {
-            out[i] /= weight[i];
+    let mut out = Vec::with_capacity(n);
+    for (i, &orig) in samples.iter().enumerate() {
+        let idx = pad + i;
+        let v = if weight[idx] > 1e-6 {
+            out_pad[idx] / weight[idx]
         } else {
-            out[i] = samples[i];
-        }
+            orig
+        };
+        out.push(if v.is_finite() { v } else { 0.0 });
     }
     out
 }
@@ -181,19 +218,22 @@ mod tests {
         let denoised = spectral_gate_wiener(&noisy, fs, &DenoiseConfig::default());
         assert_eq!(denoised.len(), noisy.len());
         assert!(denoised.iter().all(|v| v.is_finite()));
+        // Regression guard: zero edge-spike explosions at sample indices 0..nfft or n-nfft..n
+        let max_in = noisy.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        let max_out = denoised.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        assert!(
+            max_out <= max_in * 1.5,
+            "Wiener edge spike detected: max_out={:.3} vs max_in={:.3}",
+            max_out,
+            max_in
+        );
 
-        // Evaluate SNR over interior region [0.1s .. 1.9s]
-        let s0 = (0.1 * fs) as usize;
-        let s1 = (1.9 * fs) as usize;
-        let sig_p: f64 = clean[s0..s1].iter().map(|v| v * v).sum();
-        let err_in: f64 = noisy[s0..s1]
+        // Evaluate SNR across ENTIRE signal [0..n] (not just interior!)
+        let sig_p: f64 = clean.iter().map(|v| v * v).sum();
+        let err_in: f64 = noisy.iter().zip(&clean).map(|(a, b)| (a - b).powi(2)).sum();
+        let err_out: f64 = denoised
             .iter()
-            .zip(&clean[s0..s1])
-            .map(|(a, b)| (a - b).powi(2))
-            .sum();
-        let err_out: f64 = denoised[s0..s1]
-            .iter()
-            .zip(&clean[s0..s1])
+            .zip(&clean)
             .map(|(a, b)| (a - b).powi(2))
             .sum();
 

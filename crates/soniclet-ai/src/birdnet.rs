@@ -57,6 +57,48 @@ impl GeoTemporalFilter {
         }
         true
     }
+
+    /// Apply Bayesian geo-temporal occurrence priors to acoustic class probabilities:
+    /// multiplies each valid class probability by its occurrence prior `meta_probs[i]`,
+    /// gates out any class below `min_species_occurrence_prob` or excluded by `allowed_species`
+    /// to `0.0`, and renormalizes the surviving probabilities to sum to `1.0`
+    /// (returning all `0.0` when every class is gated out).
+    pub fn apply_geo_prior_probs(
+        &self,
+        raw_probs: &[f32],
+        meta_probs: &[f32],
+        labels: Option<&[String]>,
+    ) -> Vec<f32> {
+        let n = raw_probs.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut weighted = vec![0.0_f64; n];
+        let mut sum = 0.0_f64;
+        for i in 0..n {
+            if let (Some(ref set), Some(lbls)) = (&self.allowed_species, labels) {
+                match lbls.get(i) {
+                    Some(lbl) if set.contains(lbl) => {}
+                    _ => continue,
+                }
+            }
+            let raw = raw_probs[i];
+            let prior = match meta_probs.get(i) {
+                Some(&p) if p.is_finite() && p >= self.min_species_occurrence_prob && p > 0.0 => p,
+                _ => continue,
+            };
+            if !raw.is_finite() || raw <= 0.0 {
+                continue;
+            }
+            let w = (raw as f64) * (prior as f64);
+            weighted[i] = w;
+            sum += w;
+        }
+        if sum <= 0.0 || !sum.is_finite() {
+            return vec![0.0_f32; n];
+        }
+        weighted.into_iter().map(|w| (w / sum) as f32).collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -389,5 +431,35 @@ mod scan_tests {
             w_out: vec![],
             b_out: vec![],
         };
+    }
+
+    #[test]
+    fn geo_temporal_prior_reweights_renormalizes_and_gates_oob() {
+        let gf = GeoTemporalFilter {
+            latitude_deg: 13.0,
+            longitude_deg: 80.0,
+            week: 12,
+            min_species_occurrence_prob: 0.05,
+            allowed_species: None,
+        };
+        let v = gf.meta_input_vec();
+        assert!((v[0] - 13.0).abs() < 1e-6);
+        assert!((v[1] - 80.0).abs() < 1e-6);
+        // week=12 => 12/48 * 2pi = pi/2 => cos=0, sin=1
+        assert!(v[2].abs() < 1e-6);
+        assert!((v[3] - 1.0).abs() < 1e-6);
+
+        let raw = vec![0.50_f32, 0.30, 0.20];
+        let meta = vec![0.02_f32, 0.80, 0.40]; // class 0 below 0.05 threshold -> gated to 0.0
+        let out = gf.apply_geo_prior_probs(&raw, &meta, None);
+        assert_eq!(out[0], 0.0);
+        // Expected: [0, 0.3*0.8=0.24, 0.2*0.4=0.08] -> normalized [0, 0.75, 0.25]
+        assert!((out[1] - 0.75).abs() < 1e-6);
+        assert!((out[2] - 0.25).abs() < 1e-6);
+        assert!((out.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+
+        // All below threshold => zero vector (no hallucination)
+        let gated_all = gf.apply_geo_prior_probs(&raw, &[0.01, 0.02, 0.03], None);
+        assert!(gated_all.iter().all(|&p| p == 0.0));
     }
 }

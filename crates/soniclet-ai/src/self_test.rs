@@ -1,19 +1,27 @@
-use crate::agile::{train_agile_classifier, AgileTrainConfig};
+use crate::agile::{train_agile_classifier, AgileModel, AgileTrainConfig};
+use crate::birdnet::GeoTemporalFilter;
+use crate::cnn::{train_spec_cnn, SpecCnnConfig, SpecCnnModel};
+use crate::eval::{
+    apply_temperature_softmax, compute_binary_average_precision, compute_ece, evaluate_predictions,
+    fit_temperature_scaling,
+};
 use crate::flowchart::{FlowGraph, FlowNodeKind};
 use crate::onnx_export::encode_agile_mlp_to_onnx_bytes;
 use crate::onnx_runtime::OnnxSession;
+use crate::similarity::{EmbeddingItem, SimilarityIndex};
 use soniclet_core::{
     utc_timestamp_rfc3339, AcousticMedium, CalibrationMode, SampleRepresentation,
     SelfTestCertificate, SelfTestCheckResult, SensorCalibrationChain, TransferFunction,
 };
 use soniclet_detect::{
-    classify_clicks_pamguard, detect_and_mask_impulses, estimate_sperm_whale_ipi,
-    estimate_tdoa_bearing, extract_rocca_50_features, identify_click_trains, localize_2d_tdoa,
-    localize_3d_tdoa, predict_whistle, run_bled, run_fish_chorus_detector,
-    run_spice_click_detector, run_whistle_and_moan, scene_coastal_reef_shrimp_and_dolphin,
-    scene_dolphin_whistles_overlapping, solve_tma_bearings, time_overlaps_veto_intervals,
-    train_rocca_rf, BledConfig, DetectionEvent, FishChorusConfig, PamGuardClickPreset,
-    RoccaRfConfig, SpiceClickConfig, TmaObservation, VetoConfig, WhistleContour, WhistleMoanConfig,
+    classify_clicks_pamguard, collate_and_classify_encounters, detect_and_mask_impulses,
+    estimate_sperm_whale_ipi, estimate_tdoa_bearing, extract_rocca_50_features,
+    identify_click_trains, localize_2d_tdoa, localize_3d_tdoa, predict_whistle, run_bled,
+    run_fish_chorus_detector, run_spice_click_detector, run_whistle_and_moan,
+    scene_coastal_reef_shrimp_and_dolphin, scene_dolphin_whistles_overlapping, solve_tma_bearings,
+    time_overlaps_veto_intervals, train_rocca_rf, BledConfig, DetectionEvent, DetectorContact,
+    EncounterWindowConfig, FishChorusConfig, PamGuardClickPreset, RoccaFeatures, RoccaRfConfig,
+    SpiceClickConfig, TmaObservation, VetoConfig, WhistleContour, WhistleMoanConfig,
 };
 use soniclet_dsp::{
     compute_spectrogram, compute_spwvd, compute_welch_psd, design_butterworth_sos,
@@ -38,8 +46,8 @@ fn runtime_platform_label() -> String {
     }
 }
 
-/// Execute all 14 live in-memory Gold-Standard scientific verification checks.
-/// Runs cleanly and fast (< 700 ms) on BOTH Native Desktop and WebAssembly.
+/// Execute all 20 live in-memory Gold-Standard scientific verification checks.
+/// Runs cleanly and fast (< 250 ms native) on BOTH Native Desktop and WebAssembly.
 pub fn run_live_gold_standard_self_test() -> SelfTestCertificate {
     let total_t0 = Instant::now();
     let checks = vec![
@@ -57,6 +65,12 @@ pub fn run_live_gold_standard_self_test() -> SelfTestCertificate {
         check_12_shrimp_veto_monotonicity(),
         check_13_3d_tdoa_crlb_and_tma(),
         check_14_spwvd_chirp_and_scale_invariance(),
+        check_15_rocca_50_and_ood_rejection(),
+        check_16_agile_mlp_gradient_parity(),
+        check_17_spec_cnn_gradient_parity(),
+        check_18_convergent_pca_orthogonality(),
+        check_19_eval_metrics_and_temperature(),
+        check_20_encounter_fusion_and_geo_prior(),
     ];
 
     let total_elapsed_ms = total_t0.elapsed().as_secs_f64() * 1000.0;
@@ -1099,18 +1113,427 @@ fn check_14_spwvd_chirp_and_scale_invariance() -> SelfTestCheckResult {
     }
 }
 
+fn check_15_rocca_50_and_ood_rejection() -> SelfTestCheckResult {
+    let t0 = Instant::now();
+    let pts = vec![
+        (0.0, 6_000.0),
+        (0.1, 8_000.0),
+        (0.2, 10_000.0),
+        (0.3, 8_000.0),
+        (0.4, 6_000.0),
+    ];
+    let wc = WhistleContour {
+        points_time_freq: pts,
+        start_freq_hz: 6_000.0,
+        end_freq_hz: 6_000.0,
+        min_freq_hz: 6_000.0,
+        max_freq_hz: 10_000.0,
+        duration_sec: 0.4,
+        mean_slope_hz_per_sec: 0.0,
+        inflection_points: 1,
+        event: DetectionEvent {
+            start_sec: 0.0,
+            end_sec: 0.4,
+            low_freq_hz: 6_000.0,
+            high_freq_hz: 10_000.0,
+            peak_freq_hz: Some(10_000.0),
+            snr_db: 20.0,
+            confidence: 0.95,
+            label: "W".into(),
+            detector: "SelfTest".into(),
+            notes: String::new(),
+        },
+    };
+    let f = extract_rocca_50_features(&wc);
+    let analytic_ok = (f.values[0] - 6_000.0).abs() < 1e-9
+        && (f.values[3] - 10_000.0).abs() < 1e-9
+        && (f.values[11] - 4_000.0).abs() < 1e-9
+        && (f.values[36] - 1.0).abs() < 1e-9;
+
+    let mut feats = Vec::with_capacity(16);
+    let mut ys = Vec::with_capacity(16);
+    for ci in 0..2usize {
+        for k in 0..8usize {
+            let mut v = [0.0_f64; 50];
+            v[4] = if ci == 0 { 6_000.0 } else { 14_000.0 } + (k as f64) * 50.0;
+            v[11] = if ci == 0 { 2_000.0 } else { 6_000.0 };
+            v[18] = 0.5;
+            feats.push(RoccaFeatures { values: v });
+            ys.push(ci);
+        }
+    }
+    let rf = train_rocca_rf(
+        &feats,
+        &ys,
+        vec!["SpA".into(), "SpB".into()],
+        &RoccaRfConfig {
+            num_trees: 12,
+            max_depth: 4,
+            seed: 42,
+            ..RoccaRfConfig::default()
+        },
+    );
+    let mut ood = [0.0_f64; 50];
+    ood[4] = 85_000.0;
+    ood[11] = 35_000.0;
+    ood[18] = 6.0;
+    let pred_ood = predict_whistle(&rf, &RoccaFeatures { values: ood });
+    let ood_ok = pred_ood.predicted_class == "Unknown_OOD";
+
+    SelfTestCheckResult {
+        id: 15,
+        name: "ROCCA 50-Feature Contour & OOD Rejection".into(),
+        category: "AI & ML Studio".into(),
+        measured: format!(
+            "range={:.0}Hz, infl={:.0}, OOD={}",
+            f.values[11], f.values[36], pred_ood.predicted_class
+        ),
+        threshold: "exact 50 feats + Unknown_OOD".into(),
+        passed: analytic_ok && ood_ok,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        detail: format!(
+            "f_beg={:.0}Hz, f_max={:.0}Hz, range={:.0}Hz, infl={:.0} | OOD pred={}",
+            f.values[0], f.values[3], f.values[11], f.values[36], pred_ood.predicted_class
+        ),
+    }
+}
+
+fn check_16_agile_mlp_gradient_parity() -> SelfTestCheckResult {
+    let t0 = Instant::now();
+    let model = AgileModel {
+        input_dim: 3,
+        labels: vec!["A".into(), "B".into(), "C".into()],
+        w1: Some(vec![0.4, -0.2, 0.7, -0.3, 0.6, 0.2, 0.5, 0.3, -0.4]),
+        b1: Some(vec![0.1, 0.2, -0.05]),
+        w_out: vec![0.2, -0.4, 0.3, -0.1, 0.5, -0.2, 0.6, 0.1, -0.3],
+        b_out: vec![0.05, -0.05, 0.02],
+    };
+    let emb = vec![0.8_f32, -0.4, 0.6];
+    let target = 1usize;
+    let grads = model.compute_sample_gradients(&emb, target);
+    let eps = 1e-3_f32;
+    let loss_fn = |m: &AgileModel| -m.predict_probs(&emb)[target].max(1e-12).ln();
+    let mut max_err = 0.0_f32;
+    let dw1 = grads.dw1.as_ref().unwrap();
+    for (idx, &g_ana) in dw1.iter().enumerate() {
+        let mut m = model.clone();
+        m.w1.as_mut().unwrap()[idx] += eps;
+        let lp = loss_fn(&m);
+        m.w1.as_mut().unwrap()[idx] = model.w1.as_ref().unwrap()[idx] - eps;
+        let lm = loss_fn(&m);
+        max_err = max_err.max((g_ana - (lp - lm) / (2.0 * eps)).abs());
+    }
+    for (idx, &g_ana) in grads.dw_out.iter().enumerate() {
+        let mut m = model.clone();
+        m.w_out[idx] += eps;
+        let lp = loss_fn(&m);
+        m.w_out[idx] = model.w_out[idx] - eps;
+        let lm = loss_fn(&m);
+        max_err = max_err.max((g_ana - (lp - lm) / (2.0 * eps)).abs());
+    }
+    let ok = max_err.is_finite() && max_err < 1e-3;
+
+    SelfTestCheckResult {
+        id: 16,
+        name: "Agile MLP Forward & Analytical Gradient Parity".into(),
+        category: "AI & ML Studio".into(),
+        measured: format!("max |Δgrad| = {:.2e}", max_err),
+        threshold: "< 1.00e-3 vs central FD".into(),
+        passed: ok,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        detail: format!("Checked all 18 Agile MLP weights against central finite differences (eps=1e-3): max_err={:.2e}", max_err),
+    }
+}
+
+fn check_17_spec_cnn_gradient_parity() -> SelfTestCheckResult {
+    let t0 = Instant::now();
+    let cfg = SpecCnnConfig {
+        in_height: 8,
+        in_width: 8,
+        c1: 2,
+        c2: 3,
+        epochs: 1,
+        spec_augment: false,
+        noise_std: 0.0,
+        ..Default::default()
+    };
+    let patches: Vec<Vec<f32>> = (0..4)
+        .map(|k| {
+            (0..64)
+                .map(|i| ((i * 7 + k * 13) % 17) as f32 / 17.0 - 0.5)
+                .collect()
+        })
+        .collect();
+    let y = vec![0usize, 1, 0, 1];
+    let (measured, passed, detail) = match train_spec_cnn(
+        &patches,
+        &y,
+        &patches,
+        &y,
+        vec!["A".into(), "B".into()],
+        &cfg,
+    ) {
+        Ok(out) => {
+            let mut m = out.model;
+            let patch = &patches[1];
+            let tgt = 1usize;
+            let g = m.compute_sample_gradients(patch, tgt);
+            let eps = 1e-3_f32;
+            let loss_fn = |mdl: &SpecCnnModel| -mdl.predict_probs(patch)[tgt].max(1e-12).ln();
+            let mut max_err = 0.0_f32;
+            for (ana, which) in [
+                (g.d_conv1_w[0], 0usize),
+                (g.d_conv2_w[5], 1usize),
+                (g.d_fc_w[0], 2usize),
+            ] {
+                let orig = match which {
+                    0 => m.conv1_w[0],
+                    1 => m.conv2_w[5],
+                    _ => m.fc_w[0],
+                };
+                match which {
+                    0 => m.conv1_w[0] = orig + eps,
+                    1 => m.conv2_w[5] = orig + eps,
+                    _ => m.fc_w[0] = orig + eps,
+                }
+                let lp = loss_fn(&m);
+                match which {
+                    0 => m.conv1_w[0] = orig - eps,
+                    1 => m.conv2_w[5] = orig - eps,
+                    _ => m.fc_w[0] = orig - eps,
+                }
+                let lm = loss_fn(&m);
+                match which {
+                    0 => m.conv1_w[0] = orig,
+                    1 => m.conv2_w[5] = orig,
+                    _ => m.fc_w[0] = orig,
+                }
+                max_err = max_err.max((ana - (lp - lm) / (2.0 * eps)).abs());
+            }
+            let ok = max_err.is_finite() && max_err < 5e-3;
+            (
+                format!("max |Δgrad| = {:.2e}", max_err),
+                ok,
+                format!(
+                    "Conv1/Conv2/FC analytical vs central FD max_err={:.2e}",
+                    max_err
+                ),
+            )
+        }
+        Err(e) => ("ERROR".into(), false, e.to_string()),
+    };
+
+    SelfTestCheckResult {
+        id: 17,
+        name: "2D Spectrogram CNN Forward & Gradient Parity".into(),
+        category: "AI & ML Studio".into(),
+        measured,
+        threshold: "< 5.00e-3 vs central FD".into(),
+        passed,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        detail,
+    }
+}
+
+fn check_18_convergent_pca_orthogonality() -> SelfTestCheckResult {
+    let t0 = Instant::now();
+    let mut idx = SimilarityIndex::new();
+    for k in 0..16usize {
+        let a = ((k as f32) - 7.5) * 0.2;
+        let b = (((k * 5) % 9) as f32 - 4.0) * 0.1;
+        idx.add(EmbeddingItem {
+            id: k,
+            label: "C".into(),
+            source_file: "self.wav".into(),
+            start_sec: k as f64,
+            end_sec: k as f64 + 0.5,
+            low_freq_hz: 1_000.0,
+            high_freq_hz: 5_000.0,
+            vector: vec![1.0 + a, 0.5 * a + b, -0.3 * b, 0.2 * a, 0.1 * b, 0.05],
+        });
+    }
+    let pca = idx.compute_pca_2d();
+    let dot12: f64 = pca.components[0]
+        .iter()
+        .zip(&pca.components[1])
+        .map(|(a, b)| a * b)
+        .sum();
+    let ok = dot12.abs() < 1e-12
+        && pca.eigenvalues[0] >= pca.eigenvalues[1]
+        && pca.eigenvalues[1] >= 0.0
+        && pca.explained_variance_ratio[0] + pca.explained_variance_ratio[1] <= 1.0 + 1e-12;
+
+    SelfTestCheckResult {
+        id: 18,
+        name: "Convergent 2D PCA Orthogonality & Variance".into(),
+        category: "AI & ML Studio".into(),
+        measured: format!(
+            "|pc1·pc2|={:.2e}, EVR={:.3}",
+            dot12.abs(),
+            pca.explained_variance_ratio[0] + pca.explained_variance_ratio[1]
+        ),
+        threshold: "|pc1·pc2| < 1e-12, EVR <= 1".into(),
+        passed: ok,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        detail: format!(
+            "Jacobi PCA eigenvalues=[{:.4}, {:.4}], total_var={:.4}, orthogonality={:.2e}",
+            pca.eigenvalues[0],
+            pca.eigenvalues[1],
+            pca.total_variance,
+            dot12.abs()
+        ),
+    }
+}
+
+fn check_19_eval_metrics_and_temperature() -> SelfTestCheckResult {
+    let t0 = Instant::now();
+    let y_true = vec![0usize, 0, 1, 1, 0, 1];
+    let logits: Vec<Vec<f32>> = vec![
+        vec![8.0, -2.0],
+        vec![6.0, -1.0],
+        vec![-2.0, 9.0],
+        vec![-1.5, 7.0],
+        vec![-1.0, 2.5], // 1 overconfident error so temperature scaling lowers NLL
+        vec![-3.0, 8.0],
+    ];
+    let probs: Vec<Vec<f32>> = logits
+        .iter()
+        .map(|l| apply_temperature_softmax(l, 1.0))
+        .collect();
+    let rep = evaluate_predictions(&y_true, &probs, &["A".into(), "B".into()]);
+    let (ap_perfect, _) =
+        compute_binary_average_precision(&[true, true, false, false], &[0.9, 0.8, 0.2, 0.1]);
+    let ece = compute_ece(&y_true, &probs, 5);
+    let temp = fit_temperature_scaling(&logits, &y_true);
+    let nll = |t_val: f32| -> f64 {
+        logits
+            .iter()
+            .zip(&y_true)
+            .map(|(l, &y)| -(apply_temperature_softmax(l, t_val)[y].max(1e-12) as f64).ln())
+            .sum::<f64>()
+            / logits.len() as f64
+    };
+    let nll0 = nll(1.0);
+    let nll1 = nll(temp);
+    let ok = (ap_perfect - 1.0).abs() < 1e-6
+        && rep.macro_f1 > 0.80
+        && ece.is_finite()
+        && nll1 < nll0
+        && temp > 1.0;
+
+    SelfTestCheckResult {
+        id: 19,
+        name: "Eval PR-AUC / ROC-AUC / F1 / Temperature Calibration".into(),
+        category: "AI & ML Studio".into(),
+        measured: format!(
+            "AP={:.3}, T={:.2}, NLL {:.2}->{:.2}",
+            ap_perfect, temp, nll0, nll1
+        ),
+        threshold: "AP=1.0, NLL strictly drops".into(),
+        passed: ok,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        detail: format!(
+            "Macro-F1={:.3}, ECE={:.3}, optimal T={:.2} reduces NLL from {:.3} to {:.3}",
+            rep.macro_f1, ece, temp, nll0, nll1
+        ),
+    }
+}
+
+fn check_20_encounter_fusion_and_geo_prior() -> SelfTestCheckResult {
+    let t0 = Instant::now();
+    let contacts = vec![
+        DetectorContact {
+            start_sec: 0.5,
+            end_sec: 0.8,
+            detector: "ROCCA".into(),
+            species_hint: "Tursiops".into(),
+            confidence: 0.72,
+            weight: 1.0,
+            is_veto: false,
+        },
+        DetectorContact {
+            start_sec: 1.2,
+            end_sec: 1.5,
+            detector: "ClickTrain".into(),
+            species_hint: "Tursiops".into(),
+            confidence: 0.68,
+            weight: 1.0,
+            is_veto: false,
+        },
+        DetectorContact {
+            start_sec: 8.0,
+            end_sec: 8.4,
+            detector: "Click".into(),
+            species_hint: "Tursiops".into(),
+            confidence: 0.80,
+            weight: 1.0,
+            is_veto: false,
+        },
+        DetectorContact {
+            start_sec: 8.1,
+            end_sec: 8.5,
+            detector: "ShrimpVeto".into(),
+            species_hint: "Shrimp".into(),
+            confidence: 0.99,
+            weight: 1.0,
+            is_veto: true,
+        },
+    ];
+    let decs = collate_and_classify_encounters(
+        &contacts,
+        &EncounterWindowConfig {
+            window_sec: 4.0,
+            hop_sec: 4.0,
+            min_events: 2,
+        },
+    );
+    let fuse_ok = decs
+        .first()
+        .is_some_and(|d| d.predicted_species == "Tursiops" && !d.vetoed)
+        && decs.iter().any(|d| d.vetoed);
+
+    let gf = GeoTemporalFilter {
+        latitude_deg: 13.0,
+        longitude_deg: 80.0,
+        week: 12,
+        min_species_occurrence_prob: 0.05,
+        allowed_species: None,
+    };
+    let rw = gf.apply_geo_prior_probs(&[0.5, 0.3, 0.2], &[0.02, 0.8, 0.4], None);
+    let gp_ok = rw[0] == 0.0
+        && (rw[1] - 0.75).abs() < 1e-6
+        && (rw[2] - 0.25).abs() < 1e-6
+        && (rw.iter().sum::<f32>() - 1.0).abs() < 1e-6;
+
+    SelfTestCheckResult {
+        id: 20,
+        name: "delphinID Encounter Fusion & Geo-Prior Gating".into(),
+        category: "AI & ML Studio".into(),
+        measured: format!("fusion={}, geo=[0,{:.2},{:.2}]", fuse_ok, rw[1], rw[2]),
+        threshold: "corroborate+veto, OOB=0, Σp=1".into(),
+        passed: fuse_ok && gp_ok,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        detail: format!(
+            "Encounter decisions={} (veto confirmed={}) | Geo-prior reweighted={:?}",
+            decs.len(),
+            decs.iter().any(|d| d.vetoed),
+            rw
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn live_gold_standard_self_test_all_10_checks_pass_fast() {
+    fn live_gold_standard_self_test_all_20_checks_pass_fast() {
         let cert = run_live_gold_standard_self_test();
         assert_eq!(cert.soniclet_version, "1.0.0");
         assert_eq!(cert.zenodo_doi, "10.5281/zenodo.25562296");
         assert_eq!(cert.author, "Anbu Saravanan");
         assert_eq!(cert.orcid, "0009-0009-1770-7700");
-        assert_eq!(cert.total_count, 14);
+        assert_eq!(cert.total_count, 20);
         for c in &cert.checks {
             assert!(
                 c.passed,
@@ -1119,6 +1542,6 @@ mod tests {
             );
         }
         assert!(cert.all_passed);
-        assert_eq!(cert.passed_count, 14);
+        assert_eq!(cert.passed_count, 20);
     }
 }

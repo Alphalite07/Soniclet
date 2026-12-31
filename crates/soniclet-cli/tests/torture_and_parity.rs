@@ -570,8 +570,8 @@ fn gold_standard_live_self_test_all_10_checks_pass_and_certificate_pdf_valid() {
     assert_eq!(cert.author, "Anbu Saravanan");
     assert_eq!(cert.orcid, "0009-0009-1770-7700");
     assert_eq!(cert.zenodo_doi, "10.5281/zenodo.25562296");
-    assert_eq!(cert.total_count, 14);
-    assert_eq!(cert.passed_count, 14);
+    assert_eq!(cert.total_count, 20);
+    assert_eq!(cert.passed_count, 20);
     assert!(
         cert.all_passed,
         "All 14 live Gold-Standard checks must pass"
@@ -611,8 +611,8 @@ fn gold_standard_live_self_test_all_10_checks_pass_and_certificate_pdf_valid() {
     assert!(!json_text.trim().is_empty());
     let parsed: SelfTestCertificate = serde_json::from_str(&json_text).unwrap();
     assert!(parsed.all_passed);
-    assert_eq!(parsed.passed_count, 14);
-    assert_eq!(parsed.total_count, 14);
+    assert_eq!(parsed.passed_count, 20);
+    assert_eq!(parsed.total_count, 20);
     assert_eq!(parsed.zenodo_doi, "10.5281/zenodo.25562296");
 
     let _ = std::fs::remove_file(&pdf_path);
