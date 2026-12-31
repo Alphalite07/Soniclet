@@ -10,12 +10,12 @@
 
 ## 1. Executive Scorecard
 
-Every quantitative metric in this dossier was produced by executing **Soniclet v1.0.0** (**11** Rust crates, **`159/159`** passing Rust workspace tests, **`25`** audited UI detector modes, **`24`** Flowchart node types, **`13`** Workspace view submodes including **`PCEN`** and **`Compare A | B`**, **`4`** studio themes, **`10/10`** live self-verification checks in `11.89 ms`, **`12/12`** live 1-to-1 cross-tool parity proofs, **`25/25`** external internet ground-truth & ocean null-test detector verifications, **`5/5`** YAWN bioacoustic upgrades, **`5/5`** analytical localizers, **`7/7`** Playwright E2E ergonomics & WebGL2 zero-IPC benchmarks, and **`79`** live-verified BibTeX references) natively on **real open-access marine and terrestrial bioacoustic recordings** (NOAA NCEI DCLDE 2011/2013/2015/2018/2027, NOAA SanctSound PM01/CI01 & MANTA, Cornell BirdNET-Analyzer, and `scikit-maad`) plus anonymized **96 kHz Coastal SoundTrap Reef Recordings (30 min, 345 MB)**, cross-verified independently against **LIVE headless MATLAB R2026b Scripps Triton**, **SciPy**, **`librosa`**, **`scikit-learn`**, **LIVE `scikit-maad 1.5.2`**, **Python `onnxruntime`**, **PAMGuard Java source**, and standard scientific format parsers.
+Every quantitative metric in this dossier was produced by executing **Soniclet v1.0.0** (**11** Rust crates, **`195/195`** passing Rust workspace tests, **`25`** audited UI detector modes, **`26`** Flowchart node types, **`14`** Workspace view submodes including **`Glass-Box`**, **`PCEN`**, and **`Compare A | B`**, **`4`** studio themes, **`14/14`** live self-verification checks in `67.95 ms` native, **`12/12`** live 1-to-1 cross-tool parity proofs, **`25/25`** external internet ground-truth & ocean null-test detector verifications, **`28/28`** strict visual pixel-to-physics registration captures with `4-way` cross-surface parity & `5-format` export round-trip, **`5/5`** YAWN bioacoustic upgrades, **`5/5`** analytical localizers, **`7/7`** Playwright E2E ergonomics & WebGL2 zero-IPC benchmarks, and **`79`** live-verified BibTeX references) natively on **real open-access marine and terrestrial bioacoustic recordings** (NOAA NCEI DCLDE 2011/2013/2015/2018/2027, NOAA SanctSound PM01/CI01 & MANTA, Cornell BirdNET-Analyzer, and `scikit-maad`) plus anonymized **96 kHz Coastal SoundTrap Reef Recordings (30 min, 345 MB)**, cross-verified independently against **LIVE headless MATLAB R2026b Scripps Triton**, **SciPy**, **`librosa`**, **`scikit-learn`**, **LIVE `scikit-maad 1.5.2`**, **Python `onnxruntime`**, **PAMGuard Java source**, and standard scientific format parsers.
 
 | Audit Domain | Independent Gold-Standard Reference | Key Measured Result | Acceptance Criterion | Verdict |
 | :--- | :--- | :--- | :--- | :---: |
-| **1. Workspace & Core Test Suite** | Cargo workspace (`11` crates, Desktop + WASM + CLI) | **`159/159` PASS** (RF64 `> 4.5 GB`, `1.0 MiB` streaming, `butter(5)`, PCEN, `.pgdf`, 2D ONNX, provenance) | `100%` passing, `0` panics | **PASS** |
-| **2. Live 10-Check Metrology Self-Test** | In-app `Proof & References` & `soniclet-cli verify` | **`10/10` PASS** in **`11.89 ms`** | All 10 invariants within tolerance | **PASS** |
+| **1. Workspace & Core Test Suite** | Cargo workspace (`11` crates, Desktop + WASM + CLI) | **`195/195` PASS** (RF64 `> 4.5 GB`, `1.0 MiB` streaming, `butter(5)`, PCEN, `.pgdf`, 2D ONNX, Golden Physics, Hostile Gauntlet, Visual & Cross-Surface Parity) | `100%` passing, `0` panics | **PASS** |
+| **2. Live 14-Check Metrology Self-Test** | In-app `Proof & References` & `soniclet-cli verify` | **`14/14` PASS** in **`67.95 ms`** native (`~146 ms` WASM) | All 14 invariants within tolerance | **PASS** |
 | **3. Spectral, `.tf` & ISO 18405 Physics** | `scipy.signal` + LIVE MATLAB R2026b `pwelch`/`butter(5)` + `numpy.interp` | Welch **`7.105e-15 dB`**, HARP `.tf` **`1.421e-14 dB`**, ISO SPL/SEL **`5.059e-12 dB`**, FIR/SOS **`3.439e-16` / `1.488e-16`** | Residual `< 1e-5 dB` / `< 1e-12` rel RMS | **PASS** |
 | **4. 25-Detector External GT & Null Audit** | NOAA DCLDE 2011/2013/2027, SanctSound PM01, LIVE MATLAB R2026b, BirdNET, `scikit-maad` & Tier B calibrated targets | **`25/25` PASS** (`0` defects; **`0` FP** across all non-target ocean, ambient & out-of-band null tests) | Target detection + `0` null-test FP + actionable diagnostics | **PASS** |
 | **5. 5 YAWN Bioacoustic Upgrades** | `librosa.pcen`, `sklearn.metrics`, `onnxruntime`, PAMGuard `.pgdf` v4–v6 spec, Playwright UI | PCEN **`0.000e+00`**, PR-AUC **`2.853e-08`**, 2D Mask ONNX **`1.192e-07`**, `.pgdf` valid + zero-panic corrupt safety, Auto-Neg + `±25%` Jitter | Numerical parity `< 1e-5` & zero-panic corrupt handling | **PASS** |
@@ -23,7 +23,8 @@ Every quantitative metric in this dossier was produced by executing **Soniclet v
 | **7. Native Rust AI Studio & ONNX** | `tract-onnx` + Python `onnxruntime` (`CPUExecutionProvider`) | 6-class MLP **`87.5%`** (`AUC 0.967`, ONNX `1.565e-07`); 2D CNN **`93.1%`** (`AUC 1.000`, ONNX `5.960e-08`); Held-out Sim **`100.0%`** (`cos 0.9897`) | ONNX diff `< 1e-4` & zero temporal leakage | **PASS** |
 | **8. 120 FPS WebGL2 & Ergonomics E2E** | Automated Playwright E2E (`6` theme × viewport cells) + WebGL2 telemetry | **`7/7` PASS** (`dTileIPC = 0`, `dTexUpload = 0` on sliders & GPU freq zoom; `0` console/page/404 errors; `0 px` overflow) | Zero-IPC GPU redraws & zero UI regressions | **PASS** |
 | **9. Native Rust vs. Python Performance** | Isolated subprocess median of 5 runs + OS Peak RSS (`psutil`) | **`5.69×–25.51×` faster** & **`3.72×–4.87×` less Peak RAM** | Repeatable speedup & memory efficiency | **PASS** |
-| **10. Archival Export Format Integrity** | `sqlite3`, `ElementTree`, `zipfile`, `PIL`, `scipy.io.loadmat`, round-trip | **`9/9` format groups PASS** (`SQLite`, `Raven TSV`, `Tethys XML`, `XLSX`, `PDF 1.4`, `PNG`, `LTSA v4/64`, `XWAV`, `TPWS1.mat`, `.sletflow.json`) | `100%` third-party parser & round-trip validity | **PASS** |
+| **10. Archival Export Format Integrity** | `sqlite3`, `ElementTree`, `zipfile`, `PIL`, `scipy.io.loadmat`, round-trip | **`9/9` format groups PASS** (`SQLite`, `Raven TSV`, `Tethys XML >100k`, `XLSX`, `PDF 1.4`, `PNG`, `LTSA v4/64`, `XWAV`, `TPWS1.mat`, `.pgdf`, `.sletflow.json`) | `100%` third-party parser & round-trip validity | **PASS** |
+| **11. Visual Pixel-Registration (V1–V14) & 4-Way Parity** | Strict Playwright WebGL2 audit (`verify_visual_truth.py --strict`) + Desktop/WASM/CLI/Flowchart | **`28/28` PASS** (`0.00 px` Tracks 1–4 gutter, `0.28 px` linear whistle, `0.07 px` X-crossing, `4-way` parity, `5-format` round-trip, `0` console errors) | Sub-pixel / `< 2 px` registration & exact cross-surface parity | **PASS** |
 
 ---
 
@@ -39,22 +40,26 @@ Every benchmark, accuracy figure, and provenance claim in Soniclet v1.0.0 is gov
 
 ---
 
-## 3. All 10 Live Physics & Numerical Self-Tests (`10/10 PASS` in `11.89 ms`)
+## 3. All 14 Live Physics & Numerical Self-Tests (`14/14 PASS` in `67.95 ms`)
 
-Every Soniclet installation—Desktop (`Soniclet`), Browser (`soniclet-wasm`), and headless CLI (`soniclet-cli verify --pdf cert.pdf --json cert.json --bib refs.bib`)—executes all **10** analytical metrology and detector self-verification checks live on the user's host hardware, completing **`10/10 PASS` in `11.89 ms`**:
+Every Soniclet installation—Desktop (`Soniclet`), Browser (`soniclet-wasm`), and headless CLI (`soniclet-cli verify --pdf cert.pdf --json cert.json --bib refs.bib`)—executes all **14** analytical metrology, detector, localization, and Glass-Box physics self-verification checks live on the user's host hardware, completing **`14/14 PASS` in `67.95 ms`** native (`~146 ms` in WebAssembly):
 
 | # | Live Self-Test Check | Category | Verified Invariant & Pass Criterion | Verdict |
 | :-: | :--- | :--- | :--- | :---: |
-| **1** | **Parseval Theorem Energy Conservation** | Spectral Metrology | Time-domain RMS² equals integrated one-sided `f64` Welch PSD energy to machine epsilon (`< 1e-12 dB`) | **PASS** |
-| **2** | **Triton `hanning(N)` vs. Periodic Hann** | Calibration Parity | Exact interior symmetric MATLAB `hanning(N)` window normalization matches Scripps Triton `mk_ltsa.m` | **PASS** |
-| **3** | **ISO 18405:2017 Broadband SPL/SEL Tone** | Underwater Acoustics | Calibrated `1 kHz` reference sinusoid recovers exact analytical `SPL_rms`, `SPL_peak`, `SPL_pk-pk`, and `SEL` (`< 1e-5 dB`) | **PASS** |
-| **4** | **Zero-Phase FIR & Butterworth SOS `filtfilt`** | Digital Filtering | Exact `0.0`-sample group delay symmetry and passband magnitude preservation across forward-backward reflection filtering | **PASS** |
-| **5** | **Scripps HARP `.tf` Transfer Interpolation** | Sensor Calibration | Piecewise-linear `.tf` sensitivity interpolation and boundary extrapolation match `numpy.interp` / MATLAB `interp1` (`< 1e-12 dB`) | **PASS** |
-| **6** | **Stereo TDOA Bearing & 2D Hyperbolic TDOA** | Spatial Localization | Analytic ray-delay bearing (`60.0°`) and 4-hydrophone Gauss-Newton 2D convergence (`< 0.5 m`, measured `2.8e-14 m`) | **PASS** |
-| **7** | **SPICE Click & Visual Flowchart Determinism** | Detectors & DAG | Topological Flowchart DAG execution and SPICE TKEO-MAD click triggering produce bit-identical results across repeated runs | **PASS** |
-| **8** | **Native ONNX IR v7 / Opset 13 Export Parity** | AI Studio & ML | Pure-Rust zero-dependency `.onnx` serializer round-trips through `tract-onnx` with `< 1e-4` probability discrepancy | **PASS** |
-| **9** | **ROCCA 50-Feature RF & Shrimp Impulse Veto** | Marine PAM Suite | All 50 Oswald (2007) whistle contour features remain finite with deterministic RF voting; `2–200 kHz` cavitation veto blanks broadband snaps | **PASS** |
-| **10** | **Sperm Whale Cepstral IPI & Wiener Denoise** | Bioacoustic DSP | Ensemble power cepstrum recovers exact `4.50 ms` IPI (`L ≈ 11.40 m`); stationary Wiener spectral gating yields positive SNR gain | **PASS** |
+| **1** | **Parseval Conservation & Welch PSD Precision** | Spectral Physics | Integrated Welch power matches analytical `2.00000000` (`3.109e-15 dB`, `< 1e-4 dB`) | **PASS** |
+| **2** | **Triton `.tf` Linear Interpolation & Extrapolation** | Calibration | Piecewise-linear `.tf` sensitivity interpolation and boundary extrapolation match exact reference (`0.000e0 dB`, `< 1e-10 dB`) | **PASS** |
+| **3** | **ISO 18405 Sensor Chain Equivalence (FS vs 16-bit ADC)** | Calibration | Full-scale float vs 16-bit signed ADC counts match across 513 bins (`4.263e-14 dB`, `< 1e-9 dB`) | **PASS** |
+| **4** | **Zero-Phase FIR `filtfilt` Group Delay & Symmetry** | Digital Filtering | 65-tap 200–1200 Hz FIR `filtfilt` preserves impulse center (`delay = 0 samp`, `sym = 0.00e0 < 1e-12`) | **PASS** |
+| **5** | **Extreme Marine Butterworth SOS `sosfiltfilt` Stability** | Digital Filtering | 10 Hz HP @ 200 kHz (`fc/fs = 5e-5`): finite output with `DC = -81.5 dB` (`> 40 dB` attenuation) | **PASS** |
+| **6** | **PAMGuard Stereo TDOA Bearing Localization Physics** | Localization | Analytic ray-delay bearing recovers `60.000°` (`err 0.000° < 0.5°`) | **PASS** |
+| **7** | **SPICE Clicks + Beaked Sweep + CTI + DAG Cycle Guard** | Detectors & Flowchart | Detects 4/4 positive upsweeps, 1 train, and rejects cyclic DAGs (`cycle_guard = true`) | **PASS** |
+| **8** | **Native Rust Agile MLP + ONNX Binary Round-Trip** | AI & ONNX Parity | Zero-dep ONNX IR v7 serializer round-trips in `tract-onnx` (`0.000e0` native / `2.608e-8` WASM `< 1e-4`) | **PASS** |
+| **9** | **ROCCA 50-Feat RF + Shrimp Veto + Fish + Wiener Denoise** | Coastal PAM & DSP | `100%` shrimp blanking (`≥ 85%`), `+15.1 dB` Wiener SNR gain (`≥ 6 dB`), `100%` ROCCA RF (`≥ 90%`) | **PASS** |
+| **10** | **Sperm Whale Cepstral IPI & 3-Hyd 2D TDOA** | Biometrics & 2D Array | Recovers `IPI = 5.000 ms` (`L = 12.026 m`, `< 0.1 ms`) and `2D = 0.000 m` error (`< 0.5 m`) | **PASS** |
+| **11** | **Crossing Whistles 4-Stage De-Crossing (`F1=1.000`)** | Detectors | 4-Stage WMD de-crosses `2/2` crossing contours with harmonic suppression (`F1 = 1.000`, `27.72 ms`) | **PASS** |
+| **12** | **Coastal Shrimp Veto Monotonicity & Click Preservation** | Real-World Robustness | Monotonic `with_veto ≤ without_veto`, `21` shrimp impulses masked (`≥ 14`), `10/10` dolphin clicks preserved (`23.08 ms`) | **PASS** |
+| **13** | **3D TDOA CRLB Uncertainty & TMA L/R Ambiguity** | Localization | 3D position error `0.02 m` (`< 0.25 m`) with finite `95%` CRLB `σ`; TMA starboard `0.00°` residual (`< 0.2°`, `0.21 ms`) | **PASS** |
+| **14** | **Analytic SPWVD Chirp Tracking & Scale-Invariant Guard** | Glass-Box Physics | Analytic SPWVD tracks `32.2 → 47.2 kHz` upsweep (`df > 10 kHz`) and BLED is gain-invariant (`0.01x == 1.0x`, `0.95 ms`) | **PASS** |
 
 ---
 
@@ -175,7 +180,7 @@ Automated Playwright end-to-end verification (`part3_playwright_e2e` in `verify_
 | **1. Initial Demo Load & LTSA Underlay** | `tileIpcCount = 1`, `texUploadCount = 1`, `renderCount = 2` (instantaneous LTSA underlay + `2×` buffered panning canvas ready) | **PASS** |
 | **2. Zero-IPC Sliders & GPU Frequency Zoom** | Across Brightness/Contrast/Min-Max dB/Colormap drags and GPU `Alt+Scroll` / Y-ruler frequency zoom: **`dTileIPC = 0`**, **`dTexUpload = 0`**, `dRender = 7` | **PASS** |
 | **3. Wave 1–2 Human-First Ergonomics** | 4-tool pill (`Select (S) / Pan (P) / Zoom (Z) / Trace (C)`), minimap drag, `Auto-dB (A)`, `Ctrl+G` Go To Time popover, and right-click context menu all verified live | **PASS** |
-| **4. PCEN Workspace Submode (#13)** | `PCEN` submode visible, selectable among all 13 Workspace submodes, and parameter-adjustable in real time | **PASS** |
+| **4. PCEN Workspace Submode (#13 of 14)** | `PCEN` submode visible, selectable among all 14 Workspace submodes (incl. `Glass-Box`), and parameter-adjustable in real time | **PASS** |
 | **5. Direct `.pgdf` Binary Import in UI** | Valid whistle & click `.pgdf` binaries imported cleanly; corrupt `.pgdf` displays typed inline error without crashing UI | **PASS** |
 | **6. AI Studio YAWN Suite** | Interactive `PR-AUC` badge, `Threshold-vs-F1` SVG curve, interactive threshold slider, 1-click Apply Threshold, and 2D Segmentation-Mask ONNX scan all verified | **PASS** |
 | **7. Responsive Theme Matrix (`6/6` Cells)** | `0 px` horizontal overflow across `1280×720`, `1366×768`, and `1600×960` in both `Obsidian` and `Daylight`; **`0` unexpected console errors**, **`0` page errors**, **`0` HTTP 404s** | **PASS** |
@@ -267,7 +272,30 @@ Soniclet v1.0.0 is cross-verified directly against **LIVE headless MATLAB R2026b
 
 ---
 
-## 10. Complete Categorized Bibliography Summary (`79` Live-Verified References)
+## 10. Visual Truth, Pixel-to-Physics Registration (V1–V14), 4-Way Cross-Surface Parity & 5-Format Round-Trip
+
+To guarantee that every visual overlay sits pixel-accurately on top of the true acoustic energy in WebGL2—and that Desktop, WebAssembly, CLI, and Flowchart DAG agree 1-to-1—Soniclet was audited end-to-end via [`scripts/verify_visual_truth.py`](../scripts/verify_visual_truth.py) (`--strict`, **28/28 captures PASS**, **`0` console/page errors**) and dedicated Rust cross-surface / round-trip integration tests (complete ledger in [`docs/VISUAL_AND_SYSTEM_VERIFICATION.md`](VISUAL_AND_SYSTEM_VERIFICATION.md)):
+
+| Visual / System Defect Audited | Root-Cause Engineering Fix | Measured Post-Fix Verification | Verdict |
+| :--- | :--- | :--- | :---: |
+| **V2 — Half-Window STFT Shift** | Symmetric half-window reflection halo + exact OpenGL texel-edge bounds (`exact_stft_tile_bounds`) in `engine.rs` | Linear whistle median **`0.28 px`**, Clicks Zoom **`-0.28 px`**, Baleen center shift **`0.75 px`** | **PASS** |
+| **V3 — Slaney Mel & Log-Freq Mapping** | WebGL2 shader `u_texYScale` (`0=linear, 1=mel, 2=log`) + exact Slaney inverse `(yNorm*(rows+1)-0.5)/rows` | Mel whistle median **`0.53 px`**; Log-Freq X-crossing **`0.07 px`** (median **`1.88 px`**) | **PASS** |
+| **V4 — Wavelet Scale & Chunk Seams** | Continuous CWT threshold raised to `262,144` frames + `-10*log10(sr)` calibrated dB normalization | Smooth continuous Morlet Wavelet scalogram; ridge alignment median **`1.38 px`** | **PASS** |
+| **V5 — Glass-Box Track 1–4 Alignment** | Exact `w-11` / `flex-1` / `w-12` flex gutters (`padL=0, padR=0`) across Tracks 1–4 + calibrated `dbUnitLabel` | Track 1–4 horizontal gutter mismatch **`0.00 px`**; Split Curtain **`dTileIPC = 0`, `dTexUpload = 0`** | **PASS** |
+| **V6 — Detection Microscope SPWVD & Q4** | Corrected Q3 SPWVD column-major stride (`col * rows + srcRow`), peak crosshair, pill-backed Q1/Q2 markers & compact Q4 | All **8/8** Au 1993 metrics visible; Q3 tracks chirp ridge cleanly; HiDPI `dpr = 2` double-click verified | **PASS** |
+| **V8 & V10 — Sperm IPI & Shrimp Veto Telemetry** | Centered 256-sample LF/HF spectral check on click peak (`sperm_ipi.rs`) + populated `telemetry.vetoed_candidates` | Sperm IPI **`TP = 7/7, F1 = 1.000`** (`4.50 ms` IPI); Coastal Reef emits **`21` vetoed shrimp markers** | **PASS** |
+| **V11 & V13 — 3D CRLB / TMA Ellipses & YIN `f₀`** | Rendered 3D TDOA 95% CRLB + TMA Fisher ellipses (`ClickQaView.tsx`); tightened YIN voiced gate (`cmndf < 0.22`) | 3D err **`0.02 m`** with `±σ` ellipse; TMA starboard **`0.00°`** residual; clean voiced `f₀` contours | **PASS** |
+| **4-Way Cross-Surface & 5-Format Round-Trip** | `milestone3_four_way_surface_parity_cli_matches_core_engine`, `milestone3_export_reimport_roundtrip_all_five_formats`, `milestone3_engine_flowchart_tf_calibration_and_ultrasonic_playback` | Desktop ↔ WASM byte-identical (`SHA-256`), CLI ↔ Core exact, Engine ↔ Flowchart exact; `5/5` formats (`Raven TSV`, `JSON`, `TPWS1.mat`, `Tethys XML 105k`, `.pgdf`), `.tf +72.0 dB` shift, `384 kHz` `0.1x` & `127 kHz` heterodyne | **PASS** |
+
+![Figure 10.1 — Glass-Box 4-Track Verification (0.00 px alignment) with GPU Split Curtain comparing Raw STFT vs 4-Stage WMD Denoised audio](../assets/screenshots/glassbox_split_curtain.png)
+
+![Figure 10.2 — 4-Quadrant Detection Microscope: Q1 Waveform/Hilbert, Q2 Calibrated PSD, Q3 Analytic SPWVD portrait, and Q4 Au 1993 8-metric scorecard](../assets/screenshots/detection_microscope_4q.png)
+
+![Figure 10.3 — 3D Volumetric TDOA (95% CRLB ellipse) & Moving-Boat TMA (crossing rays & Fisher uncertainty ellipse)](../assets/screenshots/localization_3d_tma.png)
+
+---
+
+## 11. Complete Categorized Bibliography Summary (`79` Live-Verified References)
 
 All **79** live-verified BibTeX references (`Soniclet`, `Standards`, `Papers`, `Datasets`, `Software & Crates`) are stored in the Single Source of Truth registry [`crates/soniclet-core/data/gold_standard_provenance.json`](../crates/soniclet-core/data/gold_standard_provenance.json) and synchronized byte-for-byte into [`docs/REFERENCES.bib`](REFERENCES.bib) (verified by `scripts/sync_provenance_registry.py --check`):
 

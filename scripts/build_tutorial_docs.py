@@ -166,15 +166,16 @@ def markdown_to_html_body(md_text: str):
             i += 1
             continue
 
-        m_ol = re.match(r"^\d+\.\s+(.*)$", stripped)
+        m_ol = re.match(r"^(\d+)\.\s+(.*)$", stripped)
         if m_ol:
             if in_ul:
                 out.append("</ul>")
                 in_ul = False
             if not in_ol:
-                out.append("<ol>")
+                start_num = int(m_ol.group(1))
+                out.append(f'<ol start="{start_num}">' if start_num != 1 else "<ol>")
                 in_ol = True
-            out.append(f"<li>{inline_md_to_html(m_ol.group(1))}</li>")
+            out.append(f"<li>{inline_md_to_html(m_ol.group(2))}</li>")
             i += 1
             continue
 
@@ -351,9 +352,9 @@ def build_tutorial_html(md_text: str) -> str:
     <h1>Soniclet v1.0.0</h1>
     <div class="sub">Complete Researcher Tutorial Guide<br/>MATLAB-Independent Bioacoustics &amp; Marine PAM Workstation</div>
     <div>
-      <span class="pill">Windows • macOS • Linux</span>
-      <span class="pill">Tauri v2 + React 19 + WebGL2</span>
-      <span class="pill">Triton • Raven • PAMGuard • ROCCA • BirdNET</span>
+      <span class="pill">Windows • macOS • Linux • WebAssembly</span>
+      <span class="pill">14 Workspace Modes • 26 Flowchart Nodes • Glass-Box Microscope</span>
+      <span class="pill">Triton • Raven • PAMGuard • ROCCA • BirdNET • YAWN</span>
     </div>
     <div class="meta-box">
       <strong>Author:</strong> Anbu Saravanan (ORCID: 0009-0009-1770-7700)<br/>
@@ -397,10 +398,10 @@ def build_dossier_html(md_text: str) -> str:
     <div class="sub">Independent Cross-Software Quantitative Verification on Real NOAA DCLDE, SanctSound, Scripps HARP, Cornell BirdNET &amp; scikit-maad Bioacoustic Recordings</div>
     <div>
       <span class="pill">12/12 Live 1-to-1 Cross-Tool Proof</span>
-      <span class="pill">24/24 Multi-Scenario Audit</span>
-      <span class="pill">10/10 Live Self-Test</span>
+      <span class="pill">25/25 External GT &amp; Visual Truth</span>
+      <span class="pill">14/14 Live Self-Test</span>
       <span class="pill">ISO 18405 / MANTA HMS</span>
-      <span class="pill">115/115 Passing Tests</span>
+      <span class="pill">195/195 Passing Tests</span>
     </div>
     <div class="kpi-strip">
       <div class="kpi"><div class="val">7.105e-15 dB</div><div class="lbl">Welch PSD vs SciPy/Triton</div></div>
@@ -450,10 +451,10 @@ def build_chronicle_html(md_text: str) -> str:
     <div class="sub">Genesis, Tauri v2 + React 19 + WebGL2 + React Flow Architecture, Arabian Sea &amp; Regional Marine Suite, 6 Visual Benchmarks, Honest Limitations &amp; 18-Question Viva Q&amp;A</div>
     <div>
       <span class="pill">11-Crate Rust Core</span>
-      <span class="pill">115/115 Passing Tests</span>
-      <span class="pill">24/24 Detector Audit</span>
-      <span class="pill">12/12 1-to-1 Proof</span>
-      <span class="pill">69 Verified References</span>
+      <span class="pill">195/195 Passing Tests</span>
+      <span class="pill">25/25 Detector Audit</span>
+      <span class="pill">14/14 Self-Test • 12/12 1-to-1 Proof</span>
+      <span class="pill">79 Verified References</span>
     </div>
     <div class="kpi-strip">
       <div class="kpi"><div class="val">5.7x–25.5x</div><div class="lbl">Faster vs Python/SciPy</div></div>

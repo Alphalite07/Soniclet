@@ -38,6 +38,8 @@ uniform float u_brightness;
 uniform float u_contrast;
 uniform int u_colormap;
 uniform int u_logFreq;
+uniform int u_texYScale;
+uniform float u_texRows;
 uniform float u_fMin;
 uniform float u_fMax;
 uniform float u_freqMinNorm;
@@ -118,17 +120,51 @@ vec3 applyColormap(float t, int id) {
   return vec3(1.0 - t);
 }
 
+float hzToMel(float f) {
+  return 2595.0 * log(1.0 + max(0.0, f) / 700.0) / 2.302585092994046;
+}
+
+float melToHz(float m) {
+  return 700.0 * (pow(10.0, m / 2595.0) - 1.0);
+}
+
 void main() {
   float fMinN = clamp(u_freqMinNorm, 0.0, 0.999);
   float fMaxN = clamp(u_freqMaxNorm, fMinN + 0.001, 1.0);
-  float y;
-  if (u_logFreq == 1) {
-    float fLo = max(10.0, mix(u_fMin, u_fMax, fMinN));
-    float fHi = max(fLo + 10.0, mix(u_fMin, u_fMax, fMaxN));
-    float f = fLo * pow(fHi / fLo, v_uv.y);
-    y = clamp((f - u_fMin) / max(1.0, u_fMax - u_fMin), 0.0, 1.0);
+  float dispFLo = mix(u_fMin, u_fMax, fMinN);
+  float dispFHi = mix(u_fMin, u_fMax, fMaxN);
+  float targetF;
+  if (u_logFreq == 1 || u_texYScale == 2) {
+    float fLo = max(10.0, dispFLo);
+    float fHi = max(fLo + 10.0, dispFHi);
+    targetF = fLo * pow(fHi / fLo, v_uv.y);
+  } else if (u_texYScale == 1) {
+    float mLo = hzToMel(dispFLo);
+    float mHi = hzToMel(dispFHi);
+    targetF = melToHz(mix(mLo, mHi, v_uv.y));
   } else {
-    y = clamp(mix(fMinN, fMaxN, v_uv.y), 0.0, 1.0);
+    targetF = mix(dispFLo, dispFHi, v_uv.y);
+  }
+
+  float yNorm;
+  if (u_texYScale == 1) {
+    float mMin = hzToMel(u_fMin);
+    float mMax = hzToMel(u_fMax);
+    yNorm = (hzToMel(targetF) - mMin) / max(1e-3, mMax - mMin);
+  } else if (u_texYScale == 2) {
+    float fLoT = max(1.0, u_fMin);
+    float fHiT = max(fLoT + 1.0, u_fMax);
+    yNorm = log(max(fLoT, targetF) / fLoT) / max(1e-4, log(fHiT / fLoT));
+  } else {
+    yNorm = (targetF - u_fMin) / max(1.0, u_fMax - u_fMin);
+  }
+  float rowsSafe = max(1.0, u_texRows);
+  float y;
+  if (u_texYScale == 1) {
+    // Slaney triangular Mel filterbank places filter m (0..rows-1) at (m + 1) / (rows + 1)
+    y = clamp((clamp(yNorm, 0.0, 1.0) * (rowsSafe + 1.0) - 0.5) / rowsSafe, 0.5 / rowsSafe, (rowsSafe - 0.5) / rowsSafe);
+  } else {
+    y = (clamp(yNorm, 0.0, 1.0) * (rowsSafe - 1.0) + 0.5) / rowsSafe;
   }
 
   float ux = v_uv.x * u_uvScale.x + u_uvOffset.x;
@@ -236,6 +272,8 @@ export interface SpectrogramRenderUniforms {
   contrast: number;
   colormap: ColormapId;
   logFreq: boolean;
+  /** Vertical row spacing of the primary texture (`linear` STFT/PCEN/LTSA, `mel` Mel-64, `log` Morlet CWT). */
+  texYScale?: 'linear' | 'mel' | 'log';
   uvOffset?: [number, number];
   uvScale?: [number, number];
   underlayUvOffset?: [number, number];
@@ -329,6 +367,8 @@ interface CachedUniformLocations {
   u_contrast: WebGLUniformLocation | null;
   u_colormap: WebGLUniformLocation | null;
   u_logFreq: WebGLUniformLocation | null;
+  u_texYScale: WebGLUniformLocation | null;
+  u_texRows: WebGLUniformLocation | null;
   u_fMin: WebGLUniformLocation | null;
   u_fMax: WebGLUniformLocation | null;
   u_freqMinNorm: WebGLUniformLocation | null;
@@ -405,6 +445,8 @@ export class SpectrogramWebGL {
       u_contrast: gl.getUniformLocation(prog, 'u_contrast'),
       u_colormap: gl.getUniformLocation(prog, 'u_colormap'),
       u_logFreq: gl.getUniformLocation(prog, 'u_logFreq'),
+      u_texYScale: gl.getUniformLocation(prog, 'u_texYScale'),
+      u_texRows: gl.getUniformLocation(prog, 'u_texRows'),
       u_fMin: gl.getUniformLocation(prog, 'u_fMin'),
       u_fMax: gl.getUniformLocation(prog, 'u_fMax'),
       u_freqMinNorm: gl.getUniformLocation(prog, 'u_freqMinNorm'),
@@ -554,6 +596,10 @@ export class SpectrogramWebGL {
       gl.uniform1f(loc.u_contrast, uniforms.contrast);
       gl.uniform1i(loc.u_colormap, COLORMAP_INDEX[uniforms.colormap]);
       gl.uniform1i(loc.u_logFreq, uniforms.logFreq ? 1 : 0);
+      const texYScaleInt =
+        uniforms.texYScale === 'mel' ? 1 : uniforms.texYScale === 'log' ? 2 : 0;
+      gl.uniform1i(loc.u_texYScale, texYScaleInt);
+      gl.uniform1f(loc.u_texRows, Math.max(1, this.tile.rows));
       gl.uniform1f(loc.u_fMin, this.tile.fMin);
       gl.uniform1f(loc.u_fMax, this.tile.fMax);
       gl.uniform1f(loc.u_freqMinNorm, freqMinNorm);

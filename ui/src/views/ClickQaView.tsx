@@ -52,16 +52,17 @@ const HARP_4CH_EXAMPLE = {
     [60, 105, -510],
     [60, 35, -430],
   ] as [number, number, number][],
-  // N - 1 relative TDOAs (s) vs. Hydrophone H1 (ref = 0) for target near (240, 180, -320) m
-  tdoasSec: [-0.0445, -0.0568, -0.0724],
+  // Exact N - 1 relative TDOAs (s) vs. Hydrophone H1 (ref = 0) for target at (240, 180, -320) m
+  tdoasSec: [-0.043472, -0.051732, -0.062586],
 };
 
 const TOWED_ARRAY_TMA_EXAMPLE: TmaObservation[] = [
-  { time_sec: 0, x_m: 0, y_m: 0, heading_deg: 0, bearing_deg: 55 },
-  { time_sec: 30, x_m: 0, y_m: 120, heading_deg: 0, bearing_deg: 72 },
-  { time_sec: 60, x_m: 0, y_m: 240, heading_deg: 0, bearing_deg: 94 },
-  { time_sec: 90, x_m: 0, y_m: 360, heading_deg: 0, bearing_deg: 116 },
-  { time_sec: 120, x_m: 25, y_m: 480, heading_deg: 15, bearing_deg: 132 },
+  // Exact crossing starboard bearings for a whale at (250, 220) m with vessel course turn on fix 5
+  { time_sec: 0, x_m: 0, y_m: 0, heading_deg: 0, bearing_deg: 48.65 },
+  { time_sec: 30, x_m: 0, y_m: 120, heading_deg: 0, bearing_deg: 68.2 },
+  { time_sec: 60, x_m: 0, y_m: 240, heading_deg: 0, bearing_deg: 94.57 },
+  { time_sec: 90, x_m: 0, y_m: 360, heading_deg: 0, bearing_deg: 119.25 },
+  { time_sec: 120, x_m: 40, y_m: 460, heading_deg: 30, bearing_deg: 108.81 },
 ];
 
 export const ClickQaView: React.FC<ClickQaViewProps> = ({
@@ -633,11 +634,31 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
                         {tdoaResult.residual_ms.toFixed(2)} ms ({tdoaResult.converged ? 'OK' : 'Check'})
                       </div>
                     </div>
+                    {tdoaResult.sigma_xyz_m && (
+                      <div className="col-span-2 sm:col-span-4 p-2 rounded-sm bg-[var(--bg-app)] border border-[var(--border)] flex flex-wrap items-center justify-between gap-2 text-[10.5px] font-mono-num">
+                        <span className="text-[var(--text-muted)]">
+                          95% CRLB Uncertainty:{' '}
+                          <strong className="text-[var(--ok)]">
+                            ±{tdoaResult.sigma_xyz_m[0].toFixed(1)} m (X) · ±{tdoaResult.sigma_xyz_m[1].toFixed(1)} m (Y) · ±{tdoaResult.sigma_xyz_m[2].toFixed(1)} m (Z)
+                          </strong>
+                        </span>
+                        {tdoaResult.condition_number !== undefined && (
+                          <span className="text-[var(--text-muted)]">
+                            cond(HᵀH) = {tdoaResult.condition_number.toFixed(1)}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {tdoaResult.uncertainty_warning && (
+                      <div className="col-span-2 sm:col-span-4 px-2 py-1 rounded-sm bg-[var(--warn-soft)] border border-[var(--warn)]/40 text-[10.5px] text-[var(--warn)]">
+                        {tdoaResult.uncertainty_warning}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
 
-              {/* 2D Top-Down SVG Array + Solved Target Map */}
+              {/* 2D Top-Down SVG Array + Solved Target Map + 95% Confidence Ellipse */}
               <div className="lg:col-span-5">
                 {(() => {
                   const ptsX = [
@@ -652,10 +673,22 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
                   const maxX = Math.max(...ptsX, 10) + 30;
                   const minY = Math.min(...ptsY, -10) - 30;
                   const maxY = Math.max(...ptsY, 10) + 30;
-                  const sx = (x: number) => 24 + ((x - minX) / Math.max(1, maxX - minX)) * 272;
-                  const sy = (y: number) => 156 - ((y - minY) / Math.max(1, maxY - minY)) * 136;
+                  const spanX = Math.max(1, maxX - minX);
+                  const spanY = Math.max(1, maxY - minY);
+                  const sx = (x: number) => 24 + ((x - minX) / spanX) * 272;
+                  const sy = (y: number) => 156 - ((y - minY) / spanY) * 136;
+                  const rxPx = tdoaResult?.sigma_xyz_m
+                    ? Math.max(6, Math.min(72, (tdoaResult.sigma_xyz_m[0] / spanX) * 272))
+                    : 0;
+                  const ryPx = tdoaResult?.sigma_xyz_m
+                    ? Math.max(6, Math.min(54, (tdoaResult.sigma_xyz_m[1] / spanY) * 136))
+                    : 0;
                   return (
-                    <svg viewBox="0 0 320 176" className="w-full h-44 rounded-xs bg-[var(--canvas-bg)] border border-[var(--border)]">
+                    <svg
+                      data-testid="localize-3d-svg"
+                      viewBox="0 0 320 176"
+                      className="w-full h-44 rounded-xs bg-[var(--canvas-bg)] border border-[var(--border)]"
+                    >
                       <line x1="24" y1="156" x2="296" y2="156" stroke="var(--border)" />
                       <line x1="24" y1="20" x2="24" y2="156" stroke="var(--border)" />
                       {tdoaHydrophones.map((h, i) => (
@@ -680,14 +713,44 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
                               strokeDasharray="3 2"
                             />
                           ))}
-                          <circle cx={sx(tdoaResult.x_m)} cy={sy(tdoaResult.y_m)} r={6} fill="var(--ok)" stroke="var(--bg-surface)" strokeWidth={1.5} />
-                          <text x={sx(tdoaResult.x_m) + 8} y={sy(tdoaResult.y_m) - 4} fill="var(--ok)" fontSize="9.5" fontWeight="bold">
+                          {rxPx > 0 && ryPx > 0 && (
+                            <ellipse
+                              data-testid="localize-3d-ellipse"
+                              cx={sx(tdoaResult.x_m)}
+                              cy={sy(tdoaResult.y_m)}
+                              rx={rxPx}
+                              ry={ryPx}
+                              fill="var(--ok)"
+                              fillOpacity={0.14}
+                              stroke="var(--ok)"
+                              strokeWidth={1.2}
+                              strokeDasharray="3 2"
+                            />
+                          )}
+                          {tdoaResult.ambiguous_dual_root && tdoaResult.alternate_solution && (
+                            <circle
+                              cx={sx(tdoaResult.alternate_solution[0])}
+                              cy={sy(tdoaResult.alternate_solution[1])}
+                              r={4.5}
+                              fill="none"
+                              stroke="var(--warn)"
+                              strokeWidth={1.4}
+                            />
+                          )}
+                          <circle cx={sx(tdoaResult.x_m)} cy={sy(tdoaResult.y_m)} r={5.5} fill="var(--ok)" stroke="var(--bg-surface)" strokeWidth={1.5} />
+                          <text
+                            x={Math.min(205, sx(tdoaResult.x_m) + 8)}
+                            y={Math.max(16, sy(tdoaResult.y_m) - 6)}
+                            fill="var(--ok)"
+                            fontSize="9"
+                            fontWeight="bold"
+                          >
                             Target (z={tdoaResult.z_m.toFixed(0)}m)
                           </text>
                         </g>
                       )}
                       <text x="160" y="170" textAnchor="middle" fill="var(--text-muted)" fontSize="8.5">
-                        Top-Down X–Y Map (m)
+                        Top-Down X–Y Map (m) · Dashed = 95% CRLB Ellipse
                       </text>
                     </svg>
                   );
@@ -779,7 +842,7 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
                                     ),
                                   );
                                 }}
-                                className="w-16 bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1 py-0.5 font-mono-num text-[11px] text-[var(--text-primary)]"
+                                className="w-[72px] tabular-nums bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1 py-0.5 font-mono-num text-[11px] text-[var(--text-primary)]"
                               />
                             </td>
                           ))}
@@ -845,11 +908,30 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
                   const maxX = Math.max(...xs, 50) + 60;
                   const minY = Math.min(...ys, -50) - 60;
                   const maxY = Math.max(...ys, 50) + 60;
-                  const sx = (x: number) => 20 + ((x - minX) / Math.max(1, maxX - minX)) * 280;
-                  const sy = (y: number) => 160 - ((y - minY) / Math.max(1, maxY - minY)) * 140;
-                  const rayLen = Math.max(maxX - minX, maxY - minY) * 0.55;
+                  const spanX = Math.max(1, maxX - minX);
+                  const spanY = Math.max(1, maxY - minY);
+                  const sx = (x: number) => 20 + ((x - minX) / spanX) * 280;
+                  const sy = (y: number) => 160 - ((y - minY) / spanY) * 140;
+                  const rayLen = Math.max(spanX, spanY) * 0.6;
+                  const primarySign = tmaResult?.primary_side === 'port' ? -1 : 1;
+                  const hasEllipse =
+                    tmaResult &&
+                    typeof tmaResult.ellipse_semi_major_m === 'number' &&
+                    typeof tmaResult.ellipse_semi_minor_m === 'number' &&
+                    Number.isFinite(tmaResult.ellipse_semi_major_m) &&
+                    tmaResult.ellipse_semi_major_m < 2000;
+                  const elRx = hasEllipse
+                    ? Math.max(5, Math.min(60, ((tmaResult!.ellipse_semi_major_m ?? 0) / spanX) * 280))
+                    : 0;
+                  const elRy = hasEllipse
+                    ? Math.max(4, Math.min(45, ((tmaResult!.ellipse_semi_minor_m ?? 0) / spanY) * 140))
+                    : 0;
                   return (
-                    <svg viewBox="0 0 320 180" className="w-full h-44 rounded-xs bg-[var(--canvas-bg)] border border-[var(--border)]">
+                    <svg
+                      data-testid="localize-tma-svg"
+                      viewBox="0 0 320 180"
+                      className="w-full h-44 rounded-xs bg-[var(--canvas-bg)] border border-[var(--border)]"
+                    >
                       {/* Boat Track */}
                       {tmaObs.length > 1 && (
                         <polyline
@@ -859,20 +941,32 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
                           points={tmaObs.map((o) => `${sx(o.x_m).toFixed(1)},${sy(o.y_m).toFixed(1)}`).join(' ')}
                         />
                       )}
-                      {/* Crossing Bearing Rays */}
+                      {/* Crossing Bearing Rays (aligned with tmaResult.primary_side + subtle L/R mirror rays) */}
                       {tmaObs.map((o, i) => {
-                        const rad = ((90 - (o.heading_deg + o.bearing_deg)) * Math.PI) / 180;
-                        const x2 = o.x_m + Math.cos(rad) * rayLen;
-                        const y2 = o.y_m + Math.sin(rad) * rayLen;
+                        const radPrimary = ((90 - (o.heading_deg + primarySign * o.bearing_deg)) * Math.PI) / 180;
+                        const x2 = o.x_m + Math.cos(radPrimary) * rayLen;
+                        const y2 = o.y_m + Math.sin(radPrimary) * rayLen;
+                        const radMirror = ((90 - (o.heading_deg - primarySign * o.bearing_deg)) * Math.PI) / 180;
+                        const mx2 = o.x_m + Math.cos(radMirror) * (rayLen * 0.65);
+                        const my2 = o.y_m + Math.sin(radMirror) * (rayLen * 0.65);
                         return (
                           <g key={i}>
+                            <line
+                              x1={sx(o.x_m)}
+                              y1={sy(o.y_m)}
+                              x2={sx(mx2)}
+                              y2={sy(my2)}
+                              stroke="var(--warn)"
+                              strokeOpacity={0.18}
+                              strokeDasharray="2 3"
+                            />
                             <line
                               x1={sx(o.x_m)}
                               y1={sy(o.y_m)}
                               x2={sx(x2)}
                               y2={sy(y2)}
                               stroke="var(--accent)"
-                              strokeOpacity={0.35}
+                              strokeOpacity={0.45}
                               strokeDasharray="3 2"
                             />
                             <circle cx={sx(o.x_m)} cy={sy(o.y_m)} r={3} fill="var(--accent)" />
@@ -891,15 +985,30 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
                             .join(' ')}
                         />
                       )}
-                      {/* Solved Target & L/R Ambiguity */}
+                      {/* Solved Target, 95% Fisher Ellipse & L/R Ambiguity */}
                       {tmaResult && (
                         <>
+                          {hasEllipse && (
+                            <ellipse
+                              data-testid="localize-tma-ellipse"
+                              cx={sx(tmaResult.target_x_m)}
+                              cy={sy(tmaResult.target_y_m)}
+                              rx={elRx}
+                              ry={elRy}
+                              transform={`rotate(${-(tmaResult.ellipse_angle_deg ?? 0)} ${sx(tmaResult.target_x_m)} ${sy(tmaResult.target_y_m)})`}
+                              fill="var(--ok)"
+                              fillOpacity={0.14}
+                              stroke="var(--ok)"
+                              strokeWidth={1.1}
+                              strokeDasharray="3 2"
+                            />
+                          )}
                           <circle cx={sx(tmaResult.ambig_x_m)} cy={sy(tmaResult.ambig_y_m)} r={4.5} fill="none" stroke="var(--warn)" strokeWidth={1.6} />
-                          <text x={sx(tmaResult.ambig_x_m) + 6} y={sy(tmaResult.ambig_y_m) + 3} fill="var(--warn)" fontSize="8.5">
+                          <text x={Math.min(262, sx(tmaResult.ambig_x_m) + 6)} y={sy(tmaResult.ambig_y_m) + 3} fill="var(--warn)" fontSize="8.5">
                             L/R Mirror
                           </text>
                           <circle cx={sx(tmaResult.target_x_m)} cy={sy(tmaResult.target_y_m)} r={5.5} fill="var(--ok)" stroke="var(--bg-surface)" strokeWidth={1.5} />
-                          <text x={sx(tmaResult.target_x_m) + 7} y={sy(tmaResult.target_y_m) + 3} fill="var(--ok)" fontSize="9" fontWeight="bold">
+                          <text x={Math.min(266, sx(tmaResult.target_x_m) + 9)} y={sy(tmaResult.target_y_m) + 3} fill="var(--ok)" fontSize="9" fontWeight="bold">
                             Target
                           </text>
                         </>

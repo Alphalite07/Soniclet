@@ -243,7 +243,7 @@ pub fn compute_pitch_contour(
             -40.0
         };
 
-        let is_voiced = cmndf[best_tau] < 0.30 && r_norm > 0.35;
+        let is_voiced = cmndf[best_tau] < 0.22 && r_norm > 0.45;
         let f0 = if is_voiced && tau_interp > 0.0 {
             sr / tau_interp
         } else {
@@ -257,16 +257,24 @@ pub fn compute_pitch_contour(
         start += hop;
     }
 
-    // 3-frame octave-continuity filter: suppresses isolated single-frame f0 <-> 2*f0 or f0 <-> f0/2 glitches
-    // while preserving genuine sustained frequency jumps (which persist >= 2 frames).
+    // 3-frame continuity & isolated-glitch filter:
+    // 1) Suppress isolated 1-frame voiced spikes surrounded by unvoiced frames
+    // 2) Suppress single-frame subharmonic/octave/outlier drops where neighbors agree
     if f0_hz.len() >= 3 {
+        let raw_voiced = voiced.clone();
+        for i in 1..(voiced.len() - 1) {
+            if raw_voiced[i] && !raw_voiced[i - 1] && !raw_voiced[i + 1] {
+                voiced[i] = false;
+                f0_hz[i] = 0.0;
+            }
+        }
         let raw_f0 = f0_hz.clone();
         for i in 1..(f0_hz.len() - 1) {
             if voiced[i - 1] && voiced[i] && voiced[i + 1] && raw_f0[i - 1] > 0.0 && raw_f0[i + 1] > 0.0 {
                 let neigh_avg = 0.5 * (raw_f0[i - 1] + raw_f0[i + 1]);
-                let neigh_agree = (raw_f0[i - 1] - raw_f0[i + 1]).abs() / neigh_avg.max(1.0) < 0.12;
+                let neigh_agree = (raw_f0[i - 1] - raw_f0[i + 1]).abs() / neigh_avg.max(1.0) < 0.15;
                 let ratio = raw_f0[i] / neigh_avg.max(1.0);
-                if neigh_agree && ((ratio - 2.0).abs() < 0.15 || (ratio - 0.5).abs() < 0.08) {
+                if neigh_agree && (ratio < 0.55 || ratio > 1.85) {
                     f0_hz[i] = neigh_avg;
                 }
             }

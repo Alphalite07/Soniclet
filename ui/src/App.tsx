@@ -1189,7 +1189,7 @@ export const App: React.FC = () => {
       setSelfTest(report);
       setView('proof');
       setHubTab(1);
-      logDiag(`Live 10-Check Self-Test: ${report.totalPassed}/${report.totalChecks} PASS in ${report.totalDurationMs} ms`);
+      logDiag(`Live ${report.totalChecks}-Check Self-Test: ${report.totalPassed}/${report.totalChecks} PASS in ${report.totalDurationMs} ms`);
     } catch (err) {
       logDiag(`Self-test failed: ${err instanceof Error ? err.message : String(err)}`, 'error', 'SelfTest');
     }
@@ -2584,7 +2584,7 @@ export const App: React.FC = () => {
       {
         id: 'selftest',
         group: 'Proof',
-        label: 'Run Live 10-Check Metrology Self-Test',
+        label: 'Run Live 14-Check Metrology Self-Test',
         action: () => void handleRunSelfTest(),
       },
       {
@@ -3617,6 +3617,7 @@ export const App: React.FC = () => {
         target={microscopeTarget}
         channel={activeChannel}
         colormap={params.colormap}
+        dbUnitLabel={calibration.enabled ? 'dB re 1 µPa²/Hz' : 'dBFS'}
         onClose={() => setMicroscopeTarget(null)}
         onPlayRange={(s, e) => handlePlayRange(s, e, false)}
         onVerifySelection={(id, status) =>

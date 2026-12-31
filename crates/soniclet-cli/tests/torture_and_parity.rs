@@ -540,9 +540,9 @@ fn gold_standard_live_self_test_all_10_checks_pass_and_certificate_pdf_valid() {
     assert_eq!(cert.author, "Anbu Saravanan");
     assert_eq!(cert.orcid, "0009-0009-1770-7700");
     assert_eq!(cert.zenodo_doi, "10.5281/zenodo.25562296");
-    assert_eq!(cert.total_count, 10);
-    assert_eq!(cert.passed_count, 10);
-    assert!(cert.all_passed, "All 10 live Gold-Standard checks must pass");
+    assert_eq!(cert.total_count, 14);
+    assert_eq!(cert.passed_count, 14);
+    assert!(cert.all_passed, "All 14 live Gold-Standard checks must pass");
     for c in &cert.checks {
         assert!(
             c.passed,
@@ -578,8 +578,8 @@ fn gold_standard_live_self_test_all_10_checks_pass_and_certificate_pdf_valid() {
     assert!(!json_text.trim().is_empty());
     let parsed: SelfTestCertificate = serde_json::from_str(&json_text).unwrap();
     assert!(parsed.all_passed);
-    assert_eq!(parsed.passed_count, 10);
-    assert_eq!(parsed.total_count, 10);
+    assert_eq!(parsed.passed_count, 14);
+    assert_eq!(parsed.total_count, 14);
     assert_eq!(parsed.zenodo_doi, "10.5281/zenodo.25562296");
 
     let _ = std::fs::remove_file(&pdf_path);
@@ -966,4 +966,241 @@ fn regression_cavitation_lf_anchor_preserves_nbhf_and_reef_ecology() {
     assert!(eco.excess_kurtosis_2_20khz > 5.0);
     let csv = reef_ecology_to_csv(&eco);
     assert!(csv.contains("timestamp_sec,snaps_per_min"));
+}
+
+#[test]
+fn milestone3_four_way_surface_parity_cli_matches_core_engine() {
+    use soniclet_detect::scene_baleen_sweep_and_long_call;
+    use std::process::Command;
+
+    let scene = scene_baleen_sweep_and_long_call(12.0);
+    let sr = scene.sample_rate as u32;
+    let sig = &scene.samples_channels[0];
+    let peak = sig.iter().map(|v| v.abs()).fold(1.0_f64, f64::max);
+    let scale = if peak > 0.98 { 0.95 / peak } else { 1.0 };
+    let pcm_i16: Vec<i16> = sig
+        .iter()
+        .map(|&v| ((v * scale).clamp(-1.0, 1.0) * 32767.0).round() as i16)
+        .collect();
+
+    let wav_path = std::env::temp_dir().join("soniclet_m3_cli_parity_baleen.wav");
+    write_xwav_i16(&wav_path, sr, 1, &pcm_i16, None).unwrap();
+
+    // 1. Run compiled soniclet-cli binary with --json -
+    let cli_bin = env!("CARGO_BIN_EXE_soniclet-cli");
+    let out = Command::new(cli_bin)
+        .args([
+            "detect",
+            wav_path.to_str().unwrap(),
+            "--mode",
+            "bled",
+            "--low-hz",
+            "20",
+            "--high-hz",
+            "900",
+            "--snr-db",
+            "6",
+            "--json",
+            "-",
+        ])
+        .output()
+        .expect("Failed to spawn soniclet-cli binary");
+    assert!(
+        out.status.success(),
+        "soniclet-cli detect failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let cli_json: serde_json::Value =
+        serde_json::from_str(stdout_str.trim()).expect("CLI stdout must be valid JSON");
+    let cli_dets = cli_json["detections"]
+        .as_array()
+        .or_else(|| cli_json.as_array())
+        .expect("CLI JSON must contain detections array");
+
+    // 2. Run direct Rust core on the exact same quantized WAV samples
+    let log = DiagnosticLog::new();
+    let src = UniversalAudioSource::open(&wav_path, &log).unwrap();
+    let samples = src.read_channel_page(0, 0, src.meta.total_frames as usize).unwrap();
+    let spec = compute_spectrogram(
+        &samples,
+        src.meta.sample_rate as f64,
+        &SpectrogramConfig {
+            nfft: 1024.min(samples.len()),
+            overlap_pct: 50.0,
+            window: WindowKind::HannSymmetric,
+            detrend_mean: true,
+            window_len: None,
+        },
+        &CalibrationMode::Uncalibrated,
+        src.meta.sample_repr,
+    )
+    .unwrap();
+    let core_dets = run_bled(
+        &spec,
+        &BledConfig {
+            low_freq_hz: 20.0,
+            high_freq_hz: 900.0,
+            snr_threshold_db: 6.0,
+            ..BledConfig::default()
+        },
+    );
+
+    assert_eq!(core_dets.len(), 2, "Core BLED expected 2 baleen calls");
+    assert_eq!(
+        cli_dets.len(),
+        core_dets.len(),
+        "CLI detection count ({}) must match core engine ({}) 1-to-1",
+        cli_dets.len(),
+        core_dets.len()
+    );
+    for (cd, rd) in cli_dets.iter().zip(core_dets.iter()) {
+        let cs = cd["start_sec"]
+            .as_f64()
+            .or_else(|| cd["begin_time_sec"].as_f64())
+            .unwrap();
+        let ce = cd["end_sec"]
+            .as_f64()
+            .or_else(|| cd["end_time_sec"].as_f64())
+            .unwrap();
+        assert!((cs - rd.start_sec).abs() <= 0.15, "CLI vs Core start mismatch: {cs} vs {}", rd.start_sec);
+        assert!((ce - rd.end_sec).abs() <= 0.15, "CLI vs Core end mismatch: {ce} vs {}", rd.end_sec);
+    }
+
+    let _ = std::fs::remove_file(&wav_path);
+}
+
+#[test]
+fn milestone3_export_reimport_roundtrip_all_five_formats() {
+    use soniclet_io::pgdf::{parse_pgdf_bytes, write_pgdf_click_fixture, write_pgdf_whistle_fixture};
+    use soniclet_store::{
+        encode_tpws_mat_bytes, export_tethys_xml_chunked, load_workspace, lookup_itis_tsn,
+        save_workspace, SonicletWorkspace, TpwsPayload, DEFAULT_TETHYS_CHUNK_LIMIT,
+    };
+
+    let tmp = std::env::temp_dir();
+
+    // 1. Raven Pro TSV round-trip
+    let recs: Vec<SelectionRecord> = (0..5)
+        .map(|i| SelectionRecord {
+            id: (i + 1) as i64,
+            deployment_id: "M3_PROOF".into(),
+            source_file: "synthetic_proof.wav".into(),
+            channel: 1,
+            begin_time_sec: 1.25 + i as f64 * 2.5,
+            end_time_sec: 2.10 + i as f64 * 2.5,
+            low_freq_hz: 1_500.0 + i as f64 * 400.0,
+            high_freq_hz: 8_500.0 + i as f64 * 400.0,
+            peak_freq_hz: Some(4_200.0 + i as f64 * 350.0),
+            spl_rms_db: Some(14.5 + i as f64),
+            label: format!("Tursiops_Call_{}", i + 1),
+            detector_source: "PAMGuard_WhistleMoan".into(),
+            confidence: 0.94,
+            review_status: ReviewStatus::Confirmed,
+            notes: format!("Verified call #{} (clean)", i + 1),
+            created_utc: chrono::Utc::now(),
+        })
+        .collect();
+    let raven_path = tmp.join("soniclet_m3_roundtrip_raven.txt");
+    export_raven_tsv(&recs, &raven_path).unwrap();
+    let reimported = import_raven_tsv(&raven_path, "M3_PROOF", "synthetic_proof.wav").unwrap();
+    assert_eq!(reimported.len(), recs.len());
+    for (orig, back) in recs.iter().zip(reimported.iter()) {
+        assert!((orig.begin_time_sec - back.begin_time_sec).abs() < 1e-3);
+        assert!((orig.end_time_sec - back.end_time_sec).abs() < 1e-3);
+        assert!((orig.low_freq_hz - back.low_freq_hz).abs() < 1.0);
+        assert!((orig.high_freq_hz - back.high_freq_hz).abs() < 1.0);
+        assert_eq!(orig.label, back.label);
+    }
+    let _ = std::fs::remove_file(&raven_path);
+
+    // 2. JSON Workspace (.soniclet.json) round-trip
+    let ws = SonicletWorkspace {
+        name: "Milestone 3 Round-Trip".into(),
+        source_files: vec!["synthetic_proof.wav".into()],
+        active_preset_id: Some("sousa_plumbea".into()),
+        nfft: 2048,
+        overlap_pct: 75.0,
+        window_len: Some(1024),
+        shrimp_veto_enabled: true,
+        selections: recs.clone(),
+        notes: "Lossless JSON round-trip".into(),
+        ..Default::default()
+    };
+    let ws_path = tmp.join("soniclet_m3_roundtrip.soniclet.json");
+    save_workspace(&ws, &ws_path).unwrap();
+    let ws_back = load_workspace(&ws_path).unwrap();
+    assert_eq!(ws_back.selections.len(), 5);
+    assert_eq!(ws_back.nfft, 2048);
+    assert_eq!(ws_back.window_len, Some(1024));
+    assert!(ws_back.shrimp_veto_enabled);
+    assert_eq!(ws_back.selections[0].label, ws.selections[0].label);
+    let _ = std::fs::remove_file(&ws_path);
+
+    // 3. MATLAB Level-5 TPWS1.mat binary structure check
+    let tpws = TpwsPayload {
+        mtt: (0..12)
+            .map(|k| {
+                let t = 739_980.0 + (k as f64) * 1e-5;
+                [t, t + 1e-6]
+            })
+            .collect(),
+        mpp: vec![142.5; 12],
+        msn: vec![vec![0.1; 48]; 12],
+        msp: vec![vec![65.0; 32]; 12],
+        f_khz: (0..32).map(|k| k as f64 * 1.5).collect(),
+        noise_msp: Vec::new(),
+    };
+    let mat_bytes = encode_tpws_mat_bytes(&tpws);
+    assert!(mat_bytes.starts_with(b"MATLAB 5.0 MAT-file"));
+    assert_eq!(&mat_bytes[124..128], &[0x00, 0x01, b'I', b'M']);
+    for var_name in [&b"MTT"[..], &b"MPP"[..], &b"MSN"[..], &b"MSP"[..]] {
+        assert!(
+            mat_bytes.windows(var_name.len()).any(|w| w == var_name),
+            "TPWS1.mat missing variable {:?}",
+            std::str::from_utf8(var_name)
+        );
+    }
+
+    // 4. Tethys XML Multi-Part Chunking (> 100,000 detections -> 2 XML parts) + ITIS TSN
+    assert_eq!(lookup_itis_tsn("Tursiops truncatus").0, 180426);
+    assert_eq!(lookup_itis_tsn("Sousa plumbea").0, 180421);
+    assert_eq!(DEFAULT_TETHYS_CHUNK_LIMIT, 100_000);
+    let base_rec = recs[0].clone();
+    let big_recs: Vec<SelectionRecord> = (0..105_000)
+        .map(|i| {
+            let mut r = base_rec.clone();
+            r.begin_time_sec = i as f64 * 0.05;
+            r.end_time_sec = r.begin_time_sec + 0.02;
+            r
+        })
+        .collect();
+    let tethys_base = tmp.join("soniclet_m3_tethys.xml");
+    let parts = export_tethys_xml_chunked(
+        &big_recs,
+        "M3_TETHYS_BIG",
+        None,
+        &tethys_base,
+        DEFAULT_TETHYS_CHUNK_LIMIT,
+    )
+    .unwrap();
+    assert_eq!(parts.len(), 2, "105,000 detections must split into 2 Tethys XML parts");
+    for p in &parts {
+        let xml = std::fs::read_to_string(p).unwrap();
+        assert!(xml.contains("<ty:Detections"));
+        assert!(xml.trim_end().ends_with("</ty:Detections>"));
+        let _ = std::fs::remove_file(p);
+    }
+
+    // 5. PAMGuard .pgdf Binary Round-Trip (Whistle & Moan + Click Detector)
+    let w_bytes = write_pgdf_whistle_fixture(6);
+    let w_parsed = parse_pgdf_bytes(&w_bytes, Some(96_000)).unwrap();
+    assert_eq!(w_parsed.detections.len(), 2);
+    assert!(w_parsed.has_file_footer);
+    assert!((w_parsed.detections[0].start_sec - 1.5).abs() < 1e-6);
+
+    let c_bytes = write_pgdf_click_fixture(6);
+    let c_parsed = parse_pgdf_bytes(&c_bytes, Some(96_000)).unwrap();
+    assert_eq!(c_parsed.detections.len(), 3);
+    assert!((c_parsed.detections[0].angles_deg[0] - 30.0).abs() < 1e-3);
 }

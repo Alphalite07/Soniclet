@@ -68,6 +68,8 @@ interface SpectrogramCanvasProps {
   activeProgress?: ProgressEventPayload | null;
   compact?: boolean;
   yAxisUnit?: 'Hz' | 'ms';
+  yAxisScale?: 'linear' | 'log' | 'mel';
+  dbUnitLabel?: string;
   pitchContour?: PitchContourResult | null;
   traceMode?: boolean;
   tracedPoints?: [number, number][];
@@ -131,6 +133,8 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
   activeProgress = null,
   compact = false,
   yAxisUnit = 'Hz',
+  yAxisScale,
+  dbUnitLabel = 'dBFS',
   pitchContour = null,
   traceMode = false,
   tracedPoints = [],
@@ -254,6 +258,17 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
     return computeAutoDbRange(altTile, 0, 1, 0, 1);
   }, [altTile]);
 
+  const texYScale: 'linear' | 'mel' | 'log' =
+    yAxisUnit === 'ms' ? 'linear' : yAxisScale === 'mel' ? 'mel' : yAxisScale === 'log' ? 'log' : 'linear';
+  const effectiveYScale: 'linear' | 'mel' | 'log' =
+    yAxisUnit === 'ms'
+      ? 'linear'
+      : texYScale === 'log' || params.logFreq
+        ? 'log'
+        : texYScale === 'mel'
+          ? 'mel'
+          : 'linear';
+
   const uniformsRef = useRef<SpectrogramRenderUniforms>({
     minDb: params.minDb,
     maxDb: params.maxDb,
@@ -263,6 +278,7 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
     contrast: params.contrast,
     colormap: params.colormap,
     logFreq: params.logFreq,
+    texYScale,
     uvOffset: [uvOffsetX, 0],
     uvScale: [uvScaleX, 1],
     underlayUvOffset: [underlayUvOffsetX, 0],
@@ -282,6 +298,7 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
     contrast: params.contrast,
     colormap: params.colormap,
     logFreq: params.logFreq,
+    texYScale,
     uvOffset: [uvOffsetX, 0],
     uvScale: [uvScaleX, 1],
     underlayUvOffset: [underlayUvOffsetX, 0],
@@ -345,6 +362,7 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
     params.contrast,
     params.colormap,
     params.logFreq,
+    texYScale,
   ]);
 
   // Draggable GPU Split Curtain handle (0 IPC, 0 texImage2D uploads!)
@@ -431,31 +449,47 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
     return `linear-gradient(to bottom, ${stops.join(', ')})`;
   }, [params.colormap]);
 
+  const hzToMel = (f: number) => 2595 * Math.log10(1 + Math.max(0, f) / 700);
+  const melToHz = (m: number) => 700 * (Math.pow(10, m / 2595) - 1);
+
   const yNormToFreq = useCallback(
     (yNormFromBottom: number): number => {
-      if (params.logFreq && yAxisUnit === 'Hz') {
+      const yClamped = Math.max(0, Math.min(1, yNormFromBottom));
+      if (effectiveYScale === 'log' && yAxisUnit === 'Hz') {
         const lo = Math.max(10, activeFMin);
         const hi = Math.max(lo + 10, activeFMax);
-        return lo * Math.pow(hi / lo, Math.max(0, Math.min(1, yNormFromBottom)));
+        return lo * Math.pow(hi / lo, yClamped);
       }
-      return activeFMin + Math.max(0, Math.min(1, yNormFromBottom)) * (activeFMax - activeFMin);
+      if (effectiveYScale === 'mel' && yAxisUnit === 'Hz') {
+        const mLo = hzToMel(activeFMin);
+        const mHi = hzToMel(activeFMax);
+        return melToHz(mLo + yClamped * (mHi - mLo));
+      }
+      return activeFMin + yClamped * (activeFMax - activeFMin);
     },
-    [params.logFreq, yAxisUnit, activeFMin, activeFMax],
+    [effectiveYScale, yAxisUnit, activeFMin, activeFMax],
   );
 
   const freqToYNormFromTop = useCallback(
     (freq: number): number => {
-      if (params.logFreq && yAxisUnit === 'Hz') {
+      if (effectiveYScale === 'log' && yAxisUnit === 'Hz') {
         const lo = Math.max(10, activeFMin);
         const hi = Math.max(lo + 10, activeFMax);
         const clamped = Math.max(lo, Math.min(hi, freq));
         const ratio = Math.log(clamped / lo) / Math.log(hi / lo);
         return 1 - Math.max(0, Math.min(1, ratio));
       }
+      if (effectiveYScale === 'mel' && yAxisUnit === 'Hz') {
+        const mLo = hzToMel(activeFMin);
+        const mHi = hzToMel(activeFMax);
+        const clamped = Math.max(activeFMin, Math.min(activeFMax, freq));
+        const ratio = (hzToMel(clamped) - mLo) / Math.max(1e-6, mHi - mLo);
+        return 1 - Math.max(0, Math.min(1, ratio));
+      }
       const ratio = (freq - activeFMin) / Math.max(1, activeFMax - activeFMin);
       return 1 - Math.max(0, Math.min(1, ratio));
     },
-    [params.logFreq, yAxisUnit, activeFMin, activeFMax],
+    [effectiveYScale, yAxisUnit, activeFMin, activeFMax],
   );
 
   const triggerAutoDb = useCallback(() => {
@@ -530,9 +564,21 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
       );
       const sFMin = sampleTile.fMin;
       const sFMax = sampleTile.fMax;
+      let rowNorm: number;
+      if (!useUnderlay && texYScale === 'mel') {
+        const mMin = hzToMel(sFMin);
+        const mMax = hzToMel(sFMax);
+        rowNorm = (hzToMel(f) - mMin) / Math.max(1e-6, mMax - mMin);
+      } else if (!useUnderlay && texYScale === 'log') {
+        const fLoT = Math.max(1, sFMin);
+        const fHiT = Math.max(fLoT + 1, sFMax);
+        rowNorm = Math.log(Math.max(fLoT, f) / fLoT) / Math.max(1e-6, Math.log(fHiT / fLoT));
+      } else {
+        rowNorm = (f - sFMin) / Math.max(1, sFMax - sFMin);
+      }
       const row = Math.min(
         sampleTile.rows - 1,
-        Math.max(0, Math.floor(((f - sFMin) / Math.max(1, sFMax - sFMin)) * sampleTile.rows)),
+        Math.max(0, Math.round(rowNorm * Math.max(1, sampleTile.rows - 1))),
       );
       db = sampleTile.data[row * sampleTile.cols + col] ?? params.minDb;
     }
@@ -875,7 +921,7 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
       }
     }
 
-    // Paint live f0 pitch contour polyline (crisp cyan)
+    // Paint live f0 pitch contour polyline (crisp cyan; break stroke across time gaps or octave jumps!)
     if (pitchContour && pitchContour.times_sec.length > 0 && yAxisUnit === 'Hz') {
       ctx.save();
       ctx.strokeStyle = '#22d3ee';
@@ -883,6 +929,8 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
       ctx.lineJoin = 'round';
       ctx.lineCap = 'round';
       let inStroke = false;
+      let prevT = -Infinity;
+      let prevF0 = 0;
       ctx.beginPath();
       for (let i = 0; i < pitchContour.times_sec.length; i++) {
         const t = pitchContour.times_sec[i];
@@ -894,12 +942,17 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
         }
         const x = ((t - viewStartSec) / spanT) * w;
         const y = freqToYNormFromTop(f0) * h;
-        if (!inStroke) {
+        const bigJump =
+          inStroke &&
+          (t - prevT > 0.08 || Math.max(f0 / Math.max(1e-3, prevF0), prevF0 / Math.max(1e-3, f0)) > 1.35);
+        if (!inStroke || bigJump) {
           ctx.moveTo(x, y);
           inStroke = true;
         } else {
           ctx.lineTo(x, y);
         }
+        prevT = t;
+        prevF0 = f0;
       }
       ctx.stroke();
       ctx.restore();
@@ -1701,7 +1754,14 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
             }
           }}
         >
-          <canvas ref={canvasRef} className="w-full h-full block" />
+          <canvas
+            ref={canvasRef}
+            data-testid="spectrogram-webgl-canvas"
+            data-view-start={viewStartSec}
+            data-view-end={viewEndSec}
+            data-total-dur={totalDurationSec}
+            className="w-full h-full block"
+          />
           <canvas
             ref={boxCanvasRef}
             className="absolute inset-0 w-full h-full pointer-events-none"
@@ -1815,7 +1875,7 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
           {/* Live Cursor Readout Pill */}
           {hover && !dragBox && (
             <div className="absolute top-2 left-2 px-2 py-0.5 rounded-sm bg-[var(--bg-surface)]/95 border border-[var(--border)] text-[11px] font-mono-num text-[var(--text-secondary)] pointer-events-none">
-              {hover.t.toFixed(3)} s · {formatFreq(hover.f)} · {hover.db.toFixed(1)} dB
+              {hover.t.toFixed(3)} s · {formatFreq(hover.f)} · {hover.db.toFixed(1)} {dbUnitLabel}
             </div>
           )}
 
@@ -1874,6 +1934,12 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
             </div>
             <span className="text-[9px] font-mono-num text-[var(--text-muted)] mt-1">
               {params.minDb.toFixed(0)}
+            </span>
+            <span
+              className="text-[7.5px] font-mono-num text-[var(--text-muted)] leading-none mt-0.5 truncate max-w-full"
+              title={`Colorbar amplitude unit: ${dbUnitLabel}`}
+            >
+              {dbUnitLabel.includes('Pa') ? 'µPa²/Hz' : dbUnitLabel}
             </span>
             <button
               type="button"

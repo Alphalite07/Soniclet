@@ -540,6 +540,11 @@ export interface Localize3dTdoaResult {
   residual_ms: number;
   converged: boolean;
   iterations: number;
+  ambiguous_dual_root?: boolean;
+  alternate_solution?: [number, number, number] | null;
+  sigma_xyz_m?: [number, number, number];
+  condition_number?: number;
+  uncertainty_warning?: string | null;
 }
 
 export interface TmaObservation {
@@ -560,6 +565,11 @@ export interface TmaResult {
   ambig_y_m: number;
   ambig_residual_deg: number;
   smoothed_track: [number, number, number][];
+  primary_side?: string;
+  ellipse_semi_major_m?: number;
+  ellipse_semi_minor_m?: number;
+  ellipse_angle_deg?: number;
+  uncertainty_warning?: string | null;
 }
 
 export interface MultipathRangeResult {

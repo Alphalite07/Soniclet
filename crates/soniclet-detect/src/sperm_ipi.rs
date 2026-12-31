@@ -109,7 +109,16 @@ pub fn estimate_sperm_whale_ipi(clicks: &[Vec<f64>], sr: f64) -> Option<SpermIpi
         for clk in &valid_clicks {
             let mut padded = vec![0.0_f64; spec_nfft];
             let take = clk.len().min(spec_nfft);
-            padded[..take].copy_from_slice(&clk[..take]);
+            let pk_idx = clk
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let w0 = pk_idx
+                .saturating_sub(spec_nfft / 4)
+                .min(clk.len().saturating_sub(take));
+            padded[..take].copy_from_slice(&clk[w0..w0 + take]);
             if let Ok(w) = compute_welch_psd(
                 &padded,
                 sr,
@@ -383,6 +392,57 @@ mod tests {
         assert!(
             estimate_sperm_whale_ipi(&noise_clicks, sr).is_none(),
             "Stationary white noise must not yield a Sperm Whale IPI"
+        );
+    }
+
+    #[test]
+    fn sperm_whale_ipi_recovers_4_5ms_from_offset_96khz_snippets() {
+        let sr: f64 = 96_000.0;
+        let ipi_sec: f64 = 0.0045;
+        let delay = (ipi_sec * sr).round() as usize;
+        let click_len = 2400usize; // 25 ms snippet matching engine.rs
+        let mut clicks = Vec::new();
+        let mut rng: u64 = 1234567;
+        for _ in 0..7usize {
+            let mut w = vec![0.0_f64; click_len];
+            for slot in &mut w {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *slot = (((rng >> 33) as f64) / (u32::MAX as f64) - 0.5) * 0.03;
+            }
+            // Offset p0 at sample 600 (win_samps / 4) so samples 0..256 are pure background noise
+            let t0 = 600usize;
+            for (pulse_idx, &amp) in [1.0, 0.65, 0.35].iter().enumerate() {
+                let p_start = t0 + pulse_idx * delay;
+                for d in 0..80 {
+                    if p_start + d < click_len {
+                        let t = d as f64 / sr;
+                        w[p_start + d] += amp * (-t / 0.00022).exp() * (2.0 * PI * 7500.0 * t).sin();
+                    }
+                }
+            }
+            clicks.push(w);
+        }
+        let res = estimate_sperm_whale_ipi(&clicks, sr)
+            .expect("Offset 96 kHz sperm whale clicks must recover 4.50 ms IPI");
+        assert!(
+            (res.ipi_ms - 4.5).abs() < 0.15,
+            "Expected IPI ~4.50 ms, got {:.4} ms",
+            res.ipi_ms
+        );
+
+        // Offset broadband shrimp snap at sample 600 must STILL be rejected
+        let mut shrimp = Vec::new();
+        for _ in 0..7usize {
+            let mut w = vec![0.0_f64; click_len];
+            for d in 0..24 {
+                let t = d as f64 / sr;
+                w[600 + d] = (-t / 0.00004).exp() * (2.0 * PI * 32_000.0 * t).sin();
+            }
+            shrimp.push(w);
+        }
+        assert!(
+            estimate_sperm_whale_ipi(&shrimp, sr).is_none(),
+            "Offset broadband HF shrimp snaps must still be rejected"
         );
     }
 }

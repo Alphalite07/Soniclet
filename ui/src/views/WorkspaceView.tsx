@@ -37,6 +37,7 @@ import { SanityGuardBanner } from '../components/SanityGuardBanner';
 import { SpectrogramCanvas } from '../components/SpectrogramCanvas';
 import { Surface3DCanvas } from '../components/Surface3DCanvas';
 import { WaveformStrip } from '../components/WaveformStrip';
+import { computeAutoDbRange } from '../webgl/SpectrogramWebGL';
 import { buildDefaultDetectorParams } from '../data/detectorSchemas';
 import type {
   AudioSummary,
@@ -520,6 +521,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   }, [nyqHz]);
 
   // Wave 3: Compare A | B secondary tile (zero-IPC on display sliders)
+  const [compareMode, setCompareMode] = useState<'channel' | 'raw'>('channel');
   const [compareChannelB, setCompareChannelB] = useState(1);
   const [compareTileB, setCompareTileB] = useState<SpectrogramTile | null>(null);
   const [compareBusy, setCompareBusy] = useState(false);
@@ -528,6 +530,44 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   const compareTileBRef = useRef<SpectrogramTile | null>(null);
   compareTileBRef.current = compareTileB;
   const compareParamsKeyRef = useRef<string | null>(null);
+
+  const dbUnitLabel =
+    submode === 'cepstrogram' ? 'dB' : calibration.enabled ? 'dB re 1 µPa²/Hz' : 'dBFS';
+
+  // Auto-range Wavelet / Cepstrogram once when switching in if >90% of tile pixels clip against STFT min/max dB
+  const autoFittedSubmodeKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if ((submode !== 'wavelet' && submode !== 'cepstrogram') || !tile || tile.data.length === 0) {
+      return;
+    }
+    const key = `${summary?.id ?? ''}|${submode}|${tile.cols}x${tile.rows}`;
+    if (autoFittedSubmodeKeyRef.current === key) return;
+    let total = 0;
+    let clipped = 0;
+    const step = Math.max(1, Math.floor(tile.data.length / 4096));
+    for (let i = 0; i < tile.data.length; i += step) {
+      const v = tile.data[i];
+      if (!Number.isFinite(v) || v <= -220) continue;
+      total++;
+      if (v >= params.maxDb - 0.5 || v <= params.minDb + 0.5) clipped++;
+    }
+    autoFittedSubmodeKeyRef.current = key;
+    if (total > 16 && clipped / total > 0.85) {
+      const range = computeAutoDbRange(tile);
+      onChangeParams({ minDb: range.minDb, maxDb: range.maxDb });
+    }
+  }, [submode, tile, summary?.id, params.minDb, params.maxDb, onChangeParams]);
+
+  const compareTileBSilent = useMemo(() => {
+    if (!compareTileB || compareTileB.data.length === 0) return false;
+    let maxVal = -Infinity;
+    const step = Math.max(1, Math.floor(compareTileB.data.length / 2048));
+    for (let i = 0; i < compareTileB.data.length; i += step) {
+      const v = compareTileB.data[i];
+      if (Number.isFinite(v) && v > maxVal) maxVal = v;
+    }
+    return Number.isFinite(maxVal) && maxVal <= -135;
+  }, [compareTileB]);
 
   // BUG-02: Triton Panel 1 LTSA independent interactive viewport
   const [tritonLtsaStart, setTritonLtsaStart] = useState(0);
@@ -677,6 +717,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     [
       summary?.id,
       channel,
+      compareMode,
       compareChannelB,
       params.nfft,
       params.winLen,
@@ -710,7 +751,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
     let cancelled = false;
     setCompareBusy(true);
-    const isMultiCh = summary.channels >= 2;
+    const isMultiCh = summary.channels >= 2 && compareMode === 'channel';
     const chB = isMultiCh ? Math.min(summary.channels - 1, Math.max(0, compareChannelB)) : channel;
     const curParams = dspParamsRef.current;
     const paramsB: DspParams = isMultiCh ? curParams : { ...curParams, bypassFilters: true };
@@ -745,6 +786,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     submode,
     summary,
     channel,
+    compareMode,
     compareChannelB,
     viewStartSec,
     viewEndSec,
@@ -1351,7 +1393,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               value={detLowHz}
               onChange={(e) => setDetLowHz(Number(e.target.value))}
               aria-label="Detector Low Hz"
-              className="w-14 bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1 py-0.5 text-[10.5px] text-[var(--text-primary)]"
+              className="w-[68px] tabular-nums bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1 py-0.5 text-[10.5px] text-[var(--text-primary)]"
             />
             <span>–</span>
             <input
@@ -1361,7 +1403,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               value={detHighHz}
               onChange={(e) => setDetHighHz(Number(e.target.value))}
               aria-label="Detector High Hz"
-              className="w-15 bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1 py-0.5 text-[10.5px] text-[var(--text-primary)]"
+              className="w-[68px] tabular-nums bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1 py-0.5 text-[10.5px] text-[var(--text-primary)]"
             />
             <span className="hidden 2xl:inline">Hz</span>
           </div>
@@ -1811,6 +1853,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 segmentationMask={segmentationMask}
                 showOverlays={showOverlays}
                 activeProgress={activeProgress}
+                yAxisScale={submode === 'mel' ? 'mel' : undefined}
+                dbUnitLabel={dbUnitLabel}
                 pitchContour={pitchEnabled ? pitchContour : null}
                 traceMode={traceMode}
                 tracedPoints={tracedPoints}
@@ -1860,6 +1904,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             globalWaveformPeak={globalWaveformPeak}
             showOverlays={showOverlays}
             activeProgress={activeProgress}
+            dbUnitLabel={dbUnitLabel}
             onChangeParams={onChangeParams}
             onChangeViewRange={onChangeViewRange}
             onChangeFreqRange={onChangeFreqRange}
@@ -2128,6 +2173,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   hits={hits}
                   showOverlays={showOverlays}
                   activeProgress={activeProgress}
+                  dbUnitLabel={dbUnitLabel}
                   title={`${title} (LTSA)`}
                   showMinimap={false}
                   showColorbar={false}
@@ -2385,6 +2431,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   segmentationMask={segmentationMask}
                   showOverlays={showOverlays}
                   activeProgress={activeProgress}
+                  dbUnitLabel={dbUnitLabel}
                   title={`${title} (Raven Pro)`}
                   onChangeParams={onChangeParams}
                   onChangeViewRange={onChangeViewRange}
@@ -2530,6 +2577,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 densityHistogram={densityHistogram}
                 showOverlays={showOverlays}
                 activeProgress={activeProgress}
+                yAxisScale="log"
+                dbUnitLabel={dbUnitLabel}
                 title={`${title} (Wavelet)`}
                 onChangeParams={onChangeParams}
                 onChangeViewRange={onChangeViewRange}
@@ -2573,6 +2622,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 activeProgress={activeProgress}
                 title={`${title} (Cepstrogram)`}
                 yAxisUnit="ms"
+                dbUnitLabel="dB"
                 onChangeParams={onChangeParams}
                 onChangeViewRange={onChangeViewRange}
                 onAutoDb={onAutoDb}
@@ -2597,13 +2647,39 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   Synchronized Compare A | B
                 </span>
                 <span className="font-mono-num text-[10px]">
-                  {summary.channels >= 2
+                  {summary.channels >= 2 && compareMode === 'channel'
                     ? `Channel ${channel + 1} (A) vs Channel ${Math.min(summary.channels - 1, compareChannelB) + 1} (B)`
                     : `Processed / HPSS (${params.hpssMode}) (A) vs Raw Bypassed (B)`}
                 </span>
               </div>
               <div className="flex items-center gap-2">
-                {summary.channels > 2 && (
+                {summary.channels >= 2 && (
+                  <div className="inline-flex rounded-sm border border-[var(--border)] bg-[var(--bg-app)] p-0.5 text-[10px]">
+                    <button
+                      type="button"
+                      onClick={() => setCompareMode('channel')}
+                      className={`px-1.5 py-0.2 rounded-xs ${
+                        compareMode === 'channel'
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+                          : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      Ch A vs Ch B
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCompareMode('raw')}
+                      className={`px-1.5 py-0.2 rounded-xs ${
+                        compareMode === 'raw'
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+                          : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      Active vs Raw
+                    </button>
+                  </div>
+                )}
+                {summary.channels > 2 && compareMode === 'channel' && (
                   <label className="flex items-center gap-1 text-[10.5px]">
                     Pane B Ch
                     <select
@@ -2671,6 +2747,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                     onAddTracePoint={(pt) => setTracedPoints((prev) => [...prev, pt])}
                     onFinishTrace={() => void handleAnalyzeTrace()}
                     title={`${title} (A)`}
+                    dbUnitLabel={dbUnitLabel}
                     showMinimap={false}
                     compact
                     onChangeParams={onChangeParams}
@@ -2693,9 +2770,14 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 <div className="h-6 shrink-0 px-2.5 border-b border-[var(--border)] bg-[var(--bg-surface)] flex items-center justify-between text-[10px] font-mono-num">
                   <span className="flex items-center gap-1.5 text-[var(--text-primary)] font-semibold">
                     <span className="px-1.5 py-0.2 rounded-xs bg-[var(--warn-soft)] text-[var(--warn)]">B</span>
-                    {summary.channels >= 2
+                    {summary.channels >= 2 && compareMode === 'channel'
                       ? `Channel ${Math.min(summary.channels - 1, compareChannelB) + 1}`
                       : 'Raw Unfiltered Reference'}
+                    {compareTileBSilent && (
+                      <span className="px-1.5 py-0.2 rounded-xs bg-[var(--warn-soft)] text-[var(--warn)] font-normal text-[9.5px]">
+                        Ch {Math.min(summary.channels - 1, compareChannelB) + 1} silent (-140 dBFS) — try Active vs Raw
+                      </span>
+                    )}
                   </span>
                   <span className="text-[var(--text-muted)]">
                     {params.minDb.toFixed(0)}..{params.maxDb.toFixed(0)} dB synced
@@ -2718,6 +2800,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                     hits={hits}
                     showOverlays={showOverlays}
                     title={`${title} (B)`}
+                    dbUnitLabel={dbUnitLabel}
                     showMinimap={false}
                     compact
                     onChangeParams={onChangeParams}

@@ -569,24 +569,24 @@ export const TUTORIAL_CHAPTERS: TutorialChapter[] = [
       },
       {
         heading: 'Interactive Spectrogram Navigation',
-        body: 'Scroll to zoom time, Shift+Scroll to zoom frequency, drag directly on the canvas to create a timed/frequency-bounded selection with live Δt (ms) | Δf (Hz) callouts, and drag the Min/Max dB handles on the right colorbar for instant GPU contrast grading.',
+        body: 'Scroll to zoom time, Alt+Scroll or Y-ruler drag to zoom frequency on GPU (0 IPC), Shift+Scroll to pan horizontally, drag directly on the canvas to create a timed/frequency-bounded selection with live Δt (ms) | Δf (Hz) callouts, and drag the Min/Max dB handles on the right colorbar for instant GPU contrast grading.',
       },
     ],
   },
   {
     id: 'ch2',
     number: 2,
-    title: 'Multi-View Modes (Triton, Raven, 3D Surface, Wavelet & Cepstrogram)',
-    summary: 'Switch seamlessly between 7 analytical views synchronized to the same time-frequency viewport.',
+    title: 'Multi-View Modes (Glass-Box, Triton, Raven, PCEN, 3D Surface & Wavelet)',
+    summary: 'Switch seamlessly between 14 analytical workspace submodes synchronized to the same time-frequency viewport.',
     readTime: '4 min',
     sections: [
       {
-        heading: 'Studio Pro, Triton 4-Panel & Raven Pro',
-        body: 'Studio Pro pairs a full-bleed WebGL2 spectrogram with a synchronized waveform and minimap. Triton 4-Panel replicates the classic Scripps HARP layout (LTSA + Spectrogram + Waveform + Mean Spectrum). Multi-Line wraps long recordings across stacked rows, while Raven Pro docks the interactive Selection Table alongside the spectrogram.',
+        heading: 'Studio Pro, Glass-Box Verification, Triton 4-Panel & Raven Pro',
+        body: 'Studio Pro pairs a full-bleed WebGL2 spectrogram with a synchronized waveform and minimap. Glass-Box Verification aligns 4 synchronized tracks (Spectrogram + GPU Split Curtain, Filtered Waveform, Detector Decision Statistic, and Parametric Scatter) with a 4-Quadrant Detection Microscope (Analytic SPWVD + Au 1993 scorecard). Triton 4-Panel replicates the classic Scripps HARP layout, Multi-Line wraps long recordings across stacked rows, Compare A | B compares channels or active vs raw DSP, and Raven Pro docks the interactive Selection Table.',
       },
       {
-        heading: '3D Surface, Wavelet & Cepstrogram',
-        body: 'Inspect harmonic fine structure in the hardware Z-buffered 3D Surface view (Solid, Wireframe, or Waterfall with Phong lighting), analyze transient clicks with Morlet Continuous Wavelet Transform, or measure Sperm Whale inter-pulse intervals in the Cepstrogram.',
+        heading: 'PCEN, 3D Surface, Wavelet & Cepstrogram',
+        body: 'Inspect harmonic fine structure in the hardware Z-buffered 3D Surface view (Solid, Wireframe, or Waterfall with Phong lighting), apply adaptive PCEN gain control, analyze transient clicks with Morlet Continuous Wavelet Transform, or measure Sperm Whale inter-pulse intervals in the Cepstrogram.',
       },
     ],
   },
@@ -686,13 +686,13 @@ export const TUTORIAL_CHAPTERS: TutorialChapter[] = [
   {
     id: 'ch10',
     number: 10,
-    title: 'Proof Hub, Live 10-Check Self-Test & Reproducibility Packs',
+    title: 'Proof Hub, Live 14-Check Self-Test & Reproducibility Packs',
     summary: 'Verify numerical parity against SciPy/Triton/scikit-maad and export journal-ready reproducibility archives.',
     readTime: '3 min',
     sections: [
       {
         heading: '1-Click Journal Reproducibility Pack (.zip)',
-        body: 'Every figure, selection table, calibration curve, and flowchart can be bundled with SHA-256 checksums, 65+ BibTeX references, and a live 10-Check Self-Test certificate for peer-reviewed supplementary material.',
+        body: 'Every figure, selection table, calibration curve, and flowchart can be bundled with SHA-256 checksums, 79 BibTeX references, and a live 14-Check Self-Test certificate for peer-reviewed supplementary material.',
       },
     ],
   },

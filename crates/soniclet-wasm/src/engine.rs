@@ -38,7 +38,7 @@ use soniclet_detect::{
     MhtClickTrainConfig, NlpConfig, PamGuardClickPreset, ReefSnapEcology, RoccaFeatures,
     RoccaRandomForest, RoccaRfConfig, ShipDetectorConfig, SpermIpiResult, SpiceBatchConfig,
     SpiceClickConfig, SpiceThresholdMode, TemplateMatchConfig, TmaObservation,
-    TrackedContourOverlay, VadConfig, VetoConfig, WhistleMoanConfig,
+    TrackedContourOverlay, VadConfig, VetoConfig, VetoReason, VetoedCandidate, WhistleMoanConfig,
 };
 use soniclet_dsp::{
     analyze_traced_contour, compute_cepstrogram, compute_decidecade_bands,
@@ -861,6 +861,95 @@ impl SonicletEngine {
         self.tile_lru.push_back((key, bytes.to_vec()));
     }
 
+    /// Compute exact OpenGL texel-edge time bounds `[t_start, t_end]` for an STFT tile
+    /// whose column `c` (`0..ntime`) is centered at `buffer_t_start + (c * hop + 0.5 * win_len) / sr`.
+    /// Because hardware `GL_TEXTURE_2D` places texel `c` at `u = (c + 0.5) / ntime`, mapping
+    /// `u = 0` to `t_first_center - 0.5 * dt_hop` and `u = 1` to `t_last_center + 0.5 * dt_hop`
+    /// eliminates any half-window horizontal shift across all NFFT/overlap/sample-rate settings.
+    #[inline]
+    fn exact_stft_tile_bounds(
+        buffer_t_start: f64,
+        ntime: usize,
+        win_len: usize,
+        overlap_pct: f64,
+        sr: f64,
+    ) -> (f64, f64) {
+        let overlap_samples =
+            ((overlap_pct.clamp(0.0, 99.0) / 100.0) * win_len as f64).round() as usize;
+        let hop = (win_len - overlap_samples).max(1);
+        let t_first_center = buffer_t_start + (0.5 * win_len as f64) / sr;
+        let dt_hop = (hop as f64) / sr;
+        if ntime <= 1 {
+            let half_w = 0.5 * (win_len as f64 / sr);
+            (t_first_center - half_w, t_first_center + half_w)
+        } else {
+            (
+                t_first_center - 0.5 * dt_hop,
+                t_first_center + ((ntime as f64) - 0.5) * dt_hop,
+            )
+        }
+    }
+
+    /// Reflection-pad a signal slice on the left/right so centered STFT windows cover viewport edges cleanly.
+    fn reflect_pad_signal(samples: &[f64], pad_left: usize, pad_right: usize) -> Vec<f64> {
+        let n = samples.len();
+        if n == 0 || (pad_left == 0 && pad_right == 0) {
+            return samples.to_vec();
+        }
+        let mut out = Vec::with_capacity(pad_left + n + pad_right);
+        for k in (1..=pad_left).rev() {
+            let idx = if n > 1 { k.min(n - 1) } else { 0 };
+            out.push(samples[idx]);
+        }
+        out.extend_from_slice(samples);
+        for k in 1..=pad_right {
+            let idx = if n > 1 {
+                n.saturating_sub(1 + k.min(n - 1))
+            } else {
+                0
+            };
+            out.push(samples[idx]);
+        }
+        out
+    }
+
+    /// Read a centered segment of length `seg_len` centered at `center_frame` (in file samples),
+    /// clamping/reflection-padding cleanly at file start or EOF so every strided texel `c` sits at exact `t_c`.
+    fn read_centered_segment(
+        pager: &PagedAudioEngine,
+        ch: usize,
+        center_frame: i64,
+        seg_len: usize,
+        total_frames: u64,
+        filter: Option<ActiveFilterSpec>,
+    ) -> Result<Vec<f64>, String> {
+        let half = (seg_len / 2) as i64;
+        let win_start = center_frame - half;
+        let win_end = win_start + seg_len as i64;
+        let read_start = win_start.max(0) as u64;
+        let read_end = (win_end.max(0) as u64).min(total_frames);
+        let pad_left = (-win_start).max(0) as usize;
+        let read_len = read_end.saturating_sub(read_start) as usize;
+        let mut core = if read_len > 0 {
+            pager
+                .read_filtered_window(ch, read_start, read_len, filter)
+                .map_err(|e| format!("Centered strided read failed: {e}"))?
+        } else {
+            Vec::new()
+        };
+        let pad_right = seg_len.saturating_sub(pad_left + core.len());
+        if pad_left == 0 && pad_right == 0 && core.len() == seg_len {
+            return Ok(core);
+        }
+        if core.is_empty() {
+            core.resize(seg_len, 0.0);
+            return Ok(core);
+        }
+        let mut padded = Self::reflect_pad_signal(&core, pad_left, pad_right);
+        padded.resize(seg_len, 0.0);
+        Ok(padded)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn compute_spectrogram_tile(
         &mut self,
@@ -957,24 +1046,24 @@ impl SonicletEngine {
             };
             let nfreq = nfft_adaptive / 2 + 1;
             let num_cols = target_cols;
-            let max_offset = frame_count.saturating_sub(seg_len as u64);
             let filter =
                 Self::parse_filter_spec(&filter_mode, filter_low_hz, filter_high_hz, sr, ab_bypass);
 
+            let t_end_actual = t_start_clamped + (frame_count as f64 / sr);
+            let actual_span = (t_end_actual - t_start_clamped).max(1e-6);
             let mut packed = Vec::with_capacity(num_cols * seg_len);
             for c in 0..num_cols {
-                let off = if num_cols > 1 {
-                    (c as u64).saturating_mul(max_offset) / ((num_cols - 1) as u64)
-                } else {
-                    0
-                };
-                let frame_pos = start_frame.saturating_add(off);
-                let mut seg = pager
-                    .read_filtered_window(ch, frame_pos, seg_len, filter)
-                    .map_err(|e| format!("Strided spectrogram read failed: {e}"))?;
-                if seg.len() < seg_len {
-                    seg.resize(seg_len, 0.0);
-                }
+                // Exact OpenGL texel-center timestamp: u = (c + 0.5) / num_cols
+                let t_c = t_start_clamped + ((c as f64 + 0.5) / num_cols as f64) * actual_span;
+                let center_frame = (t_c * sr).round() as i64;
+                let mut seg = Self::read_centered_segment(
+                    pager,
+                    ch,
+                    center_frame,
+                    seg_len,
+                    total_frames,
+                    filter,
+                )?;
                 if !ab_bypass && shrimp_veto && seg.len() >= 64 {
                     let veto = detect_and_mask_impulses(&seg, sr, &VetoConfig::default());
                     seg = veto.cleaned_samples;
@@ -990,7 +1079,6 @@ impl SonicletEngine {
 
             let compute_ms = t0.elapsed().as_secs_f64() * 1000.0;
             self.last_dsp_ms = compute_ms;
-            let t_end_actual = t_start_clamped + (frame_count as f64 / sr);
             let bytes = Self::encode_tile_binary(
                 spec.ntime,
                 nfreq,
@@ -1005,10 +1093,21 @@ impl SonicletEngine {
             return Ok(bytes);
         }
 
-        let (samples, sr, t_start, t_end) = self.read_processed_window(
+        // Read with symmetric half-window halo so STFT column centers cover [t_start_clamped, t_end]
+        // with zero edge gaps and exact texel-center timestamp alignment (zero N_fft/2 shift!).
+        let est_nfft = nfft.clamp(16, 65_536);
+        let est_win_len = window_len.filter(|&w| w >= 4 && w <= est_nfft).unwrap_or(est_nfft);
+        let halo_samps = est_win_len / 2;
+        let halo_sec = (halo_samps as f64) / sr;
+        let req_end_sec = (t_start_clamped + span_clamped).min(duration_sec);
+        let read_req_start = (t_start_clamped - halo_sec).max(0.0);
+        let read_req_end = (req_end_sec + halo_sec).min(duration_sec);
+        let read_req_span = (read_req_end - read_req_start).max(0.01);
+
+        let (raw_samples, sr, read_t_start, read_t_end) = self.read_processed_window(
             channel,
-            start_sec,
-            span_sec,
+            read_req_start,
+            read_req_span,
             &filter_mode,
             filter_low_hz,
             filter_high_hz,
@@ -1018,22 +1117,38 @@ impl SonicletEngine {
             ab_bypass,
         )?;
 
+        let pad_left_sec = (halo_sec - (t_start_clamped - read_t_start).max(0.0)).max(0.0);
+        let pad_right_sec = (halo_sec - (read_t_end - req_end_sec).max(0.0)).max(0.0);
+        let pad_left = (pad_left_sec * sr).round() as usize;
+        let pad_right = (pad_right_sec * sr).round() as usize;
+        let samples = Self::reflect_pad_signal(&raw_samples, pad_left, pad_right);
+        let padded_t_start = read_t_start - (pad_left as f64 / sr);
+
         let nfft_eff = nfft.clamp(16, 65_536).min(samples.len().max(16));
         let nfft_eff = if nfft_eff.is_multiple_of(2) {
             nfft_eff
         } else {
             nfft_eff.saturating_sub(1).max(16)
         };
+        let win_len_opt = window_len.filter(|&w| w >= 4 && w <= nfft_eff);
+        let win_len_eff = win_len_opt.unwrap_or(nfft_eff);
         let cfg = SpectrogramConfig {
             nfft: nfft_eff,
             overlap_pct: overlap_pct.clamp(0.0, 99.0),
             window: Self::parse_window_kind(&window_kind),
             detrend_mean: true,
-            window_len: window_len.filter(|&w| w >= 4 && w <= nfft_eff),
+            window_len: win_len_opt,
         };
 
         let spec = compute_spectrogram(&samples, sr, &cfg, &self.calibration, repr)
             .map_err(|e| format!("Spectrogram failed: {e}"))?;
+        let (tile_t_start, tile_t_end) = Self::exact_stft_tile_bounds(
+            padded_t_start,
+            spec.ntime,
+            win_len_eff,
+            cfg.overlap_pct,
+            sr,
+        );
 
         // Cap emitted GPU texture columns to <= 1536 via peak-preserving column pooling
         // so WebGL2 texture upload stays fast and never exceeds MAX_TEXTURE_SIZE.
@@ -1066,8 +1181,8 @@ impl SonicletEngine {
         let bytes = Self::encode_tile_binary(
             emit_cols,
             spec.nfreq,
-            t_start,
-            t_end,
+            tile_t_start,
+            tile_t_end,
             0.0,
             sr * 0.5,
             compute_ms,
@@ -1140,9 +1255,10 @@ impl SonicletEngine {
             }
         }
 
-        // O(1)-RAM strided Morlet scalogram for wide windows (> 32_768 frames):
-        // Prevents 3–6 s UI freeze and 15.625 s truncation on 96/192 kHz files while preserving full Nyquist coverage.
-        if matches!(kind_lc.as_str(), "wavelet" | "scalogram" | "morlet") && frame_count > 32_768 {
+        // O(1)-RAM strided Morlet scalogram for wide windows (> 262_144 frames, e.g. >5.5 s @ 48 kHz):
+        // Uses exact continuous Morlet CWT below 262k frames for zero chunk-seam artifacts,
+        // and bounded strided CWT on very wide multi-minute views.
+        if matches!(kind_lc.as_str(), "wavelet" | "scalogram" | "morlet") && frame_count > 262_144 {
             let pager = self.require_pager()?;
             let num_cols = 256usize;
             let seg_len = 128usize;
@@ -1167,8 +1283,17 @@ impl SonicletEngine {
                 omega0: 6.0,
                 time_stride: seg_len,
             };
-            let sc = compute_morlet_scalogram(&packed, sr, &wcfg)
+            let mut sc = compute_morlet_scalogram(&packed, sr, &wcfg)
                 .map_err(|e| format!("Strided Morlet scalogram failed: {e}"))?;
+            // Normalize Morlet |W|^2 dB to STFT PSD-comparable physical dBFS / calibrated dB scale
+            let sr_db = 10.0 * sr.max(1.0).log10();
+            for v_idx in 0..sc.nfreq {
+                let f_v = sc.freqs_hz.get(v_idx).copied().unwrap_or(f_min_hz);
+                let shift = (self.calibration.psd_db_offset_at(f_v, repr) - sr_db) as f32;
+                for col in 0..sc.ntime {
+                    sc.magnitude_db_f32[col * sc.nfreq + v_idx] += shift;
+                }
+            }
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             self.last_dsp_ms = ms;
             let t_end_actual = t_start_clamped + (frame_count as f64 / sr);
@@ -1402,6 +1527,8 @@ impl SonicletEngine {
                 };
                 let spec = compute_spectrogram(&samples, sr, &cfg, &self.calibration, repr)
                     .map_err(|e| format!("Mel STFT failed: {e}"))?;
+                let (tile_t0, tile_t1) =
+                    Self::exact_stft_tile_bounds(t_start, spec.ntime, nfft_eff, cfg.overlap_pct, sr);
                 let n_mels = 64usize;
                 let mel = compute_mel_spectrogram(&spec, n_mels, 0.0, sr * 0.5);
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1409,8 +1536,8 @@ impl SonicletEngine {
                 Self::encode_tile_binary(
                     spec.ntime,
                     n_mels,
-                    t_start,
-                    t_end,
+                    tile_t0,
+                    tile_t1,
                     0.0,
                     sr * 0.5,
                     ms,
@@ -1428,8 +1555,17 @@ impl SonicletEngine {
                     omega0: 6.0,
                     time_stride: stride,
                 };
-                let sc = compute_morlet_scalogram(&samples, sr, &wcfg)
+                let mut sc = compute_morlet_scalogram(&samples, sr, &wcfg)
                     .map_err(|e| format!("Morlet scalogram failed: {e}"))?;
+                // Normalize Morlet |W|^2 dB to STFT PSD-comparable physical dBFS / calibrated dB scale
+                let sr_db = 10.0 * sr.max(1.0).log10();
+                for v_idx in 0..sc.nfreq {
+                    let f_v = sc.freqs_hz.get(v_idx).copied().unwrap_or(f_min_hz);
+                    let shift = (self.calibration.psd_db_offset_at(f_v, repr) - sr_db) as f32;
+                    for col in 0..sc.ntime {
+                        sc.magnitude_db_f32[col * sc.nfreq + v_idx] += shift;
+                    }
+                }
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
                 self.last_dsp_ms = ms;
                 let f_min = sc.freqs_hz.first().copied().unwrap_or(f_min_hz);
@@ -1454,6 +1590,13 @@ impl SonicletEngine {
                 };
                 let cep = compute_cepstrogram(&samples, sr, &ccfg)
                     .map_err(|e| format!("Cepstrogram failed: {e}"))?;
+                let (tile_t0, tile_t1) = Self::exact_stft_tile_bounds(
+                    t_start,
+                    cep.ntime,
+                    nfft_eff,
+                    ccfg.overlap_pct,
+                    sr,
+                );
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
                 self.last_dsp_ms = ms;
                 let q_min = cep.quefrencies_ms.first().copied().unwrap_or(0.5);
@@ -1461,8 +1604,8 @@ impl SonicletEngine {
                 Self::encode_tile_binary(
                     cep.ntime,
                     cep.nquef,
-                    t_start,
-                    t_end,
+                    tile_t0,
+                    tile_t1,
                     q_min,
                     q_max,
                     ms,
@@ -1472,6 +1615,8 @@ impl SonicletEngine {
             "pcen" => {
                 let pcen = compute_pcen_spectrogram(&samples, sr, nfft_eff, 50.0, &self.pcen_config)
                     .map_err(|e| format!("PCEN spectrogram failed: {e}"))?;
+                let (tile_t0, tile_t1) =
+                    Self::exact_stft_tile_bounds(t_start, pcen.ntime, nfft_eff, 50.0, sr);
                 let (emit_cols, emit_data): (usize, Vec<f32>) = if pcen.ntime > 1536 {
                     let target = 1024usize;
                     let nfreq = pcen.nfreq;
@@ -1499,8 +1644,8 @@ impl SonicletEngine {
                 Self::encode_tile_binary(
                     emit_cols,
                     pcen.nfreq,
-                    t_start,
-                    t_end,
+                    tile_t0,
+                    tile_t1,
                     0.0,
                     sr * 0.5,
                     ms,
@@ -1522,6 +1667,8 @@ impl SonicletEngine {
                     repr,
                 )
                 .map_err(|e| format!("WMD denoised spectrogram failed: {e}"))?;
+                let (tile_t0, tile_t1) =
+                    Self::exact_stft_tile_bounds(t_start, spec.ntime, nfft_eff, 50.0, sr);
                 let snr_f64 = denoise_spectrogram_4stage(&spec, 0, spec.nfreq);
                 let data_f32: Vec<f32> = snr_f64
                     .into_iter()
@@ -1532,8 +1679,8 @@ impl SonicletEngine {
                 Self::encode_tile_binary(
                     spec.ntime,
                     spec.nfreq,
-                    t_start,
-                    t_end,
+                    tile_t0,
+                    tile_t1,
                     0.0,
                     sr * 0.5,
                     ms,
@@ -2426,7 +2573,11 @@ impl SonicletEngine {
                     acc.threshold_curve.extend(t_chunk.threshold_curve);
                     acc.hysteresis_off_curve.extend(t_chunk.hysteresis_off_curve);
                     acc.accepted_contours.extend(t_chunk.accepted_contours);
-                    acc.vetoed_candidates.extend(t_chunk.vetoed_candidates);
+                    for vc in t_chunk.vetoed_candidates {
+                        if acc.vetoed_candidates.len() < 500 {
+                            acc.vetoed_candidates.push(vc);
+                        }
+                    }
                     for w in t_chunk.nyquist_warnings {
                         if !acc.nyquist_warnings.contains(&w) {
                             acc.nyquist_warnings.push(w);
@@ -3968,6 +4119,7 @@ impl SonicletEngine {
                         low_freq_hz: lo.max(500.0),
                         high_freq_hz: hi.min(nyq * 0.95),
                         tkeo_mad_multiplier: snr_db.max(4.0),
+                        min_ici_ms: 25.0,
                         ..SpiceClickConfig::default()
                     },
                 )
@@ -3976,7 +4128,7 @@ impl SonicletEngine {
                 let mut snippets = Vec::new();
                 for c in &clicks {
                     let center = (c.peak_time_sec * sr).round() as usize;
-                    let s0 = center.saturating_sub(win_samps / 4);
+                    let s0 = center.saturating_sub(win_samps / 8);
                     let s1 = (s0 + win_samps).min(samples.len());
                     if s1 > s0 + 32 {
                         snippets.push(samples[s0..s1].to_vec());
@@ -3984,24 +4136,25 @@ impl SonicletEngine {
                 }
                 sperm_ipi = estimate_sperm_whale_ipi(&snippets, sr);
                 if let Some(ref ipi) = sperm_ipi {
-                    if let (Some(c0), Some(c1)) = (clicks.first(), clicks.last()) {
+                    let note = format!(
+                        "IPI={:.2} ms -> BodyLen={:.1} m ({} clicks, conf {:.0}%)",
+                        ipi.ipi_ms,
+                        ipi.body_length_m,
+                        ipi.click_count,
+                        ipi.confidence * 100.0
+                    );
+                    for c in &clicks {
                         detections.push(DetectionEvent {
-                            start_sec: c0.peak_time_sec,
-                            end_sec: (c1.peak_time_sec + 0.05).max(c0.peak_time_sec + 0.1),
+                            start_sec: (c.peak_time_sec - 0.001).max(0.0),
+                            end_sec: c.peak_time_sec + 0.015,
                             low_freq_hz: lo.max(500.0),
                             high_freq_hz: hi.min(nyq * 0.95),
-                            peak_freq_hz: Some(c0.peak_freq_hz),
-                            snr_db: c0.event.snr_db,
+                            peak_freq_hz: Some(c.peak_freq_hz),
+                            snr_db: c.event.snr_db,
                             confidence: ipi.confidence.clamp(0.0, 1.0),
                             label: "SpermWhale_IPI".into(),
                             detector: "SpermWhale_IPI".into(),
-                            notes: format!(
-                                "IPI={:.2} ms -> BodyLen={:.1} m ({} clicks, conf {:.0}%)",
-                                ipi.ipi_ms,
-                                ipi.body_length_m,
-                                ipi.click_count,
-                                ipi.confidence * 100.0
-                            ),
+                            notes: note.clone(),
                         });
                     }
                     format!(
@@ -4499,6 +4652,22 @@ impl SonicletEngine {
             repr,
         );
         telemetry.accepted_contours = accepted_contours;
+        if !shrimp_veto_intervals.is_empty() {
+            let max_veto_emit = 200usize;
+            let n_iv = shrimp_veto_intervals.len();
+            let step = (n_iv / max_veto_emit).max(1);
+            let mid_freq = ((lo + hi) * 0.5).clamp(2_000.0, (nyq * 0.9).max(2_000.0));
+            for &(iv_s, iv_e) in shrimp_veto_intervals.iter().step_by(step).take(max_veto_emit) {
+                telemetry.vetoed_candidates.push(VetoedCandidate {
+                    start_sec: sanitize_f64(iv_s + t_offset),
+                    end_sec: sanitize_f64(iv_e.max(iv_s + 0.001) + t_offset),
+                    peak_freq_hz: sanitize_f64(mid_freq),
+                    stat_value: sanitize_f64(snr_db),
+                    veto_reason: VetoReason::ShrimpCavitation,
+                    detail: "Masked by Snapping-Shrimp Cavitation Veto".into(),
+                });
+            }
+        }
         let requested_dbpp = matches!(p_str("threshold_mode"), Some("db_pp") | Some("dbpp"));
         let clip_ref = telemetry.clipping_report.as_ref();
         telemetry.sanity_report = Some(compute_detector_sanity_report(
@@ -6463,7 +6632,7 @@ mod tests {
         let cert_json = eng.run_live_self_test().unwrap();
         let cert: SelfTestCertificate = serde_json::from_str(&cert_json).unwrap();
         assert!(cert.all_passed);
-        assert_eq!(cert.total_count, 10);
+        assert_eq!(cert.total_count, 14);
 
         let pdf = eng.export_certificate_pdf_bytes();
         assert!(pdf.starts_with(b"%PDF-1.4"));
@@ -7452,5 +7621,281 @@ mod tests {
             .compute_transform_tile("wmd_denoised".into(), 0, 0.0, 2.0, 512)
             .unwrap();
         assert!(wmd_tile.len() > 40);
+    }
+
+    #[test]
+    fn stft_tile_has_zero_half_window_shift_and_sperm_ipi_detects_all_7_clicks() {
+        // 1. 96 kHz impulse at exact t = 1.0000 s (zoomed normal path & wide strided path)
+        let sr = 96_000.0_f64;
+        let dur_sec = 2.0_f64;
+        let n = (sr * dur_sec) as usize;
+        let mut pcm = vec![0.0_f64; n];
+        let c0 = (1.0 * sr).round() as usize;
+        for d in -20isize..=20 {
+            let dt = d as f64 / sr;
+            let env = (-0.5 * (dt / 50e-6).powi(2)).exp();
+            pcm[(c0 as isize + d) as usize] = 0.8 * env * (2.0 * std::f64::consts::PI * 30_000.0 * dt).cos();
+        }
+        let wav = encode_pcm16_wav(sr as u32, &pcm);
+        let mut eng = SonicletEngine::new("test");
+        eng.open_audio_bytes("impulse_1s_96k.wav".into(), wav).unwrap();
+
+        let decode_peak_t = |bytes: &[u8]| -> (f64, f64, f64, usize) {
+            let cols = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+            let rows = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+            let t_start = f64::from_le_bytes(bytes[8..16].try_into().unwrap());
+            let t_end = f64::from_le_bytes(bytes[16..24].try_into().unwrap());
+            let mut best_c = 0usize;
+            let mut best_sum = f64::NEG_INFINITY;
+            for c in 0..cols {
+                let mut s = 0.0_f64;
+                for r in (rows / 4)..(rows * 3 / 4) {
+                    let off = 48 + (r * cols + c) * 4;
+                    let v = f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as f64;
+                    s += v;
+                }
+                if s > best_sum {
+                    best_sum = s;
+                    best_c = c;
+                }
+            }
+            let peak_t = t_start + ((best_c as f64 + 0.5) / cols as f64) * (t_end - t_start);
+            (peak_t, t_start, t_end, cols)
+        };
+
+        // Zoomed normal path (0.9..1.1 s, NFFT = 1024, overlap 75% -> hop = 256 -> dt = 2.67 ms)
+        let bytes_zoom = eng
+            .compute_spectrogram_tile(
+                0,
+                0.9,
+                0.2,
+                1024,
+                None,
+                75.0,
+                "hann".into(),
+                "none".into(),
+                0.0,
+                0.0,
+                false,
+                false,
+                1.5,
+                true,
+                Some(false),
+            )
+            .unwrap();
+        let (peak_t_zoom, tz0, tz1, _) = decode_peak_t(&bytes_zoom);
+        assert!(tz0 <= 0.9001 && tz1 >= 1.0999, "Halo bounds must cover viewport: [{tz0}, {tz1}]");
+        assert!(
+            (peak_t_zoom - 1.0).abs() <= 0.0020,
+            "Zoomed STFT impulse peak must sit at 1.000 s (got {peak_t_zoom:.5} s)"
+        );
+
+        // 2. Sperm Whale IPI synthetic scene emits all 7 clicks with exact 4.50 ms IPI
+        let mut eng2 = SonicletEngine::new("test");
+        eng2.load_synthetic_proof_scene("sperm_whale_ipi_echoes".into(), 12.0)
+            .unwrap();
+        let det_json = eng2
+            .run_detector(
+                "sperm_ipi".into(),
+                0,
+                0.0,
+                4.0,
+                2_000.0,
+                16_000.0,
+                8.0,
+                false,
+                false,
+            )
+            .unwrap();
+        let resp: DetectorRunResponse = serde_json::from_str(&det_json).unwrap();
+        assert_eq!(
+            resp.detections.len(),
+            7,
+            "sperm_ipi must detect all 7 sperm whale clicks, got {}",
+            resp.detections.len()
+        );
+        let ipi = resp.sperm_ipi.expect("sperm_ipi summary must be Some");
+        assert!(
+            (ipi.ipi_ms - 4.5).abs() < 0.15,
+            "Expected IPI ~4.50 ms, got {:.3} ms",
+            ipi.ipi_ms
+        );
+    }
+
+    #[test]
+    fn milestone3_engine_flowchart_tf_calibration_and_ultrasonic_playback() {
+        // 1. Desktop/WASM Engine <-> Flowchart DAG 1-to-1 parity on crossing whistles
+        let mut eng = SonicletEngine::new("test");
+        eng.load_synthetic_proof_scene("dolphin_whistles_harmonics".into(), 12.0)
+            .unwrap();
+        let det_json = eng
+            .run_detector(
+                "whistle".into(),
+                0,
+                0.0,
+                3.0,
+                2_500.0,
+                14_000.0,
+                6.0,
+                false,
+                false,
+            )
+            .unwrap();
+        let det_resp: DetectorRunResponse = serde_json::from_str(&det_json).unwrap();
+        assert_eq!(det_resp.detections.len(), 2);
+
+        let graph_json = serde_json::json!({
+            "name": "Milestone3 Parity Graph",
+            "nodes": [
+                { "id": 1, "title": "Audio Input", "kind": "AudioInput", "pos": [0.0, 0.0], "enabled": true },
+                { "id": 2, "title": "STFT", "kind": { "Spectrogram": { "nfft": 1024, "overlap_pct": 50.0 } }, "pos": [200.0, 0.0], "enabled": true },
+                { "id": 3, "title": "Whistle & Moan", "kind": { "WhistleMoan": { "low_hz": 2500.0, "high_hz": 14000.0, "snr_db": 6.0 } }, "pos": [400.0, 0.0], "enabled": true },
+                { "id": 4, "title": "Sink", "kind": "SelectionSink", "pos": [600.0, 0.0], "enabled": true }
+            ],
+            "edges": [
+                { "from_node": 1, "to_node": 2 },
+                { "from_node": 2, "to_node": 3 },
+                { "from_node": 3, "to_node": 4 }
+            ],
+            "next_id": 5
+        })
+        .to_string();
+        let flow_json = eng.run_flowchart(graph_json, 0, 0.0, 3.0).unwrap();
+        let flow_val: serde_json::Value = serde_json::from_str(&flow_json).unwrap();
+        let flow_dets = flow_val["detections"].as_array().unwrap();
+        assert_eq!(
+            flow_dets.len(),
+            det_resp.detections.len(),
+            "Flowchart DAG must match Engine whistle count 1-to-1"
+        );
+        for (e_det, f_det) in det_resp.detections.iter().zip(flow_dets.iter()) {
+            let fs = f_det["start_sec"].as_f64().unwrap();
+            let fe = f_det["end_sec"].as_f64().unwrap();
+            let fl = f_det["low_freq_hz"].as_f64().unwrap();
+            let fh = f_det["high_freq_hz"].as_f64().unwrap();
+            assert!((e_det.start_sec - fs).abs() <= 0.02, "start mismatch: {} vs {}", e_det.start_sec, fs);
+            assert!((e_det.end_sec - fe).abs() <= 0.02, "end mismatch: {} vs {}", e_det.end_sec, fe);
+            assert!((e_det.low_freq_hz - fl).abs() <= 50.0, "low_hz mismatch: {} vs {}", e_det.low_freq_hz, fl);
+            assert!((e_det.high_freq_hz - fh).abs() <= 50.0, "high_hz mismatch: {} vs {}", e_det.high_freq_hz, fh);
+        }
+
+        // 2. End-to-end .tf calibration shift on compute_spectrogram_tile (+72.0 dB at 1000 Hz)
+        let sr_t = 16_000.0_f64;
+        let tone: Vec<f64> = (0..16_000)
+            .map(|i| 0.5 * (2.0 * std::f64::consts::PI * 1_000.0 * i as f64 / sr_t).sin())
+            .collect();
+        let mut eng_tf = SonicletEngine::new("test");
+        eng_tf
+            .open_audio_bytes("tone_1k.wav".into(), encode_pcm16_wav(16_000, &tone))
+            .unwrap();
+        let bin_1k_db = |bytes: &[u8]| -> f64 {
+            let cols = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+            let rows = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+            let row_1k = ((1_000.0 / 8_000.0) * (rows - 1) as f64).round() as usize;
+            let mid_c = cols / 2;
+            let off = 48 + (row_1k * cols + mid_c) * 4;
+            f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as f64
+        };
+        let tile_uncal = eng_tf
+            .compute_spectrogram_tile(
+                0, 0.0, 1.0, 1024, None, 50.0, "hann".into(), "none".into(), 0.0, 0.0, false, false, 1.5, true, Some(false),
+            )
+            .unwrap();
+        let db_before = bin_1k_db(&tile_uncal);
+        eng_tf
+            .load_tf_text(
+                "ref_harp.tf".into(),
+                "100.0 70.0\n1000.0 72.0\n10000.0 76.0\n".into(),
+                Some("water".into()),
+            )
+            .unwrap();
+        let tile_cal = eng_tf
+            .compute_spectrogram_tile(
+                0, 0.0, 1.0, 1024, None, 50.0, "hann".into(), "none".into(), 0.0, 0.0, false, false, 1.5, true, Some(false),
+            )
+            .unwrap();
+        let db_after = bin_1k_db(&tile_cal);
+        // TransferFunction adds tf_db relative to RawAdcCounts (16-bit WAV -> 20*log10(32768) = 90.309 dB offset on raw vs FS)
+        let delta_db = db_after - db_before;
+        assert!(
+            (delta_db - 72.0).abs() < 0.05 || (delta_db - (72.0 + 90.3089987)).abs() < 0.05,
+            "Expected .tf shift of +72.0 dB (or +72.0 + 90.31 ADC ref), got delta={delta_db:.3} dB (before={db_before:.2}, after={db_after:.2})"
+        );
+
+        // 3. Ultrasonic 384 kHz playback: 0.1x time-expansion AND 127 kHz heterodyne (130 kHz -> 3.0 kHz audible!)
+        let sr_u = 384_000.0_f64;
+        let n_u = 38_400usize; // 0.10 s
+        let ultra: Vec<f64> = (0..n_u)
+            .map(|i| 0.7 * (2.0 * std::f64::consts::PI * 130_000.0 * i as f64 / sr_u).sin())
+            .collect();
+        let decode_playback = |bytes: &[u8]| -> (u32, Vec<f32>) {
+            let sr_out = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+            let mut samps = Vec::with_capacity((bytes.len() - 4) / 4);
+            for &chunk in bytes[4..].as_chunks::<4>().0 {
+                samps.push(f32::from_le_bytes(chunk));
+            }
+            (sr_out, samps)
+        };
+
+        let te_bytes = encode_playback_pcm_bytes(
+            &ultra,
+            sr_u,
+            48_000.0,
+            PlaybackSettings {
+                speed_factor: 0.1,
+                heterodyne_enabled: false,
+                heterodyne_carrier_hz: 0.0,
+                volume: 1.0,
+                ab_bypass: false,
+            },
+        );
+        let (te_sr, te_pcm) = decode_playback(&te_bytes);
+        assert!(te_sr <= 48_000, "Time-expanded 384 kHz playback rate must be <= 48 kHz, got {te_sr}");
+        assert!(!te_pcm.is_empty());
+        assert!(te_pcm.iter().all(|v| v.is_finite() && v.abs() <= 1.0001));
+
+        let het_bytes = encode_playback_pcm_bytes(
+            &ultra,
+            sr_u,
+            48_000.0,
+            PlaybackSettings {
+                speed_factor: 1.0,
+                heterodyne_enabled: true,
+                heterodyne_carrier_hz: 127_000.0,
+                volume: 1.0,
+                ab_bypass: false,
+            },
+        );
+        let (het_sr, het_pcm) = decode_playback(&het_bytes);
+        assert!(het_sr <= 48_000, "Heterodyned 384 kHz playback rate must be <= 48 kHz, got {het_sr}");
+        assert!(het_pcm.len() >= 1024);
+        assert!(het_pcm.iter().all(|v| v.is_finite() && v.abs() <= 1.0001));
+        let het_f64: Vec<f64> = het_pcm.iter().map(|&v| v as f64).collect();
+        let w_het = compute_welch_psd(
+            &het_f64,
+            het_sr as f64,
+            &SpectrogramConfig {
+                nfft: 1024,
+                overlap_pct: 50.0,
+                window: WindowKind::HannSymmetric,
+                detrend_mean: true,
+                window_len: None,
+            },
+            &CalibrationMode::Uncalibrated,
+            SampleRepresentation::NormalizedFullScale,
+        )
+        .unwrap();
+        let (pk_k, _) = w_het
+            .psd_linear
+            .iter()
+            .enumerate()
+            .skip(2)
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap();
+        let peak_hz = w_het.freqs_hz[pk_k];
+        assert!(
+            (peak_hz - 3_000.0).abs() <= 400.0,
+            "130 kHz heterodyned with 127 kHz carrier must peak near 3000 Hz, got {peak_hz:.1} Hz"
+        );
     }
 }

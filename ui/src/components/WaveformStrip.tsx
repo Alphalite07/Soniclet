@@ -201,7 +201,7 @@ export const WaveformStrip: React.FC<WaveformStripProps> = ({
           }
         }}
       >
-        <canvas ref={canvasRef} className="w-full h-full block" />
+        <canvas ref={canvasRef} data-testid="waveform-strip-canvas" className="w-full h-full block" />
       </div>
       <div className="w-12 shrink-0 border-l border-[var(--border)]" />
     </div>

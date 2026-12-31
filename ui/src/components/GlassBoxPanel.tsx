@@ -175,6 +175,7 @@ interface GlassBoxPanelProps {
   globalWaveformPeak?: number;
   showOverlays: boolean;
   activeProgress: ProgressEventPayload | null;
+  dbUnitLabel?: string;
   onChangeParams: (patch: Partial<DspParams>) => void;
   onChangeViewRange: (start: number, end: number) => void;
   onChangeFreqRange: (fMin: number, fMax: number) => void;
@@ -216,6 +217,7 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
   globalWaveformPeak,
   showOverlays,
   activeProgress,
+  dbUnitLabel = 'dBFS',
   onChangeParams,
   onChangeViewRange,
   onChangeFreqRange,
@@ -254,8 +256,8 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
   const [draggingThresh, setDraggingThresh] = useState(false);
   const decisionCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const decisionBoundsRef = useRef<{ padT: number; ph: number; yMin: number; yMax: number; baseThresh: number }>({
-    padT: 12,
-    ph: 80,
+    padT: 6,
+    ph: 70,
     yMin: 0,
     yMax: 20,
     baseThresh: 6,
@@ -265,6 +267,21 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
   const [physicsMode, setPhysicsMode] = useState<PhysicsTrackMode>('peak_freq');
   const physicsCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const physicsPointsRef = useRef<Array<{ xPx: number; yPx: number; hit: DetectorHit }>>([]);
+
+  // Resolve matching SelectionRow id for any hit so Microscope opens with TP/FP/Relabel triage enabled
+  const findSelectionIdForHit = useCallback(
+    (hit: DetectorHit): string | undefined => {
+      if (selectedRowId) {
+        const sel = selections.find((s) => s.id === selectedRowId);
+        if (sel && Math.abs(sel.beginTimeSec - hit.tStart) < 0.05) return sel.id;
+      }
+      const match = selections.find(
+        (s) => Math.abs(s.beginTimeSec - hit.tStart) < 0.02 && Math.abs(s.endTimeSec - hit.tEnd) < 0.05,
+      );
+      return match?.id ?? selections[0]?.id;
+    },
+    [selections, selectedRowId],
+  );
 
   // Reset threshold offset when new telemetry arrives
   useEffect(() => {
@@ -397,53 +414,15 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
     [effectiveHits, activeRefEvents],
   );
 
-  // Track 3: Render "Why It Fired" Decision Statistic, Noise Floor, Threshold + Draggable Threshold Line
-  useEffect(() => {
-    const c = decisionCanvasRef.current;
-    if (!c) return;
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const w = Math.max(200, Math.floor(c.clientWidth * dpr));
-    const h = Math.max(70, Math.floor(c.clientHeight * dpr));
-    if (c.width !== w || c.height !== h) {
-      c.width = w;
-      c.height = h;
-    }
-    const ctx = c.getContext('2d');
-    if (!ctx) return;
-
-    const cs = getComputedStyle(document.documentElement);
-    const bg = cs.getPropertyValue('--bg-app').trim() || '#0b101b';
-    const border = cs.getPropertyValue('--border').trim() || '#243044';
-    const textMuted = cs.getPropertyValue('--text-muted').trim() || '#94a3b8';
-    const colAccent = cs.getPropertyValue('--accent').trim() || '#38bdf8';
-    const colOk = cs.getPropertyValue('--ok').trim() || '#22c55e';
-    const colWarn = cs.getPropertyValue('--warn').trim() || '#f59e0b';
-    const colErr = cs.getPropertyValue('--err').trim() || '#ef4444';
-
-    ctx.fillStyle = bg;
-    ctx.fillRect(0, 0, w, h);
-
+  // Track 3 Y-axis bounds (computed cleanly in memo so left gutter w-11 matches Track 1 & 2 pixel-for-pixel!)
+  const track3Bounds = useMemo(() => {
+    const shortUnit = (telemetry?.stat_unit || 'dB').includes('dB')
+      ? 'dB'
+      : (telemetry?.stat_unit || 'Stat').slice(0, 6);
     if (!telemetry || telemetry.times_sec.length === 0 || telemetry.decision_curve.length === 0) {
-      ctx.fillStyle = textMuted;
-      ctx.font = `${Math.round(11 * dpr)}px "Inter", sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.fillText(
-        'Run any detector or load a Synthetic Proof Scene to inspect real Rust decision statistics & OS-CFAR noise floor',
-        w * 0.5,
-        h * 0.5 + 4 * dpr,
-      );
-      ctx.textAlign = 'left';
-      return;
+      return { yMin: 0, yMax: 20, baseThresh: 6, shortUnit, empty: true };
     }
-
-    const padL = 44 * dpr;
-    const padR = 48 * dpr;
-    const padT = 10 * dpr;
-    const padB = 14 * dpr;
-    const pw = Math.max(10, w - padL - padR);
-    const ph = Math.max(10, h - padT - padB);
     const spanT = Math.max(1e-6, viewEndSec - viewStartSec);
-
     let yMin = Infinity;
     let yMax = -Infinity;
     let baseThreshSum = 0;
@@ -478,17 +457,110 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
     const padY = Math.max(1.5, (yMax - yMin) * 0.14);
     yMin -= padY;
     yMax += padY;
-    const ySpan = Math.max(1e-3, yMax - yMin);
     const baseThresh = baseThreshCnt > 0 ? baseThreshSum / baseThreshCnt : (yMin + yMax) * 0.5;
+    return { yMin, yMax, baseThresh, shortUnit, empty: false };
+  }, [telemetry, viewStartSec, viewEndSec, thresholdOffset]);
+
+  // Track 4 scatter points & Y-axis bounds (shared between canvas & w-11 left gutter!)
+  const track4Data = useMemo(() => {
+    const unit =
+      physicsMode === 'ici'
+        ? 'ms'
+        : physicsMode === 'peak_freq'
+          ? 'kHz'
+          : physicsMode === 'bearing'
+            ? 'deg'
+            : 'dB';
+    const visibleHits = effectiveHits
+      .filter((hit) => hit.tEnd >= viewStartSec && hit.tStart <= viewEndSec)
+      .sort((a, b) => a.tStart - b.tStart);
+    const pts: Array<{ t: number; v: number; hit: DetectorHit }> = [];
+    for (let i = 0; i < visibleHits.length; i++) {
+      const hit = visibleHits[i];
+      const tMid = (hit.tStart + hit.tEnd) * 0.5;
+      if (physicsMode === 'ici') {
+        if (i === 0) continue;
+        const iciMs = (hit.tStart - visibleHits[i - 1].tStart) * 1000;
+        if (iciMs > 0.2 && iciMs < 60000) pts.push({ t: tMid, v: iciMs, hit });
+      } else if (physicsMode === 'peak_freq') {
+        const fpKhz = (hit.peakFreqHz ?? (hit.fLow + hit.fHigh) * 0.5) / 1000;
+        pts.push({ t: tMid, v: fpKhz, hit });
+      } else if (physicsMode === 'bearing') {
+        if (typeof hit.bearingDeg === 'number' && Number.isFinite(hit.bearingDeg)) {
+          pts.push({ t: tMid, v: hit.bearingDeg, hit });
+        }
+      } else {
+        const snr = typeof hit.snrDb === 'number' && Number.isFinite(hit.snrDb) ? hit.snrDb : hit.score * 20;
+        pts.push({ t: tMid, v: snr, hit });
+      }
+    }
+    let yMin = physicsMode === 'bearing' ? 0 : Infinity;
+    let yMax = physicsMode === 'bearing' ? 180 : -Infinity;
+    if (physicsMode !== 'bearing' && pts.length > 0) {
+      for (const p of pts) {
+        if (p.v < yMin) yMin = p.v;
+        if (p.v > yMax) yMax = p.v;
+      }
+      const pad = Math.max(1, (yMax - yMin) * 0.15);
+      yMin = Math.max(0, yMin - pad);
+      yMax = yMax + pad;
+    } else if (pts.length === 0) {
+      yMin = 0;
+      yMax = 10;
+    }
+    return { pts, yMin, yMax, unit };
+  }, [effectiveHits, physicsMode, viewStartSec, viewEndSec]);
+
+  // Track 3: Render "Why It Fired" Decision Statistic, Noise Floor, Threshold + Draggable Threshold Line (padL=0, padR=0!)
+  useEffect(() => {
+    const c = decisionCanvasRef.current;
+    if (!c) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.max(100, Math.floor(c.clientWidth * dpr));
+    const h = Math.max(50, Math.floor(c.clientHeight * dpr));
+    if (c.width !== w || c.height !== h) {
+      c.width = w;
+      c.height = h;
+    }
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
+
+    const cs = getComputedStyle(document.documentElement);
+    const bg = cs.getPropertyValue('--bg-app').trim() || '#0b101b';
+    const textMuted = cs.getPropertyValue('--text-muted').trim() || '#94a3b8';
+    const colAccent = cs.getPropertyValue('--accent').trim() || '#38bdf8';
+    const colOk = cs.getPropertyValue('--ok').trim() || '#22c55e';
+    const colWarn = cs.getPropertyValue('--warn').trim() || '#f59e0b';
+    const colErr = cs.getPropertyValue('--err').trim() || '#ef4444';
+
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    if (track3Bounds.empty || !telemetry) {
+      ctx.fillStyle = textMuted;
+      ctx.font = `${Math.round(11 * dpr)}px "Inter", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.fillText(
+        'Run any detector or load a Synthetic Proof Scene to inspect real Rust decision statistics & OS-CFAR noise floor',
+        w * 0.5,
+        h * 0.5 + 4 * dpr,
+      );
+      ctx.textAlign = 'left';
+      return;
+    }
+
+    const padT = 6 * dpr;
+    const padB = 6 * dpr;
+    const pw = Math.max(10, w);
+    const ph = Math.max(10, h - padT - padB);
+    const spanT = Math.max(1e-6, viewEndSec - viewStartSec);
+    const { yMin, yMax, baseThresh } = track3Bounds;
+    const ySpan = Math.max(1e-3, yMax - yMin);
     decisionBoundsRef.current = { padT, ph, yMin, yMax, baseThresh };
 
-    const xOf = (t: number) => padL + ((t - viewStartSec) / spanT) * pw;
+    const xOf = (t: number) => ((t - viewStartSec) / spanT) * pw;
     const yOf = (v: number) => padT + (1 - (v - yMin) / ySpan) * ph;
-
-    // Frame border
-    ctx.strokeStyle = border;
-    ctx.lineWidth = 1 * dpr;
-    ctx.strokeRect(padL, padT, pw, ph);
+    const n = telemetry.times_sec.length;
 
     // Highlight regions where decision_curve exceeds shifted threshold
     ctx.fillStyle = 'rgba(34, 197, 94, 0.14)';
@@ -499,8 +571,8 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
       const d = telemetry.decision_curve[i];
       const th = (telemetry.threshold_curve[i] ?? 0) + thresholdOffset;
       if (Number.isFinite(d) && d >= th) {
-        const x0 = Math.max(padL, xOf(t0));
-        const x1 = Math.min(padL + pw, xOf(t1));
+        const x0 = Math.max(0, xOf(t0));
+        const x1 = Math.min(pw, xOf(t1));
         ctx.fillRect(x0, padT, Math.max(1, x1 - x0), ph);
       }
     }
@@ -531,18 +603,13 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
       ctx.restore();
     };
 
-    // Background OS-CFAR Noise Floor
     drawSeries(telemetry.noise_floor_curve, textMuted, 1.1, [3, 3]);
-    // Hysteresis OFF threshold
     if (telemetry.hysteresis_off_curve.length > 0) {
       drawSeries(telemetry.hysteresis_off_curve, colWarn, 1.0, [2, 3], thresholdOffset);
     }
-    // Decision Statistic
     drawSeries(telemetry.decision_curve, colAccent, 1.5);
-    // Active Detection Threshold (draggable!)
     drawSeries(telemetry.threshold_curve, colErr, 1.6, [5, 3], thresholdOffset);
 
-    // Playhead cursor
     if (playheadSec >= viewStartSec && playheadSec <= viewEndSec) {
       const px = xOf(playheadSec);
       ctx.strokeStyle = colOk;
@@ -552,26 +619,7 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
       ctx.lineTo(px, padT + ph);
       ctx.stroke();
     }
-
-    // Y-axis labels (compact unit so it never overlaps the frame border)
-    ctx.fillStyle = textMuted;
-    ctx.font = `${Math.round(8.5 * dpr)}px "JetBrains Mono", monospace`;
-    const shortUnit = (telemetry.stat_unit || 'dB').includes('dB')
-      ? 'dB'
-      : (telemetry.stat_unit || 'Stat').slice(0, 6);
-    ctx.fillText(yMax.toFixed(1), 4 * dpr, padT + 8 * dpr);
-    ctx.fillText(yMin.toFixed(1), 4 * dpr, padT + ph);
-    ctx.fillText(shortUnit, 4 * dpr, padT + ph * 0.55);
-
-    // Right legend
-    const rx = padL + pw + 4 * dpr;
-    ctx.fillStyle = colAccent;
-    ctx.fillText('Stat', rx, padT + 10 * dpr);
-    ctx.fillStyle = colErr;
-    ctx.fillText('Thresh', rx, padT + 22 * dpr);
-    ctx.fillStyle = textMuted;
-    ctx.fillText('Floor', rx, padT + 34 * dpr);
-  }, [telemetry, viewStartSec, viewEndSec, playheadSec, thresholdOffset]);
+  }, [telemetry, track3Bounds, viewStartSec, viewEndSec, playheadSec, thresholdOffset]);
 
   // Dragging threshold offset on Track 3 (pure local state, 0 Rust IPCs!)
   useEffect(() => {
@@ -598,12 +646,13 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
   }, [draggingThresh]);
 
   // Track 4: Render Switchable Acoustic Physics Strip (ICI / Peak Freq / Bearing-Time / SNR Margin)
+  // Track 4: Render Switchable Acoustic Physics Strip (padL=0, padR=0 matching Track 1 & 2 exact plot bounds!)
   useEffect(() => {
     const c = physicsCanvasRef.current;
     if (!c) return;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const w = Math.max(200, Math.floor(c.clientWidth * dpr));
-    const h = Math.max(66, Math.floor(c.clientHeight * dpr));
+    const w = Math.max(100, Math.floor(c.clientWidth * dpr));
+    const h = Math.max(46, Math.floor(c.clientHeight * dpr));
     if (c.width !== w || c.height !== h) {
       c.width = w;
       c.height = h;
@@ -613,7 +662,6 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
 
     const cs = getComputedStyle(document.documentElement);
     const bg = cs.getPropertyValue('--bg-app').trim() || '#0b101b';
-    const border = cs.getPropertyValue('--border').trim() || '#243044';
     const textMuted = cs.getPropertyValue('--text-muted').trim() || '#94a3b8';
     const colAccent = cs.getPropertyValue('--accent').trim() || '#38bdf8';
     const colOk = cs.getPropertyValue('--ok').trim() || '#22c55e';
@@ -622,43 +670,13 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, w, h);
 
-    const padL = 44 * dpr;
-    const padR = 48 * dpr;
-    const padT = 8 * dpr;
-    const padB = 14 * dpr;
-    const pw = Math.max(10, w - padL - padR);
+    const padT = 6 * dpr;
+    const padB = 6 * dpr;
+    const pw = Math.max(10, w);
     const ph = Math.max(10, h - padT - padB);
     const spanT = Math.max(1e-6, viewEndSec - viewStartSec);
 
-    ctx.strokeStyle = border;
-    ctx.lineWidth = 1 * dpr;
-    ctx.strokeRect(padL, padT, pw, ph);
-
-    const visibleHits = effectiveHits
-      .filter((hit) => hit.tEnd >= viewStartSec && hit.tStart <= viewEndSec)
-      .sort((a, b) => a.tStart - b.tStart);
-
-    const pts: Array<{ t: number; v: number; hit: DetectorHit }> = [];
-    for (let i = 0; i < visibleHits.length; i++) {
-      const hit = visibleHits[i];
-      const tMid = (hit.tStart + hit.tEnd) * 0.5;
-      if (physicsMode === 'ici') {
-        if (i === 0) continue;
-        const iciMs = (hit.tStart - visibleHits[i - 1].tStart) * 1000;
-        if (iciMs > 0.2 && iciMs < 60000) pts.push({ t: tMid, v: iciMs, hit });
-      } else if (physicsMode === 'peak_freq') {
-        const fpKhz = (hit.peakFreqHz ?? (hit.fLow + hit.fHigh) * 0.5) / 1000;
-        pts.push({ t: tMid, v: fpKhz, hit });
-      } else if (physicsMode === 'bearing') {
-        if (typeof hit.bearingDeg === 'number' && Number.isFinite(hit.bearingDeg)) {
-          pts.push({ t: tMid, v: hit.bearingDeg, hit });
-        }
-      } else {
-        const snr = typeof hit.snrDb === 'number' && Number.isFinite(hit.snrDb) ? hit.snrDb : hit.score * 20;
-        pts.push({ t: tMid, v: snr, hit });
-      }
-    }
-
+    const { pts, yMin, yMax } = track4Data;
     physicsPointsRef.current = [];
     if (pts.length === 0) {
       ctx.fillStyle = textMuted;
@@ -668,27 +686,15 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
         physicsMode === 'bearing'
           ? 'No multi-channel bearings in active window (run Stereo TDOA / Beamformer on >= 2ch audio)'
           : 'No detections in active window for physics scatter — click any point once detected to open Microscope';
-      ctx.fillText(emptyLabel, padL + pw * 0.5, padT + ph * 0.55);
+      ctx.fillText(emptyLabel, pw * 0.5, padT + ph * 0.55);
       ctx.textAlign = 'left';
       return;
     }
 
-    let yMin = physicsMode === 'bearing' ? 0 : Infinity;
-    let yMax = physicsMode === 'bearing' ? 180 : -Infinity;
-    if (physicsMode !== 'bearing') {
-      for (const p of pts) {
-        if (p.v < yMin) yMin = p.v;
-        if (p.v > yMax) yMax = p.v;
-      }
-      const pad = Math.max(1, (yMax - yMin) * 0.15);
-      yMin = Math.max(0, yMin - pad);
-      yMax = yMax + pad;
-    }
     const ySpan = Math.max(1e-3, yMax - yMin);
-
     const hitList: Array<{ xPx: number; yPx: number; hit: DetectorHit }> = [];
     for (const p of pts) {
-      const x = padL + ((p.t - viewStartSec) / spanT) * pw;
+      const x = ((p.t - viewStartSec) / spanT) * pw;
       const y = padT + (1 - (p.v - yMin) / ySpan) * ph;
       const diffState = diffMetrics?.statusByHitId[p.hit.id];
       ctx.fillStyle = diffState === 'tp' ? colOk : diffState === 'fp' ? colErr : colAccent;
@@ -700,7 +706,7 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
     physicsPointsRef.current = hitList;
 
     if (playheadSec >= viewStartSec && playheadSec <= viewEndSec) {
-      const px = padL + ((playheadSec - viewStartSec) / spanT) * pw;
+      const px = ((playheadSec - viewStartSec) / spanT) * pw;
       ctx.strokeStyle = colOk;
       ctx.lineWidth = 1 * dpr;
       ctx.beginPath();
@@ -708,21 +714,7 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
       ctx.lineTo(px, padT + ph);
       ctx.stroke();
     }
-
-    const unit =
-      physicsMode === 'ici'
-        ? 'ms'
-        : physicsMode === 'peak_freq'
-          ? 'kHz'
-          : physicsMode === 'bearing'
-            ? 'deg'
-            : 'dB';
-    ctx.fillStyle = textMuted;
-    ctx.font = `${Math.round(8.5 * dpr)}px "JetBrains Mono", monospace`;
-    ctx.fillText(yMax.toFixed(1), 4 * dpr, padT + 8 * dpr);
-    ctx.fillText(yMin.toFixed(1), 4 * dpr, padT + ph);
-    ctx.fillText(unit, 4 * dpr, padT + ph * 0.55);
-  }, [effectiveHits, physicsMode, viewStartSec, viewEndSec, playheadSec, diffMetrics]);
+  }, [track4Data, physicsMode, viewStartSec, viewEndSec, playheadSec, diffMetrics]);
 
   const handleLoadSceneClick = useCallback(async () => {
     setSceneBusy(true);
@@ -884,6 +876,7 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
                   label: first.label,
                   detector: first.detector,
                   snrDb: first.snrDb,
+                  selectionId: findSelectionIdForHit(first),
                 });
               }}
               title="Open 4-Quadrant Detection Microscope on active detection"
@@ -952,6 +945,7 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
           densityHistogram={densityHistogram}
           showOverlays={showOverlays}
           activeProgress={activeProgress}
+          dbUnitLabel={dbUnitLabel}
           title={`${summary.name} (Glass-Box)`}
           onChangeParams={onChangeParams}
           onChangeViewRange={onChangeViewRange}
@@ -1026,17 +1020,35 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
             )}
           </div>
         </div>
-        <div
-          data-testid="glassbox-decision-track"
-          className="flex-1 min-h-0 relative cursor-ns-resize"
-          onMouseDown={(e) => {
-            if (!telemetry || telemetry.times_sec.length === 0) return;
-            e.preventDefault();
-            setDraggingThresh(true);
-          }}
-          title="Drag vertically to shift detection threshold and preview triggers & F1 live (0 Rust IPCs)"
-        >
-          <canvas ref={decisionCanvasRef} className="w-full h-full block" />
+        <div className="flex-1 min-h-0 flex">
+          <div className="w-11 shrink-0 border-r border-[var(--border)] bg-[var(--bg-surface)] flex flex-col justify-between items-end pr-1 py-0.5 text-[8.5px] font-mono-num text-[var(--text-muted)] select-none">
+            <span>{track3Bounds.empty ? '' : track3Bounds.yMax.toFixed(1)}</span>
+            <span>{track3Bounds.empty ? 'STAT' : track3Bounds.shortUnit}</span>
+            <span>{track3Bounds.empty ? '' : track3Bounds.yMin.toFixed(1)}</span>
+          </div>
+          <div
+            data-testid="glassbox-decision-track"
+            className="flex-1 min-w-0 relative cursor-ns-resize"
+            onMouseDown={(e) => {
+              if (!telemetry || telemetry.times_sec.length === 0) return;
+              e.preventDefault();
+              setDraggingThresh(true);
+            }}
+            title="Drag vertically to shift detection threshold and preview triggers & F1 live (0 Rust IPCs)"
+          >
+            <canvas
+              ref={decisionCanvasRef}
+              data-testid="glassbox-track3-canvas"
+              data-pad-l="0"
+              data-pad-r="0"
+              className="w-full h-full block"
+            />
+          </div>
+          <div className="w-12 shrink-0 border-l border-[var(--border)] bg-[var(--bg-surface)] flex flex-col justify-center gap-0.5 pl-1 text-[8.5px] font-mono-num select-none">
+            <span className="text-[var(--accent)]">Stat</span>
+            <span className="text-[var(--err)]">Thresh</span>
+            <span className="text-[var(--text-muted)]">Floor</span>
+          </div>
         </div>
       </div>
 
@@ -1073,35 +1085,50 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
             Click any dot → 4-Quadrant Microscope
           </span>
         </div>
-        <div
-          className="flex-1 min-h-0 relative cursor-pointer"
-          onClick={(e) => {
-            const rect = e.currentTarget.getBoundingClientRect();
-            const mx = e.clientX - rect.left;
-            const my = e.clientY - rect.top;
-            let best: DetectorHit | null = null;
-            let bestDist = 18;
-            for (const p of physicsPointsRef.current) {
-              const d = Math.hypot(p.xPx - mx, p.yPx - my);
-              if (d < bestDist) {
-                bestDist = d;
-                best = p.hit;
+        <div className="flex-1 min-h-0 flex">
+          <div className="w-11 shrink-0 border-r border-[var(--border)] bg-[var(--bg-surface)] flex flex-col justify-between items-end pr-1 py-0.5 text-[8.5px] font-mono-num text-[var(--text-muted)] select-none">
+            <span>{track4Data.pts.length > 0 ? track4Data.yMax.toFixed(1) : ''}</span>
+            <span>{track4Data.unit}</span>
+            <span>{track4Data.pts.length > 0 ? track4Data.yMin.toFixed(1) : ''}</span>
+          </div>
+          <div
+            className="flex-1 min-w-0 relative cursor-pointer"
+            onClick={(e) => {
+              const rect = e.currentTarget.getBoundingClientRect();
+              const mx = e.clientX - rect.left;
+              const my = e.clientY - rect.top;
+              let best: DetectorHit | null = null;
+              let bestDist = 18;
+              for (const p of physicsPointsRef.current) {
+                const d = Math.hypot(p.xPx - mx, p.yPx - my);
+                if (d < bestDist) {
+                  bestDist = d;
+                  best = p.hit;
+                }
               }
-            }
-            if (best) {
-              onInspectDetection({
-                tStart: best.tStart,
-                tEnd: best.tEnd,
-                fLow: best.fLow,
-                fHigh: best.fHigh,
-                label: best.label,
-                detector: best.detector,
-                snrDb: best.snrDb,
-              });
-            }
-          }}
-        >
-          <canvas ref={physicsCanvasRef} className="w-full h-full block" />
+              if (best) {
+                onInspectDetection({
+                  tStart: best.tStart,
+                  tEnd: best.tEnd,
+                  fLow: best.fLow,
+                  fHigh: best.fHigh,
+                  label: best.label,
+                  detector: best.detector,
+                  snrDb: best.snrDb,
+                  selectionId: findSelectionIdForHit(best),
+                });
+              }
+            }}
+          >
+            <canvas
+              ref={physicsCanvasRef}
+              data-testid="glassbox-track4-canvas"
+              data-pad-l="0"
+              data-pad-r="0"
+              className="w-full h-full block"
+            />
+          </div>
+          <div className="w-12 shrink-0 border-l border-[var(--border)] bg-[var(--bg-surface)]" />
         </div>
       </div>
     </div>

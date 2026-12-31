@@ -19,6 +19,7 @@ interface DetectionMicroscopeModalProps {
   target: MicroscopeTarget | null;
   channel: number;
   colormap: ColormapId;
+  dbUnitLabel?: string;
   onClose: () => void;
   onPlayRange?: (startSec: number, endSec: number) => void;
   onVerifySelection?: (selectionId: string, status: 'accepted' | 'rejected') => void;
@@ -29,6 +30,7 @@ export const DetectionMicroscopeModal: React.FC<DetectionMicroscopeModalProps> =
   target,
   channel,
   colormap,
+  dbUnitLabel = 'dBFS',
   onClose,
   onPlayRange,
   onVerifySelection,
@@ -192,7 +194,7 @@ export const DetectionMicroscopeModal: React.FC<DetectionMicroscopeModalProps> =
     }
     ctx.stroke();
 
-    // Vertical markers: Onset, Peak, Precursor
+    // Vertical markers: Onset, Peak, Precursor (pill-backed, auto-flipped near right edge so zero collisions!)
     const drawMarker = (ms: number, color: string, label: string, topOff: number) => {
       const mx = xOf(ms);
       ctx.save();
@@ -203,25 +205,41 @@ export const DetectionMicroscopeModal: React.FC<DetectionMicroscopeModalProps> =
       ctx.moveTo(mx, padT);
       ctx.lineTo(mx, padT + ph);
       ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.font = `${Math.round(8.5 * dpr)}px "JetBrains Mono", monospace`;
+      const tw = ctx.measureText(label).width + 6 * dpr;
+      const th = 12 * dpr;
+      const placeLeft = mx + tw + 4 * dpr > w - padR;
+      const bx = placeLeft ? Math.max(padL + 2 * dpr, mx - tw - 3 * dpr) : Math.min(w - padR - tw, mx + 3 * dpr);
+      const by = padT + (topOff - 9) * dpr;
+      ctx.fillStyle = bg;
+      ctx.globalAlpha = 0.88;
+      ctx.fillRect(bx, by, tw, th);
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 0.8 * dpr;
+      ctx.strokeRect(bx, by, tw, th);
       ctx.fillStyle = color;
-      ctx.font = `${Math.round(9 * dpr)}px "JetBrains Mono", monospace`;
-      ctx.fillText(label, Math.min(w - 54 * dpr, mx + 3 * dpr), padT + topOff * dpr);
+      ctx.fillText(label, bx + 3 * dpr, by + 9 * dpr);
       ctx.restore();
     };
-    drawMarker(bundle.onset_ms, colOk, `Onset ${bundle.onset_ms.toFixed(2)}ms`, 10);
-    drawMarker(bundle.peak_ms, colWarn, `Peak ${bundle.peak_ms.toFixed(2)}ms`, 21);
+    drawMarker(bundle.onset_ms, colOk, `Onset ${bundle.onset_ms.toFixed(2)}ms`, 11);
+    drawMarker(bundle.peak_ms, colWarn, `Peak ${bundle.peak_ms.toFixed(2)}ms`, 25);
     if (bundle.precursor_ms != null && Number.isFinite(bundle.precursor_ms)) {
-      drawMarker(bundle.precursor_ms, '#f472b6', `Precursor ${bundle.precursor_ms.toFixed(2)}ms`, 32);
+      drawMarker(bundle.precursor_ms, '#f472b6', `Precursor ${bundle.precursor_ms.toFixed(2)}ms`, 39);
     }
 
-    // X-axis ticks
+    // X-axis ticks (clamped inside right edge so final character never clips)
     ctx.fillStyle = textMuted;
     ctx.font = `${Math.round(9 * dpr)}px "JetBrains Mono", monospace`;
     for (let i = 0; i <= 4; i++) {
       const f = i / 4;
       const tVal = tMin + f * tSpan;
+      const lbl = `${tVal.toFixed(2)}ms`;
+      const tw = ctx.measureText(lbl).width;
       const x = padL + f * pw;
-      ctx.fillText(`${tVal.toFixed(2)}ms`, Math.max(padL, x - 16 * dpr), h - 6 * dpr);
+      const tx = Math.max(padL, Math.min(w - padR - tw, x - tw * 0.5));
+      ctx.fillText(lbl, tx, h - 6 * dpr);
     }
     ctx.fillText('Amp', 4 * dpr, padT + 10 * dpr);
   }, [bundle, loading]);
@@ -333,7 +351,7 @@ export const DetectionMicroscopeModal: React.FC<DetectionMicroscopeModalProps> =
     }
     ctx.stroke();
 
-    // Peak & Centroid frequency markers
+    // Peak & Centroid frequency markers (pill-backed & flipped left near right edge so -3/-10 dB guides never collide)
     const fpKhz = bundle.au_metrics.peak_freq_hz / 1000;
     const fcKhz = bundle.au_metrics.centroid_freq_hz / 1000;
     const drawFreqLine = (fKhz: number, col: string, lbl: string, yOff: number) => {
@@ -346,61 +364,155 @@ export const DetectionMicroscopeModal: React.FC<DetectionMicroscopeModalProps> =
       ctx.moveTo(mx, padT);
       ctx.lineTo(mx, padT + ph);
       ctx.stroke();
+      ctx.font = `${Math.round(8.5 * dpr)}px "JetBrains Mono", monospace`;
+      const tw = ctx.measureText(lbl).width + 6 * dpr;
+      const th = 12 * dpr;
+      const rightSafe = w - padR - 50 * dpr;
+      const placeLeft = mx + tw + 4 * dpr > rightSafe;
+      const bx = placeLeft ? Math.max(padL + 2 * dpr, mx - tw - 3 * dpr) : mx + 3 * dpr;
+      const by = padT + (yOff - 9) * dpr;
+      ctx.fillStyle = bg;
+      ctx.globalAlpha = 0.88;
+      ctx.fillRect(bx, by, tw, th);
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 0.8 * dpr;
+      ctx.strokeRect(bx, by, tw, th);
       ctx.fillStyle = col;
-      ctx.font = `${Math.round(9 * dpr)}px "JetBrains Mono", monospace`;
-      ctx.fillText(lbl, Math.min(w - 70 * dpr, mx + 3 * dpr), padT + yOff * dpr);
+      ctx.fillText(lbl, bx + 3 * dpr, by + 9 * dpr);
       ctx.restore();
     };
     drawFreqLine(fpKhz, colOk, `fp ${fpKhz.toFixed(2)}k`, 11);
-    drawFreqLine(fcKhz, colWarn, `fc ${fcKhz.toFixed(2)}k`, 22);
+    drawFreqLine(fcKhz, colWarn, `fc ${fcKhz.toFixed(2)}k`, 26);
 
-    // Axis ticks
+    // Axis ticks (right-clamped so final character never clips)
     ctx.fillStyle = textMuted;
     ctx.font = `${Math.round(9 * dpr)}px "JetBrains Mono", monospace`;
     for (let i = 0; i <= 4; i++) {
       const f = i / 4;
       const val = fMin + f * fSpan;
-      ctx.fillText(`${val.toFixed(1)}k`, Math.max(padL, padL + f * pw - 12 * dpr), h - 6 * dpr);
+      const lbl = `${val.toFixed(1)}k`;
+      const tw = ctx.measureText(lbl).width;
+      const x = padL + f * pw;
+      const tx = Math.max(padL, Math.min(w - padR - tw, x - tw * 0.5));
+      ctx.fillText(lbl, tx, h - 6 * dpr);
     }
-    ctx.fillText(`${yMax.toFixed(0)}dB`, 3 * dpr, padT + 9 * dpr);
-    ctx.fillText(`${yMin.toFixed(0)}dB`, 3 * dpr, padT + ph);
-  }, [bundle, loading]);
+    const shortDb = dbUnitLabel.includes('Pa') ? 'µPa' : 'dB';
+    ctx.fillText(`${yMax.toFixed(0)}`, 3 * dpr, padT + 9 * dpr);
+    ctx.fillText(shortDb, 3 * dpr, padT + ph * 0.55);
+    ctx.fillText(`${yMin.toFixed(0)}`, 3 * dpr, padT + ph);
+  }, [bundle, loading, dbUnitLabel]);
 
-  // Q3: Analytic-Signal SPWVD Wigner-Ville Distribution Heatmap
+  // Q3: Analytic-Signal SPWVD Wigner-Ville Distribution Heatmap (exact col*rows + row indexing + axes + peak crosshair)
   useEffect(() => {
     const c = spwvdCanvasRef.current;
     if (!c || !bundle || bundle.spwvd_cols === 0 || bundle.spwvd_rows === 0) return;
     const cols = bundle.spwvd_cols;
     const rows = bundle.spwvd_rows;
-    c.width = cols;
-    c.height = rows;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.max(200, Math.floor(c.clientWidth * dpr));
+    const h = Math.max(120, Math.floor(c.clientHeight * dpr));
+    c.width = w;
+    c.height = h;
     const ctx = c.getContext('2d');
     if (!ctx) return;
 
+    const cs = getComputedStyle(document.documentElement);
+    const bg = cs.getPropertyValue('--bg-app').trim() || '#0b101b';
+    const border = cs.getPropertyValue('--border').trim() || '#243044';
+    const textMuted = cs.getPropertyValue('--text-muted').trim() || '#94a3b8';
+
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    const padL = 36 * dpr;
+    const padR = 10 * dpr;
+    const padT = 8 * dpr;
+    const padB = 20 * dpr;
+    const pw = Math.max(10, w - padL - padR);
+    const ph = Math.max(10, h - padT - padB);
+
     let maxDb = -Infinity;
-    for (let i = 0; i < bundle.spwvd_db.length; i++) {
-      const v = bundle.spwvd_db[i];
-      if (Number.isFinite(v) && v > maxDb) maxDb = v;
+    let peakCol = 0;
+    let peakRow = 0;
+    for (let col = 0; col < cols; col++) {
+      const base = col * rows;
+      for (let r = 0; r < rows; r++) {
+        const v = bundle.spwvd_db[base + r];
+        if (Number.isFinite(v) && v > maxDb) {
+          maxDb = v;
+          peakCol = col;
+          peakRow = r;
+        }
+      }
     }
     if (!Number.isFinite(maxDb)) maxDb = 0;
     const minDb = maxDb - 45;
     const span = Math.max(1e-6, maxDb - minDb);
 
-    const img = ctx.createImageData(cols, rows);
-    for (let r = 0; r < rows; r++) {
-      const srcRow = rows - 1 - r; // frequency increases upward
-      for (let col = 0; col < cols; col++) {
-        const db = bundle.spwvd_db[srcRow * cols + col] ?? minDb;
-        const norm = Math.max(0, Math.min(1, (db - minDb) / span));
-        const [red, grn, blu] = sampleColormapRgb(norm, colormap);
-        const idx = (r * cols + col) * 4;
-        img.data[idx] = red;
-        img.data[idx + 1] = grn;
-        img.data[idx + 2] = blu;
-        img.data[idx + 3] = 255;
+    // spwvd.rs stores power_db in column-major order: `col * rows + row`!
+    const off = document.createElement('canvas');
+    off.width = cols;
+    off.height = rows;
+    const offCtx = off.getContext('2d');
+    if (offCtx) {
+      const img = offCtx.createImageData(cols, rows);
+      for (let r = 0; r < rows; r++) {
+        const srcRow = rows - 1 - r; // frequency increases upward
+        for (let col = 0; col < cols; col++) {
+          const db = bundle.spwvd_db[col * rows + srcRow] ?? minDb;
+          const norm = Math.max(0, Math.min(1, (db - minDb) / span));
+          const [red, grn, blu] = sampleColormapRgb(norm, colormap);
+          const idx = (r * cols + col) * 4;
+          img.data[idx] = red;
+          img.data[idx + 1] = grn;
+          img.data[idx + 2] = blu;
+          img.data[idx + 3] = 255;
+        }
       }
+      offCtx.putImageData(img, 0, 0);
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(off, padL, padT, pw, ph);
     }
-    ctx.putImageData(img, 0, 0);
+
+    // Plot border & subtle peak crosshair
+    ctx.strokeStyle = border;
+    ctx.lineWidth = 1 * dpr;
+    ctx.strokeRect(padL, padT, pw, ph);
+
+    const pkX = padL + ((peakCol + 0.5) / cols) * pw;
+    const pkY = padT + (1 - (peakRow + 0.5) / rows) * ph;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
+    ctx.lineWidth = 1 * dpr;
+    ctx.setLineDash([2.5 * dpr, 2.5 * dpr]);
+    ctx.beginPath();
+    ctx.moveTo(pkX, padT);
+    ctx.lineTo(pkX, padT + ph);
+    ctx.moveTo(padL, pkY);
+    ctx.lineTo(padL + pw, pkY);
+    ctx.stroke();
+    ctx.restore();
+
+    // Frequency (Y) & Time (X) ticks
+    const fMin = bundle.spwvd_freqs_khz[0] ?? 0;
+    const fMax = bundle.spwvd_freqs_khz[bundle.spwvd_freqs_khz.length - 1] ?? 0;
+    const tMin = bundle.spwvd_times_ms[0] ?? 0;
+    const tMax = bundle.spwvd_times_ms[bundle.spwvd_times_ms.length - 1] ?? 0;
+    ctx.fillStyle = textMuted;
+    ctx.font = `${Math.round(8.5 * dpr)}px "JetBrains Mono", monospace`;
+    ctx.fillText(`${fMax.toFixed(0)}k`, 3 * dpr, padT + 8 * dpr);
+    ctx.fillText(`${((fMin + fMax) * 0.5).toFixed(0)}k`, 3 * dpr, padT + ph * 0.53);
+    ctx.fillText(`${fMin.toFixed(0)}k`, 3 * dpr, padT + ph);
+    for (let i = 0; i <= 4; i++) {
+      const f = i / 4;
+      const tVal = tMin + f * (tMax - tMin);
+      const lbl = `${tVal.toFixed(2)}ms`;
+      const tw = ctx.measureText(lbl).width;
+      const x = padL + f * pw;
+      const tx = Math.max(padL, Math.min(w - padR - tw, x - tw * 0.5));
+      ctx.fillText(lbl, tx, h - 5 * dpr);
+    }
   }, [bundle, loading, colormap]);
 
   if (!target) return null;
@@ -415,7 +527,7 @@ export const DetectionMicroscopeModal: React.FC<DetectionMicroscopeModalProps> =
       onClick={onClose}
     >
       <div
-        className="w-full max-w-5xl max-h-[90vh] rounded-md bg-[var(--bg-surface)] border border-[var(--border-strong)] shadow-2xl flex flex-col overflow-hidden"
+        className="w-full max-w-5xl max-h-[94vh] rounded-md bg-[var(--bg-surface)] border border-[var(--border-strong)] shadow-2xl flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -480,21 +592,21 @@ export const DetectionMicroscopeModal: React.FC<DetectionMicroscopeModalProps> =
                     {bundle.au_metrics.excess_kurtosis.toFixed(2)}
                   </span>
                 </div>
-                <canvas ref={wfCanvasRef} className="w-full h-44 block" />
+                <canvas ref={wfCanvasRef} className="w-full h-48 block" />
               </div>
 
               {/* Q2: Calibrated PSD Spectrum */}
               <div className="rounded-sm border border-[var(--border)] bg-[var(--bg-app)] flex flex-col overflow-hidden">
                 <div className="px-2.5 py-1.5 border-b border-[var(--border)] bg-[var(--bg-surface)] flex items-center justify-between text-[11px]">
                   <span className="font-semibold text-[var(--text-primary)]">
-                    Q2 · Spectral Power &amp; Au (1993) Bandwidths
+                    Q2 · Spectral Power ({dbUnitLabel})
                   </span>
                   <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
                     BW₋₃dB {(bundle.au_metrics.bw_3db_hz / 1000).toFixed(2)} kHz · Q ={' '}
                     {bundle.au_metrics.q_rms.toFixed(2)}
                   </span>
                 </div>
-                <canvas ref={psdCanvasRef} className="w-full h-44 block" />
+                <canvas ref={psdCanvasRef} className="w-full h-48 block" />
               </div>
 
               {/* Q3: Analytic-Signal SPWVD Wigner-Ville Distribution */}
@@ -508,16 +620,12 @@ export const DetectionMicroscopeModal: React.FC<DetectionMicroscopeModalProps> =
                     {(bundle.spwvd_freqs_khz[bundle.spwvd_freqs_khz.length - 1] ?? 0).toFixed(1)} kHz
                   </span>
                 </div>
-                <div className="relative w-full h-44 bg-[var(--bg-app)]">
+                <div className="relative w-full h-48 bg-[var(--bg-app)]">
                   <canvas
                     ref={spwvdCanvasRef}
                     className="w-full h-full block"
                     style={{ imageRendering: 'auto' }}
                   />
-                  <div className="absolute bottom-1 left-2 text-[9px] font-mono-num text-[var(--text-primary)] bg-[var(--bg-surface)]/80 px-1 rounded-xs">
-                    {(bundle.spwvd_times_ms[0] ?? 0).toFixed(2)}–
-                    {(bundle.spwvd_times_ms[bundle.spwvd_times_ms.length - 1] ?? 0).toFixed(2)} ms
-                  </div>
                 </div>
               </div>
 
@@ -531,8 +639,8 @@ export const DetectionMicroscopeModal: React.FC<DetectionMicroscopeModalProps> =
                     {(bundle.sample_rate / 1000).toFixed(1)} kHz · {bundle.scorecard.length} metrics
                   </span>
                 </div>
-                <div className="flex-1 overflow-y-auto max-h-44 p-2 space-y-1">
-                  <table className="w-full text-[10.5px] font-mono-num border-collapse">
+                <div className="flex-1 overflow-y-auto h-48 px-2 py-1">
+                  <table className="w-full text-[10px] leading-tight font-mono-num border-collapse">
                     <thead>
                       <tr className="text-[var(--text-muted)] border-b border-[var(--border)] text-left">
                         <th className="py-0.5 pr-2 font-medium">Metric</th>
@@ -553,12 +661,12 @@ export const DetectionMicroscopeModal: React.FC<DetectionMicroscopeModalProps> =
                                 : 'text-[var(--text-muted)]';
                         return (
                           <tr key={i} className="border-b border-[var(--border)]/40">
-                            <td className="py-1 pr-2 text-[var(--text-primary)]">{row.name}</td>
-                            <td className="py-1 pr-2 text-[var(--accent)]">
+                            <td className="py-0.5 pr-2 text-[var(--text-primary)]">{row.name}</td>
+                            <td className="py-0.5 pr-2 text-[var(--accent)]">
                               {row.value} {row.unit}
                             </td>
-                            <td className="py-1 pr-2 text-[var(--text-muted)]">{row.threshold}</td>
-                            <td className={`py-1 text-right uppercase font-semibold ${badgeCls}`}>
+                            <td className="py-0.5 pr-2 text-[var(--text-muted)]">{row.threshold}</td>
+                            <td className={`py-0.5 text-right uppercase font-semibold ${badgeCls}`}>
                               {row.status}
                             </td>
                           </tr>
