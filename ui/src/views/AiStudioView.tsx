@@ -468,37 +468,49 @@ if __name__ == "__main__":
             />
           </div>
           <div className="grid grid-cols-3 gap-1.5">
-            <input
-              type="number"
-              step={0.1}
-              value={geoLat}
-              disabled={!geoEnabled}
-              onChange={(e) => setGeoLat(Number(e.target.value))}
-              placeholder="Lat"
-              title="Latitude"
-              className="bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1.5 py-0.5 font-mono-num disabled:opacity-40"
-            />
-            <input
-              type="number"
-              step={0.1}
-              value={geoLon}
-              disabled={!geoEnabled}
-              onChange={(e) => setGeoLon(Number(e.target.value))}
-              placeholder="Lon"
-              title="Longitude"
-              className="bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1.5 py-0.5 font-mono-num disabled:opacity-40"
-            />
-            <input
-              type="number"
-              min={1}
-              max={48}
-              value={geoWeek}
-              disabled={!geoEnabled}
-              onChange={(e) => setGeoWeek(Number(e.target.value))}
-              placeholder="Wk"
-              title="Week of Year (1-48)"
-              className="bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1.5 py-0.5 font-mono-num disabled:opacity-40"
-            />
+            <label className="flex flex-col gap-0.5 text-[9.5px] font-mono-num text-[var(--text-muted)]">
+              <span>Lat</span>
+              <input
+                type="number"
+                step={0.1}
+                value={geoLat}
+                disabled={!geoEnabled}
+                onChange={(e) => setGeoLat(Number(e.target.value))}
+                placeholder="Lat"
+                aria-label="BirdNET Latitude"
+                title="Latitude (°)"
+                className="w-full bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1.5 py-0.5 font-mono-num text-[11px] text-[var(--text-primary)] disabled:opacity-40"
+              />
+            </label>
+            <label className="flex flex-col gap-0.5 text-[9.5px] font-mono-num text-[var(--text-muted)]">
+              <span>Lon</span>
+              <input
+                type="number"
+                step={0.1}
+                value={geoLon}
+                disabled={!geoEnabled}
+                onChange={(e) => setGeoLon(Number(e.target.value))}
+                placeholder="Lon"
+                aria-label="BirdNET Longitude"
+                title="Longitude (°)"
+                className="w-full bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1.5 py-0.5 font-mono-num text-[11px] text-[var(--text-primary)] disabled:opacity-40"
+              />
+            </label>
+            <label className="flex flex-col gap-0.5 text-[9.5px] font-mono-num text-[var(--text-muted)]">
+              <span>Week</span>
+              <input
+                type="number"
+                min={1}
+                max={48}
+                value={geoWeek}
+                disabled={!geoEnabled}
+                onChange={(e) => setGeoWeek(Number(e.target.value))}
+                placeholder="Wk"
+                aria-label="BirdNET Week of Year"
+                title="Week of Year (1–48)"
+                className="w-full bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1.5 py-0.5 font-mono-num text-[11px] text-[var(--text-primary)] disabled:opacity-40"
+              />
+            </label>
           </div>
         </div>
       </div>

@@ -16,11 +16,12 @@ use soniclet_detect::{
     run_fish_chorus_detector, run_gpl_detector, run_nonlinear_detector,
     run_right_whale_upsweep_detector, run_ship_detector, run_spice_batch_detector,
     run_spice_click_detector, run_template_match, run_vad_segmenter, run_whistle_and_moan,
-    time_overlaps_veto_intervals, train_rocca_rf, AirgunConfig, BledConfig, ClassifiedClick,
-    DetectionEvent, FinWhaleConfig, FishChorusConfig, FishChorusResult, GplConfig, Localization2D,
-    NlpConfig, PamGuardClickPreset, ReefSnapEcology, RoccaFeatures, RoccaRandomForest,
-    RoccaRfConfig, ShipDetectorConfig, SpermIpiResult, SpiceBatchConfig, SpiceClickConfig,
-    SpiceThresholdMode, TemplateMatchConfig, VadConfig, VetoConfig, WhistleMoanConfig,
+    time_overlaps_veto_intervals, train_rocca_rf, AirgunConfig, BledConfig, CavitationTiltFilter,
+    ClassifiedClick, DetectionEvent, FinWhaleConfig, FishChorusConfig, FishChorusResult, GplConfig,
+    Localization2D, NlpConfig, PamGuardClickPreset, ReefSnapEcology, RoccaFeatures,
+    RoccaRandomForest, RoccaRfConfig, ShipDetectorConfig, SpermIpiResult, SpiceBatchConfig,
+    SpiceClickConfig, SpiceThresholdMode, TemplateMatchConfig, VadConfig, VetoConfig,
+    WhistleMoanConfig,
 };
 use soniclet_dsp::{
     compute_decidecade_bands, compute_ecoacoustic_indices, compute_ltsa_columns,
@@ -1660,12 +1661,15 @@ fn cmd_detect(
                 | "cw_cluster"
         );
         let mut shrimp_veto_intervals: Vec<(f64, f64)> = Vec::new();
+        let mut tilt_filter: Option<CavitationTiltFilter> = None;
         if shrimp_veto && samples.len() >= 64 {
             let vres = detect_and_mask_impulses(&samples, fs, &VetoConfig::default());
             total_vetoed += vres.impulses_blanked;
             shrimp_veto_intervals = vres.blanked_intervals_sec;
             if !is_click_detector_mode {
                 samples = vres.cleaned_samples;
+            } else {
+                tilt_filter = Some(CavitationTiltFilter::new(&samples, fs));
             }
         }
         if denoise && samples.len() >= 128 {
@@ -1794,14 +1798,23 @@ fn cmd_detect(
                         };
                         let mut bout = run_spice_batch_detector(&samples, fs, &cal, repr, &scfg)
                             .map_err(|e| e.to_string())?;
-                        if !shrimp_veto_intervals.is_empty() {
+                        if !shrimp_veto_intervals.is_empty() || tilt_filter.is_some() {
+                            let before_n = bout.clicks.len();
                             bout.clicks.retain(|c| {
-                                !time_overlaps_veto_intervals(
-                                    c.peak_time_sec,
-                                    &shrimp_veto_intervals,
-                                    0.0005,
-                                )
+                                !((!shrimp_veto_intervals.is_empty()
+                                    && time_overlaps_veto_intervals(
+                                        c.peak_time_sec,
+                                        &shrimp_veto_intervals,
+                                        0.0005,
+                                    ))
+                                    || tilt_filter
+                                        .as_ref()
+                                        .is_some_and(|tf| tf.is_shrimp_cavitation(c.peak_time_sec)))
                             });
+                            let dropped = before_n.saturating_sub(bout.clicks.len());
+                            if dropped > total_vetoed {
+                                total_vetoed = dropped;
+                            }
                         }
                         chunk_events = bout.clicks.into_iter().map(|c| c.event).collect();
                     }
@@ -1830,13 +1843,17 @@ fn cmd_detect(
                             },
                         )
                         .map_err(|e| e.to_string())?;
-                        if !shrimp_veto_intervals.is_empty() {
+                        if !shrimp_veto_intervals.is_empty() || tilt_filter.is_some() {
                             clicks.retain(|c| {
-                                !time_overlaps_veto_intervals(
-                                    c.peak_time_sec,
-                                    &shrimp_veto_intervals,
-                                    0.0005,
-                                )
+                                !((!shrimp_veto_intervals.is_empty()
+                                    && time_overlaps_veto_intervals(
+                                        c.peak_time_sec,
+                                        &shrimp_veto_intervals,
+                                        0.0005,
+                                    ))
+                                    || tilt_filter
+                                        .as_ref()
+                                        .is_some_and(|tf| tf.is_shrimp_cavitation(c.peak_time_sec)))
                             });
                         }
                         let mut cls = classify_clicks_pamguard(&samples, fs, &clicks, preset);
@@ -1848,8 +1865,8 @@ fn cmd_detect(
                             chunk_events.push(DetectionEvent {
                                 start_sec: (cc.click.peak_time_sec - 0.002).max(0.0),
                                 end_sec: cc.click.peak_time_sec + 0.002,
-                                low_freq_hz: lo,
-                                high_freq_hz: hi,
+                                low_freq_hz: cc.click.event.low_freq_hz,
+                                high_freq_hz: cc.click.event.high_freq_hz,
                                 peak_freq_hz: Some(cc.click.peak_freq_hz),
                                 snr_db: cc.click.event.snr_db,
                                 confidence: cc.click.event.confidence.clamp(0.0, 1.0),
@@ -1876,13 +1893,17 @@ fn cmd_detect(
                             },
                         )
                         .map_err(|e| e.to_string())?;
-                        if !shrimp_veto_intervals.is_empty() {
+                        if !shrimp_veto_intervals.is_empty() || tilt_filter.is_some() {
                             clicks.retain(|c| {
-                                !time_overlaps_veto_intervals(
-                                    c.peak_time_sec,
-                                    &shrimp_veto_intervals,
-                                    0.0005,
-                                )
+                                !((!shrimp_veto_intervals.is_empty()
+                                    && time_overlaps_veto_intervals(
+                                        c.peak_time_sec,
+                                        &shrimp_veto_intervals,
+                                        0.0005,
+                                    ))
+                                    || tilt_filter
+                                        .as_ref()
+                                        .is_some_and(|tf| tf.is_shrimp_cavitation(c.peak_time_sec)))
                             });
                         }
                         let cls = classify_clicks_pamguard(
@@ -1945,13 +1966,17 @@ fn cmd_detect(
                             },
                         )
                         .map_err(|e| e.to_string())?;
-                        if !shrimp_veto_intervals.is_empty() {
+                        if !shrimp_veto_intervals.is_empty() || tilt_filter.is_some() {
                             clicks.retain(|c| {
-                                !time_overlaps_veto_intervals(
-                                    c.peak_time_sec,
-                                    &shrimp_veto_intervals,
-                                    0.0005,
-                                )
+                                !((!shrimp_veto_intervals.is_empty()
+                                    && time_overlaps_veto_intervals(
+                                        c.peak_time_sec,
+                                        &shrimp_veto_intervals,
+                                        0.0005,
+                                    ))
+                                    || tilt_filter
+                                        .as_ref()
+                                        .is_some_and(|tf| tf.is_shrimp_cavitation(c.peak_time_sec)))
                             });
                         }
                         let mut cls = classify_clicks_pamguard(
@@ -2001,13 +2026,17 @@ fn cmd_detect(
                             },
                         )
                         .map_err(|e| e.to_string())?;
-                        if !shrimp_veto_intervals.is_empty() {
+                        if !shrimp_veto_intervals.is_empty() || tilt_filter.is_some() {
                             clicks.retain(|c| {
-                                !time_overlaps_veto_intervals(
-                                    c.peak_time_sec,
-                                    &shrimp_veto_intervals,
-                                    0.0005,
-                                )
+                                !((!shrimp_veto_intervals.is_empty()
+                                    && time_overlaps_veto_intervals(
+                                        c.peak_time_sec,
+                                        &shrimp_veto_intervals,
+                                        0.0005,
+                                    ))
+                                    || tilt_filter
+                                        .as_ref()
+                                        .is_some_and(|tf| tf.is_shrimp_cavitation(c.peak_time_sec)))
                             });
                         }
                         let mut cls = classify_clicks_pamguard(

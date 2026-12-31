@@ -913,6 +913,30 @@ pub fn run_spice_batch_detector(
         let high_3db = f_khz.get(hi_idx).copied().unwrap_or(peak_freq_khz);
         let bw3db_khz = [low_3db, high_3db, (high_3db - low_3db).max(0.0)];
 
+        // Measured -10 dB spectral bandwidth for tight spectrogram bounding boxes
+        // (avoids full-passband "cyan barcode" boxes while preserving exact passband physics).
+        let thr_10db = val_mx - 10.0;
+        let mut lo10_idx = pos_mx;
+        while lo10_idx > 0 && msp[lo10_idx] >= thr_10db {
+            lo10_idx -= 1;
+        }
+        let mut hi10_idx = pos_mx;
+        while hi10_idx + 1 < msp.len() && msp[hi10_idx] >= thr_10db {
+            hi10_idx += 1;
+        }
+        let band_lo_hz = lo.max(1.0);
+        let peak_hz = (peak_freq_khz * 1000.0).clamp(band_lo_hz, hi);
+        let mut box_lo_hz =
+            (f_khz.get(lo10_idx).copied().unwrap_or(peak_freq_khz) * 1000.0).clamp(band_lo_hz, hi);
+        let mut box_hi_hz =
+            (f_khz.get(hi10_idx).copied().unwrap_or(peak_freq_khz) * 1000.0).clamp(box_lo_hz, hi);
+        let min_vis_span = 2_000.0_f64.min((hi - band_lo_hz).max(200.0));
+        if box_hi_hz - box_lo_hz < min_vis_span {
+            let half = 0.5 * min_vis_span;
+            box_lo_hz = (peak_hz - half).clamp(band_lo_hz, (hi - min_vis_span).max(band_lo_hz));
+            box_hi_hz = (box_lo_hz + min_vis_span).min(hi);
+        }
+
         // Hilbert analytic envelope duration (`nDur`) & energy ratio (`deltaEnv`)
         let mut env = hilbert_envelope(click);
         let env_min = env.iter().copied().fold(f64::INFINITY, f64::min);
@@ -1021,8 +1045,8 @@ pub fn run_spice_batch_detector(
         let event = DetectionEvent {
             start_sec,
             end_sec,
-            low_freq_hz: lo.max(1.0),
-            high_freq_hz: hi,
+            low_freq_hz: box_lo_hz,
+            high_freq_hz: box_hi_hz,
             peak_freq_hz: Some(peak_freq_khz * 1000.0),
             snr_db,
             confidence: (snr_db / 25.0).clamp(0.0, 1.0),
@@ -1371,7 +1395,10 @@ pub fn run_spice_click_detector(
         // Center the FFT window on the click, not the snippet start.
         let copy_start = (snip.len() - copy_n) / 2;
         padded[..copy_n].copy_from_slice(&snip[copy_start..copy_start + copy_n]);
-        let peak_freq_hz = compute_welch_psd(
+        let band_lo_hz = lo.max(1.0);
+        let fallback_peak = 0.5 * (band_lo_hz + hi);
+        let fallback_half = (0.15 * (hi - band_lo_hz)).max(1_000.0);
+        let (peak_freq_hz, box_lo_hz, box_hi_hz) = compute_welch_psd(
             &padded,
             sample_rate,
             &SpectrogramConfig {
@@ -1386,13 +1413,51 @@ pub fn run_spice_click_detector(
         )
         .ok()
         .and_then(|w| {
-            w.psd_linear
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .map(|(k, _)| w.freqs_hz[k])
+            let mut in_band_best: Option<(usize, f64)> = None;
+            for (k, (&f, &p)) in w.freqs_hz.iter().zip(w.psd_linear.iter()).enumerate() {
+                if f >= band_lo_hz && f <= hi {
+                    match in_band_best {
+                        None => in_band_best = Some((k, p)),
+                        Some((_, bp)) if p > bp => in_band_best = Some((k, p)),
+                        _ => {}
+                    }
+                }
+            }
+            let (pos_mx, val_mx) = in_band_best.or_else(|| {
+                w.psd_linear
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(k, &p)| (k, p))
+            })?;
+            let pk_hz = w.freqs_hz[pos_mx].clamp(band_lo_hz, hi);
+            let thr_10db = val_mx * 0.1;
+            let mut lo10 = pos_mx;
+            while lo10 > 0 && w.psd_linear[lo10] >= thr_10db && w.freqs_hz[lo10] >= band_lo_hz {
+                lo10 -= 1;
+            }
+            let mut hi10 = pos_mx;
+            while hi10 + 1 < w.psd_linear.len()
+                && w.psd_linear[hi10] >= thr_10db
+                && w.freqs_hz[hi10] <= hi
+            {
+                hi10 += 1;
+            }
+            let mut b_lo = w.freqs_hz[lo10].clamp(band_lo_hz, hi);
+            let mut b_hi = w.freqs_hz[hi10].clamp(b_lo, hi);
+            let min_vis_span = 2_000.0_f64.min((hi - band_lo_hz).max(200.0));
+            if b_hi - b_lo < min_vis_span {
+                let half = 0.5 * min_vis_span;
+                b_lo = (pk_hz - half).clamp(band_lo_hz, (hi - min_vis_span).max(band_lo_hz));
+                b_hi = (b_lo + min_vis_span).min(hi);
+            }
+            Some((pk_hz, b_lo, b_hi))
         })
-        .unwrap_or(0.5 * (lo + hi));
+        .unwrap_or((
+            fallback_peak,
+            (fallback_peak - fallback_half).max(band_lo_hz),
+            (fallback_peak + fallback_half).min(hi),
+        ));
 
         let peak_time_sec = idx as f64 / sample_rate;
         let ici_ms = prev_time.map(|pt| (peak_time_sec - pt) * 1000.0);
@@ -1403,8 +1468,8 @@ pub fn run_spice_click_detector(
         let event = DetectionEvent {
             start_sec: (peak_time_sec - half_sec).max(0.0),
             end_sec: (peak_time_sec + half_sec).min(n as f64 / sample_rate),
-            low_freq_hz: lo,
-            high_freq_hz: hi,
+            low_freq_hz: box_lo_hz,
+            high_freq_hz: box_hi_hz,
             peak_freq_hz: Some(peak_freq_hz),
             snr_db,
             confidence: (snr_db / 25.0).clamp(0.0, 1.0),
@@ -1604,5 +1669,85 @@ mod spice_batch_tests {
         )
         .expect("edge Nyquist spice on 2 kHz must not panic");
         assert!(out_edge.clicks.is_empty());
+    }
+
+    #[test]
+    fn spice_batch_and_click_emit_tight_10db_spectral_boxes() {
+        // Narrowband 36 kHz dolphin click train at 96 kHz inside wide 10-47 kHz passband:
+        // both SPICE batch and SPICE click detectors must emit tight measured -10 dB boxes
+        // centered near 36 kHz rather than full 10-47 kHz passband "cyan barcodes".
+        let fs = 96_000.0;
+        let n = (fs * 0.5) as usize;
+        let mut rng: u64 = 0xC1C4_3600;
+        let mut sig: Vec<f64> = (0..n)
+            .map(|_| {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (((rng >> 33) as f64 / u32::MAX as f64) - 0.5) * 0.004
+            })
+            .collect();
+        for k in 0..5usize {
+            let center = ((0.06 + k as f64 * 0.08) * fs).round() as isize;
+            for d in -48isize..=48 {
+                let idx = center + d;
+                if idx >= 0 && (idx as usize) < n {
+                    let dt = d as f64 / fs;
+                    let env = (-0.5 * (dt / 110e-6).powi(2)).exp();
+                    sig[idx as usize] += 0.45 * env * (2.0 * PI * 36_000.0 * dt).cos();
+                }
+            }
+        }
+        let bcfg = SpiceBatchConfig {
+            threshold_mode: SpiceThresholdMode::SnrDb,
+            snr_threshold_db: 10.0,
+            bp_low_hz: 10_000.0,
+            bp_high_hz: 47_000.0,
+            ..SpiceBatchConfig::default()
+        };
+        let bout = run_spice_batch_detector(
+            &sig,
+            fs,
+            &CalibrationMode::Uncalibrated,
+            SampleRepresentation::NormalizedFullScale,
+            &bcfg,
+        )
+        .expect("spice batch narrowband");
+        assert!(bout.clicks.len() >= 4, "expected >= 4 batch clicks");
+        for ck in &bout.clicks {
+            let bw = ck.event.high_freq_hz - ck.event.low_freq_hz;
+            assert!(
+                (2_000.0..18_000.0).contains(&bw),
+                "expected tight -10 dB box span in [2 kHz, 18 kHz), got {:.0} Hz ({:.0}..{:.0} Hz)",
+                bw,
+                ck.event.low_freq_hz,
+                ck.event.high_freq_hz
+            );
+            assert!(
+                ck.event.low_freq_hz <= 36_500.0 && ck.event.high_freq_hz >= 35_500.0,
+                "box should bracket 36 kHz peak, got {:.0}..{:.0} Hz",
+                ck.event.low_freq_hz,
+                ck.event.high_freq_hz
+            );
+        }
+
+        let clicks = run_spice_click_detector(
+            &sig,
+            fs,
+            &SpiceClickConfig {
+                low_freq_hz: 10_000.0,
+                high_freq_hz: 47_000.0,
+                tkeo_mad_multiplier: 6.0,
+                ..SpiceClickConfig::default()
+            },
+        )
+        .expect("spice click narrowband");
+        assert!(clicks.len() >= 4, "expected >= 4 TKEO clicks");
+        for ck in &clicks {
+            let bw = ck.event.high_freq_hz - ck.event.low_freq_hz;
+            assert!(
+                (2_000.0..18_000.0).contains(&bw),
+                "expected tight -10 dB click box span in [2 kHz, 18 kHz), got {:.0} Hz",
+                bw
+            );
+        }
     }
 }

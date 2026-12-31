@@ -542,8 +542,29 @@ def main() -> int:
                 "registration": whistle_reg,
             }
 
+            # Verify Human-UX Gate 1: Zero Submode Bar Overflow at 1366x768 & Glass-Box Visible
+            ux_submode = page.evaluate(
+                """() => {
+                    const strip = document.querySelector('[data-testid="workspace-submode-strip"]');
+                    const gb = strip ? Array.from(strip.querySelectorAll('button')).find(b => b.textContent && b.textContent.trim() === 'Glass-Box') : null;
+                    const sr = strip ? strip.getBoundingClientRect() : null;
+                    const gr = gb ? gb.getBoundingClientRect() : null;
+                    return {
+                        overflowPx: strip ? Math.max(0, Math.round(strip.scrollWidth - strip.clientWidth)) : 999,
+                        glassBoxVisible: Boolean(sr && gr && gr.left >= sr.left - 1 && gr.right <= sr.right + 1),
+                        hasOverlayPill: Boolean(document.querySelector('[data-testid="overlay-mode-pill"]')),
+                        hasAutoGainBtn: Boolean(document.querySelector('[data-testid="waveform-autogain-toggle"]')),
+                        hasHotspotBtns: Boolean(
+                            document.querySelector('[data-testid="map-hotspot-prev"]') &&
+                            document.querySelector('[data-testid="map-hotspot-next"]')
+                        ),
+                    };
+                }"""
+            )
+            report["audit_human_ux_workspace"] = ux_submode
+
             # ==================================================================
-            # 13. Microscope on Crossing Whistle
+            # 13. Microscope on Crossing Whistle + Prev/Next Keyboard Stepping
             # ==================================================================
             page.click('button:has-text("Microscope")')
             page.wait_for_selector('[data-testid="detection-microscope-modal"]', timeout=15000)
@@ -553,6 +574,23 @@ def main() -> int:
             )
             page.wait_for_timeout(300)
             snap(page, "13_microscope_whistle.png")
+            micro_nav_before = (
+                page.locator('[data-testid="microscope-counter"]').inner_text().strip()
+                if page.locator('[data-testid="microscope-counter"]').count() > 0
+                else ""
+            )
+            if micro_nav_before:
+                page.keyboard.press("ArrowRight")
+                page.wait_for_timeout(250)
+            micro_nav_after = (
+                page.locator('[data-testid="microscope-counter"]').inner_text().strip()
+                if page.locator('[data-testid="microscope-counter"]').count() > 0
+                else ""
+            )
+            report["audit_human_ux_microscope_nav"] = {
+                "before": micro_nav_before,
+                "after": micro_nav_after,
+            }
             page.keyboard.press("Escape")
             page.wait_for_selector('[data-testid="detection-microscope-modal"]', state="detached", timeout=5000)
 
@@ -765,13 +803,13 @@ def main() -> int:
             page.wait_for_function(
                 """() => {
                     const btn = Array.from(document.querySelectorAll('button')).find(
-                        b => b.textContent && b.textContent.includes('Offline MHT Trains')
+                        b => b.textContent && b.textContent.includes('MHT Trains')
                     );
                     return btn && !btn.disabled;
                 }""",
                 timeout=20000,
             )
-            page.click('button:has-text("Offline MHT Trains")')
+            page.click('button:has-text("MHT Trains")')
             page.wait_for_selector('[data-testid="clickqa-reclassify-summary"]', timeout=10000)
             page.wait_for_timeout(300)
             snap(page, "21_click_qa_detedit.png")
@@ -818,7 +856,16 @@ def main() -> int:
             snap(page, "24_flowchart_dag.png")
 
             page.click('button[aria-label="Proof & References"]')
-            page.wait_for_timeout(400)
+            page.wait_for_timeout(500)
+            proof_refs_tab_text = page.evaluate(
+                """() => {
+                    const btn = Array.from(document.querySelectorAll('button')).find(
+                        b => b.textContent && b.textContent.includes('References & Credits')
+                    );
+                    return btn ? btn.textContent.trim() : '';
+                }"""
+            )
+            report["audit_human_ux_proof_refs"] = {"tabText": proof_refs_tab_text}
             self_test_btn = page.locator('button:has-text("Run Live")')
             if self_test_btn.count() > 0:
                 self_test_btn.first.click()
@@ -1059,6 +1106,17 @@ def main() -> int:
         hi = report["audit2_hidpi_dpr2"]  # type: ignore[index]
         if not hi.get("doubleClickOpenedMicroscope"):
             failures.append("HiDPI dpr=2 double-click failed to open Microscope")
+        ux_ws = report.get("audit_human_ux_workspace", {})  # type: ignore[assignment]
+        if ux_ws.get("overflowPx", 999) > 2 or not ux_ws.get("glassBoxVisible"):  # type: ignore[union-attr]
+            failures.append(f"Workspace submode strip overflow or Glass-Box hidden at 1366x768: {ux_ws}")
+        if not ux_ws.get("hasOverlayPill") or not ux_ws.get("hasAutoGainBtn") or not ux_ws.get("hasHotspotBtns"):  # type: ignore[union-attr]
+            failures.append(f"Missing Human-UX controls (OverlayPill/AutoGain/Hotspots): {ux_ws}")
+        ux_mn = report.get("audit_human_ux_microscope_nav", {})  # type: ignore[assignment]
+        if not ux_mn.get("before") or ux_mn.get("before") == ux_mn.get("after"):  # type: ignore[union-attr]
+            failures.append(f"Microscope Prev/Next keyboard navigation failed: {ux_mn}")
+        ux_pr = report.get("audit_human_ux_proof_refs", {})  # type: ignore[assignment]
+        if "(79)" not in str(ux_pr.get("tabText", "")):  # type: ignore[union-attr]
+            failures.append(f"Proof Hub References tab did not show (79): {ux_pr}")
         if failures:
             print("STRICT VISUAL TRUTH GATE FAILED:\n  - " + "\n  - ".join(failures))
             return 1

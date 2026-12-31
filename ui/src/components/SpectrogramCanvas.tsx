@@ -18,6 +18,7 @@ import type {
   DetectorHit,
   DspParams,
   GroundTruthEvent,
+  OverlayDisplayMode,
   PitchContourResult,
   ProgressEventPayload,
   SegmentationScanResult,
@@ -65,6 +66,8 @@ interface SpectrogramCanvasProps {
   showMinimap?: boolean;
   showColorbar?: boolean;
   showOverlays?: boolean;
+  overlayMode?: OverlayDisplayMode;
+  overlayOpacity?: number;
   activeProgress?: ProgressEventPayload | null;
   compact?: boolean;
   yAxisUnit?: 'Hz' | 'ms';
@@ -130,6 +133,8 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
   showMinimap = true,
   showColorbar = true,
   showOverlays = true,
+  overlayMode = 'auto',
+  overlayOpacity = 0.85,
   activeProgress = null,
   compact = false,
   yAxisUnit = 'Hz',
@@ -773,13 +778,14 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
       ctx.restore();
     }
 
-    // Draw Vetoed Candidates (dashed slate/amber outlines with veto reason badge)
+    // Draw Vetoed Candidates (dashed slate/amber outlines with collision-free veto reason badge)
     if (vetoedCandidates && vetoedCandidates.length > 0 && yAxisUnit === 'Hz') {
       ctx.save();
       ctx.lineWidth = Math.max(1, dpr);
       ctx.setLineDash([2 * dpr, 3 * dpr]);
       ctx.font = `${Math.round(9 * dpr)}px "JetBrains Mono", monospace`;
       const showVetoLabels = vetoedCandidates.length <= 40;
+      const vetoLabelRects: Array<{ x: number; y: number; w: number; h: number }> = [];
       const bwHalfHz = Math.max(250, (activeFMax - activeFMin) * 0.04);
       for (let i = 0; i < vetoedCandidates.length; i++) {
         const vc = vetoedCandidates[i];
@@ -807,39 +813,110 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
                     : vc.veto_reason === 'loner_click'
                       ? 'Veto:Loner'
                       : 'Veto';
-          ctx.fillStyle = isShrimp ? 'rgba(245, 158, 11, 0.92)' : 'rgba(148, 163, 184, 0.9)';
-          ctx.fillText(shortReason, x + 2 * dpr, Math.max(10 * dpr, yTop - 2 * dpr));
+          const tw = ctx.measureText(shortReason).width + 4 * dpr;
+          const th = 11 * dpr;
+          const lx = Math.max(0, Math.min(w - tw, x));
+          const ly = Math.max(0, yTop - th - 1 * dpr);
+          const collides = vetoLabelRects.some(
+            (r) =>
+              lx < r.x + r.w + 4 * dpr &&
+              lx + tw + 4 * dpr > r.x &&
+              ly < r.y + r.h + 2 * dpr &&
+              ly + th + 2 * dpr > r.y,
+          );
+          if (!collides) {
+            vetoLabelRects.push({ x: lx, y: ly, w: tw, h: th });
+            ctx.fillStyle = isShrimp ? 'rgba(245, 158, 11, 0.92)' : 'rgba(148, 163, 184, 0.9)';
+            ctx.fillText(shortReason, lx + 2 * dpr, ly + th - 2 * dpr);
+          }
         }
       }
       ctx.restore();
     }
 
+    const effectiveOverlayMode: OverlayDisplayMode =
+      !showOverlays || overlayMode === 'hide' ? 'hide' : overlayMode;
+    const isDaylight = document.documentElement.getAttribute('data-theme') === 'daylight';
+    const contrastHalo = isDaylight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(7, 10, 15, 0.88)';
+    const effAlpha = Math.max(0.15, Math.min(1, overlayOpacity));
+
+    if (effectiveOverlayMode === 'hide') {
+      return;
+    }
+
+    // Count visible short-duration clicks to activate density-adaptive tick+peakDot rendering in 'auto' mode
+    let visibleShortClicks = 0;
+    for (let i = 0; i < hits.length; i++) {
+      const hit = hits[i];
+      if (hit.tEnd >= viewStartSec && hit.tStart <= viewEndSec && hit.tEnd - hit.tStart <= 0.05) {
+        visibleShortClicks++;
+      }
+    }
+    for (let i = 0; i < selections.length; i++) {
+      const sel = selections[i];
+      if (
+        sel.endTimeSec >= viewStartSec &&
+        sel.beginTimeSec <= viewEndSec &&
+        sel.endTimeSec - sel.beginTimeSec <= 0.05
+      ) {
+        visibleShortClicks++;
+      }
+    }
+    const useTickMode =
+      effectiveOverlayMode === 'ticks' ||
+      (effectiveOverlayMode === 'auto' && visibleShortClicks > 35);
+    const dimBoxesForContours = effectiveOverlayMode === 'contours';
+
     // Draw detector hits (TP green / FP red when diffStatusByHitId provided, else dashed amber)
     if (hits.length > 0) {
       ctx.save();
+      ctx.globalAlpha = dimBoxesForContours ? 0.25 * effAlpha : effAlpha;
       ctx.lineWidth = Math.max(1.25, 1.25 * dpr);
       for (let i = 0; i < hits.length; i++) {
         const hit = hits[i];
         if (hit.tEnd < viewStartSec || hit.tStart > viewEndSec) continue;
         const diffState = diffStatusByHitId?.[hit.id];
-        ctx.strokeStyle =
-          diffState === 'tp' ? colOk : diffState === 'fp' ? colErr : colWarn;
-        ctx.setLineDash(diffState ? [] : [4 * dpr, 3 * dpr]);
+        const col = diffState === 'tp' ? colOk : diffState === 'fp' ? colErr : colWarn;
         const x = ((hit.tStart - viewStartSec) / spanT) * w;
         const bw = Math.max(2 * dpr, ((hit.tEnd - hit.tStart) / spanT) * w);
         const yTop = freqToYNormFromTop(hit.fHigh) * h;
         const yBot = freqToYNormFromTop(hit.fLow) * h;
         const bh = Math.max(3 * dpr, yBot - yTop);
-        ctx.strokeRect(x, yTop, bw, bh);
+        const isShortClick = hit.tEnd - hit.tStart <= 0.05;
+        if (useTickMode && isShortClick) {
+          const xMid = (((hit.tStart + hit.tEnd) * 0.5 - viewStartSec) / spanT) * w;
+          const pkF = hit.peakFreqHz ?? (hit.fLow + hit.fHigh) * 0.5;
+          const yPk = freqToYNormFromTop(pkF) * h;
+          ctx.setLineDash([]);
+          ctx.strokeStyle = col;
+          ctx.globalAlpha = (dimBoxesForContours ? 0.2 : 0.42) * effAlpha;
+          ctx.lineWidth = 1.25 * dpr;
+          ctx.beginPath();
+          ctx.moveTo(xMid, yTop);
+          ctx.lineTo(xMid, yBot);
+          ctx.stroke();
+          ctx.globalAlpha = (dimBoxesForContours ? 0.35 : 0.92) * effAlpha;
+          ctx.beginPath();
+          ctx.arc(xMid, yPk, 2.8 * dpr, 0, Math.PI * 2);
+          ctx.fillStyle = col;
+          ctx.fill();
+          ctx.strokeStyle = contrastHalo;
+          ctx.lineWidth = 1.1 * dpr;
+          ctx.stroke();
+        } else {
+          ctx.strokeStyle = col;
+          ctx.setLineDash(diffState ? [] : [4 * dpr, 3 * dpr]);
+          ctx.lineWidth = Math.max(1.25, 1.25 * dpr);
+          ctx.strokeRect(x, yTop, bw, bh);
+        }
       }
       ctx.restore();
     }
 
-    // Draw Exact Rust Tracked Whistle/Contour Polylines (emerald/cyan glow)
+    // Draw Exact Rust Tracked Whistle/Contour Polylines (colormap-proof contrast halo + bright core)
     if (contours && contours.length > 0 && yAxisUnit === 'Hz') {
       ctx.save();
       const palette = ['#22d3ee', '#34d399', '#a78bfa', '#f472b6', '#fbbf24'];
-      ctx.lineWidth = 2.2 * dpr;
       ctx.lineJoin = 'round';
       ctx.lineCap = 'round';
       ctx.font = `${Math.round(9.5 * dpr)}px "JetBrains Mono", monospace`;
@@ -847,7 +924,6 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
         const ct = contours[cIdx];
         if (!ct.points_t_f || ct.points_t_f.length < 2) continue;
         const col = palette[cIdx % palette.length];
-        ctx.strokeStyle = col;
         ctx.beginPath();
         let started = false;
         let firstX = 0;
@@ -867,6 +943,11 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
           }
         }
         if (started) {
+          ctx.strokeStyle = contrastHalo;
+          ctx.lineWidth = (dimBoxesForContours ? 4.8 : 4.0) * dpr;
+          ctx.stroke();
+          ctx.strokeStyle = col;
+          ctx.lineWidth = (dimBoxesForContours ? 2.6 : 2.1) * dpr;
           ctx.stroke();
           ctx.fillStyle = colSurface;
           const lbl = ct.train_id != null ? `T${ct.train_id}` : `C${ct.detection_index + 1}`;
@@ -879,53 +960,111 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
       ctx.restore();
     }
 
-    // Draw selections (solid crisp boxes; draw text labels when <= 80 visible so canvas stays ultra-fast)
+    // Draw selections with density-adaptive tick+peakDot mode & collision-free label placement
+    // (always prioritizing selectedRowId first so zero garbled text label walls can form!)
+    const placedLabelRects: Array<{ x: number; y: number; w: number; h: number }> = [];
+    const canPlaceLabel = (lx: number, ly: number, lw: number, lh: number): boolean => {
+      const pad = 2 * dpr;
+      for (let k = 0; k < placedLabelRects.length; k++) {
+        const r = placedLabelRects[k];
+        if (
+          lx < r.x + r.w + pad &&
+          lx + lw + pad > r.x &&
+          ly < r.y + r.h + pad &&
+          ly + lh + pad > r.y
+        ) {
+          return false;
+        }
+      }
+      placedLabelRects.push({ x: lx, y: ly, w: lw, h: lh });
+      return true;
+    };
+
     let visibleCount = 0;
+    const orderedSelIndices: number[] = [];
     for (let i = 0; i < selections.length; i++) {
       if (selections[i].endTimeSec >= viewStartSec && selections[i].beginTimeSec <= viewEndSec) {
         visibleCount++;
+        if (selections[i].id === selectedRowId) {
+          orderedSelIndices.unshift(i);
+        } else {
+          orderedSelIndices.push(i);
+        }
       }
     }
-    const drawLabels = visibleCount <= 80;
+    const drawLabels = !useTickMode && visibleCount <= 48;
     ctx.font = `${Math.round(10 * dpr)}px "JetBrains Mono", monospace`;
 
-    for (let i = 0; i < selections.length; i++) {
-      const sel = selections[i];
-      if (sel.endTimeSec < viewStartSec || sel.beginTimeSec > viewEndSec) continue;
+    for (let oi = 0; oi < orderedSelIndices.length; oi++) {
+      const sel = selections[orderedSelIndices[oi]];
       const x = ((sel.beginTimeSec - viewStartSec) / spanT) * w;
       const bw = Math.max(3 * dpr, ((sel.endTimeSec - sel.beginTimeSec) / spanT) * w);
       const yTop = freqToYNormFromTop(sel.highFreqHz) * h;
       const yBot = freqToYNormFromTop(sel.lowFreqHz) * h;
       const bh = Math.max(4 * dpr, yBot - yTop);
       const isSelected = sel.id === selectedRowId;
+      const isShortClick = sel.endTimeSec - sel.beginTimeSec <= 0.05;
       const stroke =
         sel.status === 'accepted' ? colOk : sel.status === 'rejected' ? colErr : colAccent;
 
-      if (isSelected) {
-        ctx.fillStyle = `${colAccent}33`;
-        ctx.fillRect(x, yTop, bw, bh);
+      ctx.save();
+      if (useTickMode && isShortClick && !isSelected) {
+        const xMid = (((sel.beginTimeSec + sel.endTimeSec) * 0.5 - viewStartSec) / spanT) * w;
+        const pkF = sel.peakFreqHz > 0 ? sel.peakFreqHz : (sel.lowFreqHz + sel.highFreqHz) * 0.5;
+        const yPk = freqToYNormFromTop(pkF) * h;
+        ctx.globalAlpha = (dimBoxesForContours ? 0.2 : 0.48) * effAlpha;
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = 1.4 * dpr;
+        ctx.beginPath();
+        ctx.moveTo(xMid, yTop);
+        ctx.lineTo(xMid, yBot);
+        ctx.stroke();
+        ctx.globalAlpha = (dimBoxesForContours ? 0.35 : 0.94) * effAlpha;
+        ctx.beginPath();
+        ctx.arc(xMid, yPk, 3.0 * dpr, 0, Math.PI * 2);
+        ctx.fillStyle = stroke;
+        ctx.fill();
+        ctx.strokeStyle = contrastHalo;
+        ctx.lineWidth = 1.2 * dpr;
+        ctx.stroke();
+      } else {
+        ctx.globalAlpha = isSelected ? 1.0 : (dimBoxesForContours ? 0.25 : 0.92) * effAlpha;
+        if (isSelected) {
+          ctx.fillStyle = `${colAccent}33`;
+          ctx.fillRect(x, yTop, bw, bh);
+          ctx.strokeStyle = contrastHalo;
+          ctx.lineWidth = 3.6 * dpr;
+          ctx.strokeRect(x, yTop, bw, bh);
+        }
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = (isSelected ? 2 : 1.25) * dpr;
+        ctx.strokeRect(x, yTop, bw, bh);
       }
-      ctx.strokeStyle = stroke;
-      ctx.lineWidth = (isSelected ? 2 : 1.25) * dpr;
-      ctx.strokeRect(x, yTop, bw, bh);
 
       if (drawLabels || isSelected) {
         const lbl = sel.species !== 'Unassigned' ? sel.species : sel.label;
         const tw = ctx.measureText(lbl).width + 6 * dpr;
         const th = 13 * dpr;
-        const ly = Math.max(th, yTop - 2 * dpr);
-        ctx.fillStyle = colSurface;
-        ctx.fillRect(x, ly - th, tw, th);
-        ctx.fillStyle = stroke;
-        ctx.fillText(lbl, x + 3 * dpr, ly - 3 * dpr);
+        const lx = Math.max(0, Math.min(w - tw, x));
+        const lyTop = Math.max(0, yTop - th - 2 * dpr);
+        if (isSelected || canPlaceLabel(lx, lyTop, tw, th)) {
+          if (isSelected) placedLabelRects.push({ x: lx, y: lyTop, w: tw, h: th });
+          ctx.globalAlpha = 0.95;
+          ctx.fillStyle = colSurface;
+          ctx.fillRect(lx, lyTop, tw, th);
+          ctx.strokeStyle = stroke;
+          ctx.lineWidth = 0.8 * dpr;
+          ctx.strokeRect(lx, lyTop, tw, th);
+          ctx.fillStyle = stroke;
+          ctx.fillText(lbl, lx + 3 * dpr, lyTop + th - 3 * dpr);
+        }
       }
+      ctx.restore();
     }
 
-    // Paint live f0 pitch contour polyline (crisp cyan; break stroke across time gaps or octave jumps!)
+    // Paint live f0 pitch contour polyline (contrast halo + crisp cyan; break across gaps/octave jumps!)
     if (pitchContour && pitchContour.times_sec.length > 0 && yAxisUnit === 'Hz') {
       ctx.save();
-      ctx.strokeStyle = '#22d3ee';
-      ctx.lineWidth = 2 * dpr;
       ctx.lineJoin = 'round';
       ctx.lineCap = 'round';
       let inStroke = false;
@@ -954,15 +1093,18 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
         prevT = t;
         prevF0 = f0;
       }
+      ctx.strokeStyle = contrastHalo;
+      ctx.lineWidth = 4.0 * dpr;
+      ctx.stroke();
+      ctx.strokeStyle = '#22d3ee';
+      ctx.lineWidth = 2.0 * dpr;
       ctx.stroke();
       ctx.restore();
     }
 
-    // Paint manual point-click whistle contour trace
+    // Paint manual point-click whistle contour trace (contrast halo + amber stroke)
     if (tracedPoints.length > 0 && yAxisUnit === 'Hz') {
       ctx.save();
-      ctx.strokeStyle = colWarn;
-      ctx.lineWidth = 2.25 * dpr;
       ctx.lineJoin = 'round';
       ctx.lineCap = 'round';
       ctx.beginPath();
@@ -972,6 +1114,11 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
         if (idx === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       });
+      ctx.strokeStyle = contrastHalo;
+      ctx.lineWidth = 4.2 * dpr;
+      ctx.stroke();
+      ctx.strokeStyle = colWarn;
+      ctx.lineWidth = 2.25 * dpr;
       ctx.stroke();
 
       for (let i = 0; i < tracedPoints.length; i++) {
@@ -982,14 +1129,16 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
         ctx.arc(x, y, 3.5 * dpr, 0, Math.PI * 2);
         ctx.fillStyle = colWarn;
         ctx.fill();
-        ctx.strokeStyle = colSurface;
-        ctx.lineWidth = 1.2 * dpr;
+        ctx.strokeStyle = contrastHalo;
+        ctx.lineWidth = 1.4 * dpr;
         ctx.stroke();
       }
       ctx.restore();
     }
   }, [
     showOverlays,
+    overlayMode,
+    overlayOpacity,
     selections,
     hits,
     contours,
@@ -1530,20 +1679,83 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
         ? `${(hz / 1000).toFixed(2)} kHz`
         : `${Math.round(hz)} Hz`;
 
+  const hotspotTimesSec = useMemo(() => {
+    if (totalDurationSec <= 0) return [];
+    const peaks: number[] = [];
+    if (densityHistogram && densityHistogram.length > 0) {
+      const bins = densityHistogram.length;
+      let maxBin = 0;
+      for (let i = 0; i < bins; i++) {
+        if (densityHistogram[i] > maxBin) maxBin = densityHistogram[i];
+      }
+      if (maxBin > 0) {
+        const minSepBins = Math.max(2, Math.floor(bins / 40));
+        const thresh = Math.max(1, maxBin * 0.2);
+        let lastPeak = -minSepBins - 1;
+        for (let i = 0; i < bins; i++) {
+          const v = densityHistogram[i];
+          if (v < thresh) continue;
+          const prev = i > 0 ? densityHistogram[i - 1] : 0;
+          const next = i + 1 < bins ? densityHistogram[i + 1] : 0;
+          if (v >= prev && v >= next && i - lastPeak >= minSepBins) {
+            peaks.push(((i + 0.5) / bins) * totalDurationSec);
+            lastPeak = i;
+          }
+        }
+      }
+    }
+    if (peaks.length === 0 && (hits.length > 0 || selections.length > 0)) {
+      const times =
+        hits.length > 0
+          ? hits.map((h) => (h.tStart + h.tEnd) * 0.5)
+          : selections.map((s) => (s.beginTimeSec + s.endTimeSec) * 0.5);
+      times.sort((a, b) => a - b);
+      const minGap = Math.max(0.25, totalDurationSec / 40);
+      let lastT = -Infinity;
+      for (const t of times) {
+        if (t - lastT >= minGap) {
+          peaks.push(t);
+          lastT = t;
+        }
+      }
+    }
+    return peaks;
+  }, [densityHistogram, hits, selections, totalDurationSec]);
+
+  const jumpHotspot = useCallback(
+    (dir: -1 | 1) => {
+      if (hotspotTimesSec.length === 0 || totalDurationSec <= 0) return;
+      const mid = (viewStartSec + viewEndSec) * 0.5;
+      const eps = Math.max(0.05, (viewEndSec - viewStartSec) * 0.08);
+      let target: number;
+      if (dir > 0) {
+        target = hotspotTimesSec.find((t) => t > mid + eps) ?? hotspotTimesSec[0];
+      } else {
+        const rev = [...hotspotTimesSec].reverse();
+        target = rev.find((t) => t < mid - eps) ?? hotspotTimesSec[hotspotTimesSec.length - 1];
+      }
+      const span = Math.max(0.25, viewEndSec - viewStartSec);
+      const s = Math.max(0, Math.min(totalDurationSec - span, target - span * 0.5));
+      onChangeViewRange(s, Math.min(totalDurationSec, s + span));
+      onSeek(target);
+    },
+    [hotspotTimesSec, totalDurationSec, viewStartSec, viewEndSec, onChangeViewRange, onSeek],
+  );
+
   return (
     <div
       className="flex flex-col w-full h-full min-h-0 select-none bg-[var(--canvas-bg)]"
       onClick={() => ctxMenu && setCtxMenu(null)}
     >
-      {/* Overview Minimap Scrubber with Exact Track Coordinates & Drag Handles */}
+      {/* Overview Minimap Scrubber with Heatstrip & Hotspot Jumpers */}
       {showMinimap && totalDurationSec > 0 && (
-        <div className="h-5 shrink-0 border-b border-[var(--border)] bg-[var(--bg-surface)] flex items-center">
+        <div className="h-6 shrink-0 border-b border-[var(--border)] bg-[var(--bg-surface)] flex items-center gap-1 pr-1.5">
           <div className="w-11 shrink-0 text-center text-[9px] font-mono-num text-[var(--text-muted)]">
             MAP
           </div>
           <div
             ref={minimapTrackRef}
-            className="flex-1 h-2.5 rounded-sm bg-[var(--bg-elevated)] border border-[var(--border)] relative cursor-pointer overflow-hidden"
+            className="flex-1 h-3.5 rounded-sm bg-[var(--bg-elevated)] border border-[var(--border)] relative cursor-pointer overflow-hidden"
             onMouseDown={(e) => {
               const rect = e.currentTarget.getBoundingClientRect();
               const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
@@ -1624,7 +1836,29 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
               style={{ left: `${(playheadSec / totalDurationSec) * 100}%` }}
             />
           </div>
-          <span className="px-2 text-[10px] font-mono-num text-[var(--text-muted)] shrink-0">
+          <div className="flex items-center gap-0.5 shrink-0">
+            <button
+              type="button"
+              data-testid="map-hotspot-prev"
+              disabled={hotspotTimesSec.length === 0}
+              onClick={() => jumpHotspot(-1)}
+              title="Jump to Previous Detection Density Hotspot"
+              className="px-1 py-0 rounded-xs border border-[var(--border)] bg-[var(--bg-elevated)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-35 text-[9.5px] font-mono-num text-[var(--text-secondary)]"
+            >
+              ◀ Hot
+            </button>
+            <button
+              type="button"
+              data-testid="map-hotspot-next"
+              disabled={hotspotTimesSec.length === 0}
+              onClick={() => jumpHotspot(1)}
+              title="Jump to Next Detection Density Hotspot"
+              className="px-1 py-0 rounded-xs border border-[var(--border)] bg-[var(--bg-elevated)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-35 text-[9.5px] font-mono-num text-[var(--text-secondary)]"
+            >
+              Hot ▶
+            </button>
+          </div>
+          <span className="px-1 text-[10px] font-mono-num text-[var(--text-muted)] shrink-0">
             {viewStartSec.toFixed(1)}–{viewEndSec.toFixed(1)}s / {totalDurationSec.toFixed(1)}s
           </span>
         </div>
@@ -1770,11 +2004,11 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
           {/* Pure-GPU Split Curtain Handle & Comparison Labels (0 IPC, 0 texImage2D) */}
           {activeSplitX >= 0 && (
             <>
-              <div className="absolute bottom-2 left-2 px-1.5 py-0.5 rounded-xs bg-[var(--bg-surface)]/90 border border-[var(--border)] text-[9.5px] font-mono-num text-[var(--text-primary)] pointer-events-none">
-                Raw STFT
+              <div className="absolute bottom-2 left-2 px-1.5 py-0.5 rounded-xs bg-[var(--bg-surface)]/92 border border-[var(--border-strong)] text-[9.5px] font-mono-num text-[var(--text-primary)] pointer-events-none shadow-sm">
+                Left: Raw STFT
               </div>
-              <div className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded-xs bg-[var(--bg-surface)]/90 border border-[var(--accent)]/50 text-[9.5px] font-mono-num text-[var(--accent)] pointer-events-none">
-                {altLabel}
+              <div className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded-xs bg-[var(--bg-surface)]/92 border border-[var(--accent)]/60 text-[9.5px] font-mono-num text-[var(--accent)] pointer-events-none shadow-sm">
+                Right: {altLabel}
               </div>
               <div
                 data-testid="split-curtain-handle"
@@ -1939,7 +2173,13 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
               className="text-[7.5px] font-mono-num text-[var(--text-muted)] leading-none mt-0.5 truncate max-w-full"
               title={`Colorbar amplitude unit: ${dbUnitLabel}`}
             >
-              {dbUnitLabel.includes('Pa') ? 'µPa²/Hz' : dbUnitLabel}
+              {dbUnitLabel.includes('Pa')
+                ? 'µPa²/Hz'
+                : dbUnitLabel.includes('cnt')
+                  ? 'dB cnt'
+                  : dbUnitLabel.includes('dBFS')
+                    ? 'dBFS'
+                    : dbUnitLabel}
             </span>
             <button
               type="button"

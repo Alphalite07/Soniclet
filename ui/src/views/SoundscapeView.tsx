@@ -380,7 +380,11 @@ export const SoundscapeView: React.FC<SoundscapeViewProps> = ({
               Empirical Spectral Percentiles (L05, L10, L50, L90, L95)
             </span>
             <span className="font-mono-num text-[var(--text-muted)]">
-              {calibration.enabled ? 'dB re 1 μPa²/Hz' : 'dBFS/Hz'}
+              {calibration.enabled
+                ? 'dB re 1 μPa²/Hz'
+                : summary?.sampleRepr?.startsWith('raw_adc')
+                  ? 'dB re cnt²/Hz'
+                  : 'dBFS/Hz'}
             </span>
           </div>
           <svg

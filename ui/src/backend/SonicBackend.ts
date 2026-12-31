@@ -2007,6 +2007,7 @@ export class SonicBackend {
 
   public async getProvenanceReferences(): Promise<ReferenceItem[] | null> {
     try {
+      await this.init();
       const raw = this.isTauri
         ? await this.invokeTauri<string>('get_provenance_json')
         : this.wasmEngine

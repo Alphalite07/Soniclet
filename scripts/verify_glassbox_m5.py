@@ -296,15 +296,15 @@ def main() -> int:
             page.click('button[aria-label="Click & DetEdit QA"]')
             page.wait_for_function(
                 """() => {
-                    const btn = Array.from(document.querySelectorAll('button')).find(b => b.textContent && b.textContent.includes('Offline MHT Trains'));
+                    const btn = Array.from(document.querySelectorAll('button')).find(b => b.textContent && b.textContent.includes('MHT Trains'));
                     return btn && !btn.disabled;
                 }""",
                 timeout=20000,
             )
-            page.click('button:has-text("Offline MHT Trains")')
+            page.click('button:has-text("MHT Trains")')
             page.wait_for_selector('[data-testid="clickqa-reclassify-summary"]', timeout=10000)
             mht_summary = page.locator('[data-testid="clickqa-reclassify-summary"]').inner_text()
-            page.click('button:has-text("Offline Match/Reject")')
+            page.click('button:has-text("Match/Reject")')
             page.wait_for_function(
                 """() => {
                     const el = document.querySelector('[data-testid="clickqa-reclassify-summary"]');

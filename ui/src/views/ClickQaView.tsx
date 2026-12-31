@@ -453,28 +453,28 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
             type="button"
             disabled={loading}
             onClick={() => void runAnalysis()}
-            className="px-2.5 py-1.5 rounded-sm bg-[var(--accent)] text-[var(--accent-text)] text-[11px] font-semibold flex items-center gap-1 disabled:opacity-50"
+            className="px-2 py-1 rounded-sm bg-[var(--accent)] text-[var(--accent-text)] text-[10.5px] font-semibold flex items-center gap-1 disabled:opacity-50 whitespace-nowrap"
           >
-            {loading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
-            Run Click QA
+            {loading ? <Loader2 className="w-3 h-3 animate-spin" /> : <Play className="w-3 h-3" />}
+            Run QA
           </button>
           <button
             type="button"
             disabled={clicks.length === 0 || reclassBusy || loading}
             onClick={() => void handleOfflineReclassify('mht')}
             title="PAMGuard Offline Adaptive MHT Click Train Detector (re-runs on cached clicks)"
-            className="px-2 py-1.5 rounded-sm bg-[var(--bg-surface)] border border-[var(--border)] hover:border-[var(--accent)] text-[11px] text-[var(--text-primary)] disabled:opacity-40"
+            className="px-2 py-1 rounded-sm bg-[var(--bg-surface)] border border-[var(--border)] hover:border-[var(--accent)] text-[10.5px] text-[var(--text-primary)] disabled:opacity-40 whitespace-nowrap"
           >
-            Offline MHT Trains
+            MHT Trains
           </button>
           <button
             type="button"
             disabled={clicks.length === 0 || reclassBusy || loading}
             onClick={() => void handleOfflineReclassify('matched_template')}
             title="PAMGuard Offline Matched-Template Match/Reject Click Re-Classifier"
-            className="px-2 py-1.5 rounded-sm bg-[var(--bg-surface)] border border-[var(--border)] hover:border-[var(--accent)] text-[11px] text-[var(--text-primary)] disabled:opacity-40"
+            className="px-2 py-1 rounded-sm bg-[var(--bg-surface)] border border-[var(--border)] hover:border-[var(--accent)] text-[10.5px] text-[var(--text-primary)] disabled:opacity-40 whitespace-nowrap"
           >
-            Offline Match/Reject
+            Match/Reject
           </button>
             </>
           )}
@@ -1328,40 +1328,46 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
               </button>
             )}
           </div>
-          <svg viewBox="0 0 360 140" className="w-full h-36 rounded-xs bg-[var(--canvas-bg)] border border-[var(--border)]">
-            {meanSpectrumDb.length > 1 && (
-              <polyline
-                fill="none"
-                stroke="var(--accent)"
-                strokeWidth="2"
-                points={meanSpectrumDb
-                  .map((db, i) => {
-                    const x = 16 + (i / (meanSpectrumDb.length - 1)) * 328;
-                    const y = 122 - ((db - specMin) / Math.max(1, specMax - specMin)) * 108;
-                    return `${x.toFixed(1)},${Math.max(8, Math.min(126, y)).toFixed(1)}`;
-                  })
-                  .join(' ')}
-              />
-            )}
-            {activeClick && activeClick.spectrumDb.length > 1 && (
-              <polyline
-                fill="none"
-                stroke="var(--warn)"
-                strokeWidth="1.5"
-                strokeDasharray="3 2"
-                points={activeClick.spectrumDb
-                  .map((db, i) => {
-                    const x = 16 + (i / (activeClick.spectrumDb.length - 1)) * 328;
-                    const y = 122 - ((db - specMin) / Math.max(1, specMax - specMin)) * 108;
-                    return `${x.toFixed(1)},${Math.max(8, Math.min(126, y)).toFixed(1)}`;
-                  })
-                  .join(' ')}
-              />
-            )}
-            <text x="180" y="136" textAnchor="middle" fill="var(--text-muted)" fontSize="9">
-              Frequency (0 – {nyqKhz.toFixed(1)} kHz)
-            </text>
-          </svg>
+          {clicks.length === 0 ? (
+            <div className="h-36 flex items-center justify-center text-center px-4 text-[11px] text-[var(--text-muted)] bg-[var(--canvas-bg)] border border-[var(--border)] rounded-xs">
+              No clicks detected in this window — try Entire File scope, a different preset, or check file Nyquist ({nyqKhz.toFixed(1)} kHz).
+            </div>
+          ) : (
+            <svg viewBox="0 0 360 140" className="w-full h-36 rounded-xs bg-[var(--canvas-bg)] border border-[var(--border)]">
+              {meanSpectrumDb.length > 1 && (
+                <polyline
+                  fill="none"
+                  stroke="var(--accent)"
+                  strokeWidth="2"
+                  points={meanSpectrumDb
+                    .map((db, i) => {
+                      const x = 16 + (i / (meanSpectrumDb.length - 1)) * 328;
+                      const y = 122 - ((db - specMin) / Math.max(1, specMax - specMin)) * 108;
+                      return `${x.toFixed(1)},${Math.max(8, Math.min(126, y)).toFixed(1)}`;
+                    })
+                    .join(' ')}
+                />
+              )}
+              {activeClick && activeClick.spectrumDb.length > 1 && (
+                <polyline
+                  fill="none"
+                  stroke="var(--warn)"
+                  strokeWidth="1.5"
+                  strokeDasharray="3 2"
+                  points={activeClick.spectrumDb
+                    .map((db, i) => {
+                      const x = 16 + (i / (activeClick.spectrumDb.length - 1)) * 328;
+                      const y = 122 - ((db - specMin) / Math.max(1, specMax - specMin)) * 108;
+                      return `${x.toFixed(1)},${Math.max(8, Math.min(126, y)).toFixed(1)}`;
+                    })
+                    .join(' ')}
+                />
+              )}
+              <text x="180" y="136" textAnchor="middle" fill="var(--text-muted)" fontSize="9">
+                Frequency (0 – {nyqKhz.toFixed(1)} kHz)
+              </text>
+            </svg>
+          )}
         </div>
 
         {/* 3. Individual Click Waveform (MSN) */}
@@ -1374,23 +1380,29 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
               {activeClick ? `${activeClick.speciesClass} · ${activeClick.peakFreqKhz} kHz` : '—'}
             </span>
           </div>
-          <svg viewBox="0 0 360 140" className="w-full h-36 rounded-xs bg-[var(--canvas-bg)] border border-[var(--border)]">
-            <line x1="10" y1="70" x2="350" y2="70" stroke="var(--border)" />
-            {activeClick && activeClick.waveform.length > 1 && (
-              <polyline
-                fill="none"
-                stroke="var(--accent)"
-                strokeWidth="1.8"
-                points={activeClick.waveform
-                  .map((v, i) => {
-                    const x = 10 + (i / (activeClick.waveform.length - 1)) * 340;
-                    const y = 70 - v * 54;
-                    return `${x.toFixed(1)},${y.toFixed(1)}`;
-                  })
-                  .join(' ')}
-              />
-            )}
-          </svg>
+          {!activeClick ? (
+            <div className="h-36 flex items-center justify-center text-center px-4 text-[11px] text-[var(--text-muted)] bg-[var(--canvas-bg)] border border-[var(--border)] rounded-xs">
+              Select a detected click to inspect its aligned time-series waveform (MSN).
+            </div>
+          ) : (
+            <svg viewBox="0 0 360 140" className="w-full h-36 rounded-xs bg-[var(--canvas-bg)] border border-[var(--border)]">
+              <line x1="10" y1="70" x2="350" y2="70" stroke="var(--border)" />
+              {activeClick.waveform.length > 1 && (
+                <polyline
+                  fill="none"
+                  stroke="var(--accent)"
+                  strokeWidth="1.8"
+                  points={activeClick.waveform
+                    .map((v, i) => {
+                      const x = 10 + (i / (activeClick.waveform.length - 1)) * 340;
+                      const y = 70 - v * 54;
+                      return `${x.toFixed(1)},${y.toFixed(1)}`;
+                    })
+                    .join(' ')}
+                />
+              )}
+            </svg>
+          )}
         </div>
 
         {/* 4. ICI Histogram */}
@@ -1403,21 +1415,27 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
               Median {iciStats.median.toFixed(1)} ms
             </span>
           </div>
-          <svg viewBox="0 0 360 140" className="w-full h-36 rounded-xs bg-[var(--canvas-bg)] border border-[var(--border)]">
-            {iciStats.counts.map((cnt, i) => {
-              const barW = 28;
-              const x = 18 + i * 36;
-              const h = (cnt / maxIciCnt) * 102;
-              return (
-                <g key={i}>
-                  <rect x={x} y={120 - h} width={barW} height={h} rx={2} fill="var(--accent)" fillOpacity={0.85} />
-                  <text x={x + barW / 2} y={133} textAnchor="middle" fill="var(--text-muted)" fontSize="8">
-                    ≤{iciStats.bins[i]}
-                  </text>
-                </g>
-              );
-            })}
-          </svg>
+          {clicks.length < 2 ? (
+            <div className="h-36 flex items-center justify-center text-center px-4 text-[11px] text-[var(--text-muted)] bg-[var(--canvas-bg)] border border-[var(--border)] rounded-xs">
+              At least 2 detected clicks are needed to compute the Inter-Click Interval distribution.
+            </div>
+          ) : (
+            <svg viewBox="0 0 360 140" className="w-full h-36 rounded-xs bg-[var(--canvas-bg)] border border-[var(--border)]">
+              {iciStats.counts.map((cnt, i) => {
+                const barW = 28;
+                const x = 18 + i * 36;
+                const h = (cnt / maxIciCnt) * 102;
+                return (
+                  <g key={i}>
+                    <rect x={x} y={120 - h} width={barW} height={h} rx={2} fill="var(--accent)" fillOpacity={0.85} />
+                    <text x={x + barW / 2} y={133} textAnchor="middle" fill="var(--text-muted)" fontSize="8">
+                      ≤{iciStats.bins[i]}
+                    </text>
+                  </g>
+                );
+              })}
+            </svg>
+          )}
         </div>
       </div>
 

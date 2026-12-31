@@ -75,6 +75,6 @@ pub use types::DetectionEvent;
 pub use vad::{run_vad_segmenter, VadConfig};
 pub use veto::{
     compute_reef_snap_ecology, detect_and_mask_impulses, reef_ecology_to_csv,
-    time_overlaps_veto_intervals, ReefSnapEcology, VetoConfig, VetoResult,
+    time_overlaps_veto_intervals, CavitationTiltFilter, ReefSnapEcology, VetoConfig, VetoResult,
 };
 pub use xcorr::{run_template_match, TemplateMatchConfig};

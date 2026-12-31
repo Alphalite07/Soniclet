@@ -30,6 +30,8 @@ export type SubModeId =
 
 export type WorkspaceTool = 'select' | 'pan' | 'zoom' | 'trace';
 
+export type OverlayDisplayMode = 'auto' | 'boxes' | 'ticks' | 'contours' | 'hide';
+
 export interface PcenParams {
   timeConstantSec: number;
   gain: number;

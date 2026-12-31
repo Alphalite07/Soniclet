@@ -3,6 +3,7 @@ import {
   Activity,
   AudioWaveform,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -12,6 +13,7 @@ import {
   EyeOff,
   FolderOpen,
   Hand,
+  Info,
   Loader2,
   Maximize2,
   MousePointer2,
@@ -47,6 +49,7 @@ import type {
   DetectorTelemetryBundle,
   DspParams,
   GroundTruthEvent,
+  OverlayDisplayMode,
   PcenParams,
   PitchContourResult,
   ProgressEventPayload,
@@ -204,14 +207,67 @@ const SharedOverviewMinimap: React.FC<SharedOverviewMinimapProps> = ({
 
   if (totalDurationSec <= 0) return null;
 
+  const hotspotTimesSec: number[] = [];
+  if (densityHistogram && densityHistogram.length > 0) {
+    const bins = densityHistogram.length;
+    let maxBin = 0;
+    for (let i = 0; i < bins; i++) {
+      if (densityHistogram[i] > maxBin) maxBin = densityHistogram[i];
+    }
+    if (maxBin > 0) {
+      const minSepBins = Math.max(2, Math.floor(bins / 40));
+      const thresh = Math.max(1, maxBin * 0.2);
+      let lastPeak = -minSepBins - 1;
+      for (let i = 0; i < bins; i++) {
+        const v = densityHistogram[i];
+        if (v < thresh) continue;
+        const prev = i > 0 ? densityHistogram[i - 1] : 0;
+        const next = i + 1 < bins ? densityHistogram[i + 1] : 0;
+        if (v >= prev && v >= next && i - lastPeak >= minSepBins) {
+          hotspotTimesSec.push(((i + 0.5) / bins) * totalDurationSec);
+          lastPeak = i;
+        }
+      }
+    }
+  }
+  if (hotspotTimesSec.length === 0 && (hits.length > 0 || selections.length > 0)) {
+    const times =
+      hits.length > 0
+        ? hits.map((h) => (h.tStart + h.tEnd) * 0.5)
+        : selections.map((s) => (s.beginTimeSec + s.endTimeSec) * 0.5);
+    times.sort((a, b) => a - b);
+    const minGap = Math.max(0.25, totalDurationSec / 40);
+    let lastT = -Infinity;
+    for (const t of times) {
+      if (t - lastT >= minGap) {
+        hotspotTimesSec.push(t);
+        lastT = t;
+      }
+    }
+  }
+
+  const jumpHotspot = (dir: -1 | 1) => {
+    if (hotspotTimesSec.length === 0) return;
+    const mid = (viewStartSec + viewEndSec) * 0.5;
+    const eps = Math.max(0.05, (viewEndSec - viewStartSec) * 0.08);
+    const target =
+      dir > 0
+        ? hotspotTimesSec.find((t) => t > mid + eps) ?? hotspotTimesSec[0]
+        : [...hotspotTimesSec].reverse().find((t) => t < mid - eps) ??
+          hotspotTimesSec[hotspotTimesSec.length - 1];
+    const span = Math.max(0.25, viewEndSec - viewStartSec);
+    const s = Math.max(0, Math.min(totalDurationSec - span, target - span * 0.5));
+    onChangeViewRange(s, Math.min(totalDurationSec, s + span));
+  };
+
   return (
-    <div className="h-5 shrink-0 border-b border-[var(--border)] bg-[var(--bg-surface)] flex items-center select-none">
+    <div className="h-6 shrink-0 border-b border-[var(--border)] bg-[var(--bg-surface)] flex items-center gap-1 pr-1.5 select-none">
       <div className="w-11 shrink-0 text-center text-[9px] font-mono-num text-[var(--text-muted)]">
         MAP
       </div>
       <div
         ref={trackRef}
-        className="flex-1 h-2.5 rounded-sm bg-[var(--bg-elevated)] border border-[var(--border)] relative cursor-pointer overflow-hidden"
+        className="flex-1 h-3.5 rounded-sm bg-[var(--bg-elevated)] border border-[var(--border)] relative cursor-pointer overflow-hidden"
         onMouseDown={(e) => {
           const rect = e.currentTarget.getBoundingClientRect();
           const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
@@ -286,7 +342,29 @@ const SharedOverviewMinimap: React.FC<SharedOverviewMinimapProps> = ({
           style={{ left: `${(playheadSec / totalDurationSec) * 100}%` }}
         />
       </div>
-      <span className="px-2 text-[10px] font-mono-num text-[var(--text-muted)] shrink-0">
+      <div className="flex items-center gap-0.5 shrink-0">
+        <button
+          type="button"
+          data-testid="map-hotspot-prev"
+          disabled={hotspotTimesSec.length === 0}
+          onClick={() => jumpHotspot(-1)}
+          title="Jump to Previous Detection Density Hotspot"
+          className="px-1 py-0 rounded-xs border border-[var(--border)] bg-[var(--bg-elevated)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-35 text-[9.5px] font-mono-num text-[var(--text-secondary)]"
+        >
+          ◀ Hot
+        </button>
+        <button
+          type="button"
+          data-testid="map-hotspot-next"
+          disabled={hotspotTimesSec.length === 0}
+          onClick={() => jumpHotspot(1)}
+          title="Jump to Next Detection Density Hotspot"
+          className="px-1 py-0 rounded-xs border border-[var(--border)] bg-[var(--bg-elevated)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-35 text-[9.5px] font-mono-num text-[var(--text-secondary)]"
+        >
+          Hot ▶
+        </button>
+      </div>
+      <span className="px-1 text-[10px] font-mono-num text-[var(--text-muted)] shrink-0">
         {viewStartSec.toFixed(1)}–{viewEndSec.toFixed(1)}s / {totalDurationSec.toFixed(1)}s
       </span>
     </div>
@@ -367,23 +445,29 @@ interface WorkspaceViewProps {
   onInspectDetection?: (target: MicroscopeTarget) => void;
   onLoadSyntheticScene?: (sceneId: string, snrDb: number) => Promise<void>;
   onClearGroundTruth?: () => void;
+  lastDiagnosticNote?: string | null;
+  onClearDiagnosticNote?: () => void;
+  onIsolateMhtTrains?: () => Promise<void>;
 }
 
-const SUBMODES: { id: SubModeId; label: string }[] = [
+const PRIMARY_SUBMODES: { id: SubModeId; label: string }[] = [
   { id: 'studio', label: 'Spectrogram' },
+  { id: 'glassbox', label: 'Glass-Box' },
   { id: 'ltsa', label: 'LTSA' },
-  { id: 'multiline', label: 'Multi-Line' },
   { id: 'mel', label: 'Mel' },
   { id: 'pcen', label: 'PCEN' },
   { id: 'wavelet', label: 'Wavelet' },
-  { id: 'cepstrogram', label: 'Cepstrogram' },
   { id: 'surface3d', label: '3D Surface' },
-  { id: 'waveform', label: 'Waveform' },
   { id: 'welch', label: 'Welch PSD' },
   { id: 'triton', label: 'Triton 4-Panel' },
-  { id: 'raven', label: 'Raven Pro' },
   { id: 'compare', label: 'Compare A | B' },
-  { id: 'glassbox', label: 'Glass-Box' },
+];
+
+const MORE_SUBMODES: { id: SubModeId; label: string }[] = [
+  { id: 'multiline', label: 'Multi-Line' },
+  { id: 'cepstrogram', label: 'Cepstrogram' },
+  { id: 'waveform', label: 'Waveform' },
+  { id: 'raven', label: 'Raven Pro' },
 ];
 
 const DETECTOR_OPTIONS: {
@@ -393,15 +477,16 @@ const DETECTOR_OPTIONS: {
   defHighHz: number;
   defSnr: number;
   minNyqHz?: number;
+  minChannels?: number;
 }[] = [
   { id: 'bled', label: 'BLED Energy', defLowHz: 200, defHighHz: 4000, defSnr: 6 },
-  { id: 'spice', label: 'SPICE Clicks', defLowHz: 10000, defHighHz: 90000, defSnr: 8 },
-  { id: 'click_classifier', label: 'PAMGuard Click (Delphinid)', defLowHz: 10000, defHighHz: 90000, defSnr: 8 },
+  { id: 'spice', label: 'SPICE Clicks', defLowHz: 10000, defHighHz: 90000, defSnr: 8, minNyqHz: 10000 },
+  { id: 'click_classifier', label: 'PAMGuard Click (Delphinid)', defLowHz: 10000, defHighHz: 90000, defSnr: 8, minNyqHz: 10000 },
   { id: 'beaked', label: 'Beaked Whale Sweep', defLowHz: 20000, defHighHz: 60000, defSnr: 6, minNyqHz: 25000 },
   { id: 'nbhf', label: 'NBHF Porpoise / Kogia', defLowHz: 100000, defHighHz: 160000, defSnr: 6, minNyqHz: 110000 },
-  { id: 'click_template', label: 'Matched-Template Click', defLowHz: 10000, defHighHz: 90000, defSnr: 7 },
-  { id: 'cti', label: 'PAMGuard Click Train (CTI)', defLowHz: 10000, defHighHz: 90000, defSnr: 8 },
-  { id: 'chinese_whispers', label: 'Chinese Whispers Cluster', defLowHz: 10000, defHighHz: 90000, defSnr: 8 },
+  { id: 'click_template', label: 'Matched-Template Click', defLowHz: 10000, defHighHz: 90000, defSnr: 7, minNyqHz: 10000 },
+  { id: 'cti', label: 'PAMGuard Click Train (CTI)', defLowHz: 10000, defHighHz: 90000, defSnr: 8, minNyqHz: 10000 },
+  { id: 'chinese_whispers', label: 'Chinese Whispers Cluster', defLowHz: 10000, defHighHz: 90000, defSnr: 8, minNyqHz: 10000 },
   { id: 'whistle', label: 'Whistle & Moan', defLowHz: 1500, defHighHz: 20000, defSnr: 6 },
   { id: 'rocca', label: 'ROCCA 50-Feature RF', defLowHz: 1500, defHighHz: 20000, defSnr: 6 },
   { id: 'gpl', label: 'PAMGuard GPL Whale', defLowHz: 15, defHighHz: 400, defSnr: 5 },
@@ -414,8 +499,8 @@ const DETECTOR_OPTIONS: {
   { id: 'xcorr', label: 'Spectrogram XCorr (Auto)', defLowHz: 100, defHighHz: 8000, defSnr: 9 },
   { id: 'xcorr_blue_bcall', label: 'XCorr Blue Whale B-Call', defLowHz: 35, defHighHz: 55, defSnr: 8 },
   { id: 'xcorr_fish', label: 'XCorr Fish Pulse', defLowHz: 100, defHighHz: 450, defSnr: 8 },
-  { id: 'bearing', label: 'Stereo TDOA Bearing', defLowHz: 50, defHighHz: 4000, defSnr: 6 },
-  { id: 'beamformer', label: '2D Localizer / Beamformer', defLowHz: 50, defHighHz: 4000, defSnr: 6 },
+  { id: 'bearing', label: 'Stereo TDOA Bearing', defLowHz: 50, defHighHz: 4000, defSnr: 6, minChannels: 2 },
+  { id: 'beamformer', label: '2D Localizer / Beamformer', defLowHz: 50, defHighHz: 4000, defSnr: 6, minChannels: 2 },
   { id: 'reef_snap', label: 'Reef Snap Ecology', defLowHz: 2000, defHighHz: 20000, defSnr: 6 },
   { id: 'vad', label: 'VAD Segmenter', defLowHz: 50, defHighHz: 12000, defSnr: 6 },
   { id: 'nonlinear_nlp', label: 'Non-Linear Vocalizations (NLP)', defLowHz: 200, defHighHz: 12000, defSnr: 6 },
@@ -480,6 +565,9 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   onInspectDetection,
   onLoadSyntheticScene,
   onClearGroundTruth,
+  lastDiagnosticNote = null,
+  onClearDiagnosticNote,
+  onIsolateMhtTrains,
 }) => {
   const [detectorMethod, setDetectorMethod] = useState('bled');
   const [detectorSnrDb, setDetectorSnrDb] = useState(6.0);
@@ -494,6 +582,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   );
   const [sanityDismissed, setSanityDismissed] = useState(false);
   const [multiLineRows, setMultiLineRows] = useState(3);
+  const [overlayMode, setOverlayMode] = useState<OverlayDisplayMode>('auto');
+  const [moreSubmodeOpen, setMoreSubmodeOpen] = useState(false);
   const nyqHz = Math.max(50, (summary?.sampleRateHz ?? 48000) * 0.5);
   const totalDur = summary?.durationSec ?? 0;
 
@@ -531,8 +621,15 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   compareTileBRef.current = compareTileB;
   const compareParamsKeyRef = useRef<string | null>(null);
 
+  const isRawAdc = Boolean(summary?.sampleRepr?.startsWith('raw_adc'));
   const dbUnitLabel =
-    submode === 'cepstrogram' ? 'dB' : calibration.enabled ? 'dB re 1 µPa²/Hz' : 'dBFS';
+    submode === 'cepstrogram'
+      ? 'dB'
+      : calibration.enabled
+        ? 'dB re 1 µPa²/Hz'
+        : isRawAdc
+          ? 'dB re cnt²/Hz'
+          : 'dBFS/Hz';
 
   // Auto-range Wavelet / Cepstrogram once when switching in if >90% of tile pixels clip against STFT min/max dB
   const autoFittedSubmodeKeyRef = useRef<string | null>(null);
@@ -882,6 +979,10 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
   const activeDetOpt = DETECTOR_OPTIONS.find((d) => d.id === detectorMethod);
   const nyqWarning = Boolean(activeDetOpt?.minNyqHz && nyqHz < activeDetOpt.minNyqHz);
+  const monoWarning = Boolean(
+    activeDetOpt?.minChannels && (summary?.channels ?? 1) < activeDetOpt.minChannels,
+  );
+  const activeMoreSubmode = MORE_SUBMODES.find((m) => m.id === submode);
 
   const title = summary?.name ?? 'Untitled Recording';
 
@@ -931,6 +1032,10 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         ...baseOpts,
         paramsJson: JSON.stringify(nextAdv),
       });
+    } else if (actionParam === 'isolate_mht_trains') {
+      if (onIsolateMhtTrains) {
+        void onIsolateMhtTrains();
+      }
     }
   };
 
@@ -1108,23 +1213,75 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
   return (
     <div className="flex flex-col w-full h-full min-h-0 overflow-hidden bg-[var(--bg-app)]">
-      {/* Row 1: Sub-mode Tabs + Zoom/Pan + Analyst Stepping ([ / ]) + Overlay Eye (H) */}
-      <div className="min-h-[34px] shrink-0 px-2.5 py-1 border-b border-[var(--border)] bg-[var(--bg-surface)] flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1 overflow-x-auto min-w-0">
-          {SUBMODES.map((m) => (
+      {/* Row 1: Sub-mode Tabs (0 overflow at 1280/1366px, Glass-Box #2 + More dropdown) + Zoom/Pan + [ / ] */}
+      <div
+        className="min-h-[34px] shrink-0 px-2.5 py-1 border-b border-[var(--border)] bg-[var(--bg-surface)] flex items-center justify-between gap-2 relative"
+        onClick={() => moreSubmodeOpen && setMoreSubmodeOpen(false)}
+      >
+        <div className="flex items-center gap-1 min-w-0">
+          <div
+            data-testid="workspace-submode-strip"
+            className="flex items-center gap-0.5 overflow-x-auto min-w-0"
+          >
+            {PRIMARY_SUBMODES.map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => {
+                  onChangeSubmode(m.id);
+                  setMoreSubmodeOpen(false);
+                }}
+                className={`px-2 py-0.5 rounded-sm text-[11px] font-medium whitespace-nowrap transition-colors ${
+                  submode === m.id
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent)]/40'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] border border-transparent'
+                }`}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="relative shrink-0" onClick={(e) => e.stopPropagation()}>
             <button
-              key={m.id}
               type="button"
-              onClick={() => onChangeSubmode(m.id)}
-              className={`px-2 py-0.5 rounded-sm text-[11px] font-medium whitespace-nowrap transition-colors ${
-                submode === m.id
-                  ? 'bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent)]/40'
-                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] border border-transparent'
+              data-testid="submode-more-btn"
+              onClick={() => setMoreSubmodeOpen((v) => !v)}
+              className={`px-2 py-0.5 rounded-sm text-[11px] font-medium whitespace-nowrap flex items-center gap-1 border transition-colors ${
+                activeMoreSubmode
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent)]/40'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] border-[var(--border)]/60'
               }`}
+              title="Additional views: Multi-Line, Cepstrogram, Waveform, Raven Pro"
             >
-              {m.label}
+              <span>{activeMoreSubmode ? activeMoreSubmode.label : 'More'}</span>
+              <ChevronDown className="w-3 h-3" />
             </button>
-          ))}
+            {moreSubmodeOpen && (
+              <div
+                data-testid="submode-more-menu"
+                className="absolute left-0 top-full mt-1 z-40 min-w-[140px] rounded-sm bg-[var(--bg-elevated)] border border-[var(--border-strong)] shadow-xl py-1 flex flex-col"
+              >
+                {MORE_SUBMODES.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => {
+                      onChangeSubmode(m.id);
+                      setMoreSubmodeOpen(false);
+                    }}
+                    className={`px-2.5 py-1.5 text-left text-[11px] whitespace-nowrap transition-colors ${
+                      submode === m.id
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
@@ -1195,7 +1352,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           </div>
 
           {/* High-Speed Analyst Detection Stepping ([ / ]) */}
-          <div className="flex items-center gap-0.5 border-r border-[var(--border)] pr-1.5">
+          <div className="flex items-center gap-0.5">
             <button
               type="button"
               disabled={selections.length === 0}
@@ -1219,76 +1376,10 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               <SkipForward className="w-3 h-3" />
             </button>
           </div>
-
-          {/* Show/Hide Detection Overlays Toggle (H) */}
-          <button
-            type="button"
-            onClick={onToggleShowOverlays}
-            className={`p-1 rounded-sm border transition-colors ${
-              showOverlays
-                ? 'border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--accent)] hover:border-[var(--accent)]'
-                : 'border-[var(--warn)] bg-[var(--warn-soft)] text-[var(--warn)]'
-            }`}
-            title={showOverlays ? 'Hide Detection Overlays (H)' : 'Show Detection Overlays (H)'}
-            aria-label={showOverlays ? 'Hide Detection Overlays' : 'Show Detection Overlays'}
-          >
-            {showOverlays ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-          </button>
-
-          {/* Wave 3: Live f0 / HNR Pitch Contour Toggle */}
-          <button
-            type="button"
-            onClick={() => setPitchEnabled((v) => !v)}
-            className={`px-1.5 py-0.5 rounded-sm border text-[10.5px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap ${
-              pitchEnabled
-                ? 'border-[#22d3ee]/60 bg-[#22d3ee]/15 text-[#22d3ee]'
-                : 'border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--accent)]'
-            }`}
-            title="Toggle live f₀ pitch contour & HNR overlay on spectrogram"
-          >
-            {pitchBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <Activity className="w-3 h-3" />}
-            f₀ / HNR
-          </button>
-
-          {/* 4-Tool Mode Switcher Pill: Select (S) | Pan (P) | Zoom (Z) | Trace (C) */}
-          <div
-            className="inline-flex items-center p-0.5 rounded-sm bg-[var(--bg-app)] border border-[var(--border)] text-[10.5px]"
-            role="group"
-            aria-label="Workspace Tool Mode"
-          >
-            {(
-              [
-                ['select', 'Select', 'Select Box Tool (S)', MousePointer2],
-                ['pan', 'Pan', '120 FPS Pan Time & Freq Tool (P)', Hand],
-                ['zoom', 'Zoom', '2D Time & Freq Zoom Box Tool (Z)', ScanSearch],
-                ['trace', 'Trace', 'Manual Point-Click Whistle Contour Tracer (C)', PenTool],
-              ] as const
-            ).map(([id, label, tip, Icon]) => {
-              const active = activeTool === id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => onChangeTool(id === 'trace' && active ? 'select' : id)}
-                  title={tip}
-                  className={`px-1.5 py-0.5 rounded-xs font-medium flex items-center gap-1 whitespace-nowrap transition-colors ${
-                    active
-                      ? id === 'trace'
-                        ? 'bg-[var(--warn-soft)] text-[var(--warn)] font-semibold'
-                        : 'bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
-                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  <Icon className="w-3 h-3" />
-                  <span>{label}</span>
-                </button>
-              );
-            })}
-          </div>
         </div>
       </div>
 
-      {/* Ergonomics Bar: Quick Frequency Band Chips + Auto-dB (A) + Go To Time (Ctrl+G) + Mask Badge */}
+      {/* Ergonomics Bar: Quick Band Chips + Overlay Display Mode + f0/HNR + 4-Tool Switcher + Auto-dB + Go To */}
       <div className="min-h-[30px] shrink-0 px-2.5 py-0.5 border-b border-[var(--border)] bg-[var(--bg-app)] flex flex-wrap items-center justify-between gap-1.5 text-[10.5px]">
         <div className="flex flex-wrap items-center gap-1 min-w-0">
           <span className="text-[10px] font-mono-num uppercase text-[var(--text-muted)] mr-0.5">
@@ -1341,7 +1432,117 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           )}
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          {/* Overlay Mode Pill (Auto | Boxes | Ticks | Contours | Hide) */}
+          <div
+            className="inline-flex items-center p-0.5 rounded-sm bg-[var(--bg-surface)] border border-[var(--border)] text-[10px]"
+            role="group"
+            aria-label="Overlay Display Mode"
+            data-testid="overlay-mode-pill"
+          >
+            {(
+              [
+                ['auto', 'Auto', 'Auto: boxes normally, sleek tick+peak dots when >35 clicks visible'],
+                ['boxes', 'Boxes', 'Show full bounding boxes'],
+                ['ticks', 'Ticks', 'Show sleek vertical ticks + peak frequency dots'],
+                ['contours', 'Contours', 'Emphasize tracked whistle/f0 contours & dim boxes'],
+                ['hide', 'Hide', 'Hide detection overlays'],
+              ] as const
+            ).map(([id, label, tip]) => {
+              const active = (showOverlays ? overlayMode : 'hide') === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => {
+                    if (id === 'hide') {
+                      if (showOverlays) onToggleShowOverlays();
+                      setOverlayMode('hide');
+                    } else {
+                      if (!showOverlays) onToggleShowOverlays();
+                      setOverlayMode(id);
+                    }
+                  }}
+                  title={tip}
+                  className={`px-1.5 py-0 rounded-xs font-medium whitespace-nowrap transition-colors ${
+                    active
+                      ? id === 'hide'
+                        ? 'bg-[var(--warn-soft)] text-[var(--warn)] font-semibold'
+                        : 'bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            onClick={onToggleShowOverlays}
+            className={`p-0.5 rounded-xs border transition-colors ${
+              showOverlays
+                ? 'border-[var(--border)] bg-[var(--bg-surface)] text-[var(--accent)] hover:border-[var(--accent)]'
+                : 'border-[var(--warn)] bg-[var(--warn-soft)] text-[var(--warn)]'
+            }`}
+            title={showOverlays ? 'Hide Detection Overlays (H)' : 'Show Detection Overlays (H)'}
+            aria-label={showOverlays ? 'Hide Detection Overlays' : 'Show Detection Overlays'}
+          >
+            {showOverlays ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+          </button>
+
+          {/* Live f0 / HNR Pitch Contour Toggle */}
+          <button
+            type="button"
+            onClick={() => setPitchEnabled((v) => !v)}
+            className={`px-1.5 py-0.5 rounded-xs border text-[10px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap ${
+              pitchEnabled
+                ? 'border-[#22d3ee]/60 bg-[#22d3ee]/15 text-[#22d3ee]'
+                : 'border-[var(--border)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--accent)]'
+            }`}
+            title="Toggle live f₀ pitch contour & HNR overlay on spectrogram"
+          >
+            {pitchBusy ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : <Activity className="w-2.5 h-2.5" />}
+            f₀ / HNR
+          </button>
+
+          {/* 4-Tool Mode Switcher Pill: Select (S) | Pan (P) | Zoom (Z) | Trace (C) */}
+          <div
+            className="inline-flex items-center p-0.5 rounded-sm bg-[var(--bg-surface)] border border-[var(--border)] text-[10px]"
+            role="group"
+            aria-label="Workspace Tool Mode"
+          >
+            {(
+              [
+                ['select', 'Select', 'Select Box Tool (S)', MousePointer2],
+                ['pan', 'Pan', '120 FPS Pan Time & Freq Tool (P)', Hand],
+                ['zoom', 'Zoom', '2D Time & Freq Zoom Box Tool (Z)', ScanSearch],
+                ['trace', 'Trace', 'Manual Point-Click Whistle Contour Tracer (C)', PenTool],
+              ] as const
+            ).map(([id, label, tip, Icon]) => {
+              const active = activeTool === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => onChangeTool(id === 'trace' && active ? 'select' : id)}
+                  title={tip}
+                  className={`px-1.5 py-0 rounded-xs font-medium flex items-center gap-1 whitespace-nowrap transition-colors ${
+                    active
+                      ? id === 'trace'
+                        ? 'bg-[var(--warn-soft)] text-[var(--warn)] font-semibold'
+                        : 'bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <Icon className="w-2.5 h-2.5" />
+                  <span>{label}</span>
+                </button>
+              );
+            })}
+          </div>
+
           <button
             type="button"
             onClick={onAutoDb}
@@ -1632,6 +1833,53 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         />
       )}
 
+      {/* Proactive Nyquist / Mono-Channel Advisor Banner with 1-Click Switch */}
+      {(nyqWarning || monoWarning) && (
+        <div
+          data-testid="detector-compatibility-advisor"
+          className="shrink-0 px-3 py-1 border-b border-[var(--warn)]/40 bg-[var(--warn-soft)] flex flex-wrap items-center justify-between gap-2 text-[11px]"
+        >
+          <span className="text-[var(--text-primary)]">
+            <strong className="text-[var(--warn)]">
+              {monoWarning ? 'Multi-Channel Required:' : 'Sample Rate Below Target Band:'}
+            </strong>{' '}
+            {monoWarning
+              ? `${activeDetOpt?.label} requires ≥ ${activeDetOpt?.minChannels} channels, but this file has ${summary.channels} channel.`
+              : `${activeDetOpt?.label} targets ultrasonic clicks ≥ ${((activeDetOpt?.minNyqHz ?? 0) / 1000).toFixed(0)} kHz, but file Nyquist is ${(nyqHz / 1000).toFixed(1)} kHz.`}
+          </span>
+          <button
+            type="button"
+            onClick={() => setDetectorMethod(nyqHz >= 6000 ? 'whistle' : 'bled')}
+            className="px-2 py-0.5 rounded-xs bg-[var(--bg-surface)] border border-[var(--warn)]/60 text-[var(--warn)] font-semibold hover:bg-[var(--bg-elevated)] text-[10.5px]"
+          >
+            Switch to {nyqHz >= 6000 ? 'Whistle & Moan' : 'BLED Energy'}
+          </button>
+        </div>
+      )}
+
+      {/* Dismissible 0-Detection Diagnostic Explanation Banner */}
+      {lastDiagnosticNote && (
+        <div
+          data-testid="zero-detection-banner"
+          className="shrink-0 px-3 py-1 border-b border-[var(--accent)]/35 bg-[var(--accent-soft)] flex items-center justify-between gap-2 text-[11px]"
+        >
+          <span className="flex items-center gap-1.5 text-[var(--text-primary)] min-w-0">
+            <Info className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+            <span className="truncate">{lastDiagnosticNote}</span>
+          </span>
+          {onClearDiagnosticNote && (
+            <button
+              type="button"
+              onClick={onClearDiagnosticNote}
+              aria-label="Dismiss diagnostic note"
+              className="p-0.5 rounded-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Wave 3: Compact Manual Whistle Contour Tracer & ROCCA/NLP Analysis Card */}
       {(traceMode || tracedPoints.length > 0 || traceResult) && (
         <div className="shrink-0 px-3 py-1.5 border-b border-[var(--border)] bg-[var(--bg-elevated)] flex flex-wrap items-center justify-between gap-2 text-[11px]">
@@ -1821,6 +2069,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               onSeek={onSeek}
               height={54}
               globalPeak={globalWaveformPeak}
+              sampleRepr={summary.sampleRepr}
               viewStartSec={viewStartSec}
               viewEndSec={viewEndSec}
               totalDurationSec={totalDur}
@@ -1852,6 +2101,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 densityHistogram={densityHistogram}
                 segmentationMask={segmentationMask}
                 showOverlays={showOverlays}
+                overlayMode={overlayMode}
                 activeProgress={activeProgress}
                 yAxisScale={submode === 'mel' ? 'mel' : undefined}
                 dbUnitLabel={dbUnitLabel}
@@ -1903,6 +2153,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             densityHistogram={densityHistogram}
             globalWaveformPeak={globalWaveformPeak}
             showOverlays={showOverlays}
+            overlayMode={overlayMode}
             activeProgress={activeProgress}
             dbUnitLabel={dbUnitLabel}
             onChangeParams={onChangeParams}
@@ -1961,6 +2212,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   onSeek={onSeek}
                   fullHeight
                   globalPeak={globalWaveformPeak}
+                  sampleRepr={summary.sampleRepr}
                   viewStartSec={viewStartSec}
                   viewEndSec={viewEndSec}
                   totalDurationSec={totalDur}
@@ -1980,7 +2232,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 </h2>
                 <p className="text-[11px] text-[var(--text-muted)] m-0">
                   Active mode: {params.welchMode === 'median' ? 'Unbiased Median (+1.59 dB)' : 'ISO Arithmetic Mean'} ·{' '}
-                  {calibration.enabled ? 'dB re 1 μPa²/Hz' : 'dBFS/Hz'} · Window {viewStartSec.toFixed(2)}–{viewEndSec.toFixed(2)} s
+                  {dbUnitLabel} · Window {viewStartSec.toFixed(2)}–{viewEndSec.toFixed(2)} s
                 </p>
               </div>
               <div className="flex items-center gap-1 p-0.5 rounded-sm bg-[var(--bg-surface)] border border-[var(--border)] text-[11px]">
@@ -2204,11 +2456,24 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
             {/* Panel 2: Mean / Median Welch Power Spectrum */}
             <div className="lg:col-span-4 bg-[var(--bg-surface)] flex flex-col min-h-0 p-2.5">
-              <div className="text-[10px] font-mono-num text-[var(--text-muted)] mb-2">
-                2 · POWER SPECTRUM ({params.welchMode === 'median' ? 'MEDIAN +1.59 dB' : 'MEAN WELCH'})
+              <div className="text-[10px] font-mono-num text-[var(--text-muted)] mb-2 flex items-center justify-between">
+                <span>2 · POWER SPECTRUM ({params.welchMode === 'median' ? 'MEDIAN +1.59 dB' : 'MEAN WELCH'})</span>
+                <span>{dbUnitLabel}</span>
               </div>
               <svg viewBox="0 0 260 150" className="w-full flex-1">
-                <rect x="28" y="8" width="222" height="120" fill="var(--canvas-bg)" stroke="var(--border)" />
+                <rect x="32" y="8" width="218" height="120" fill="var(--canvas-bg)" stroke="var(--border)" />
+                {[0, 0.5, 1].map((frac) => {
+                  const y = 12 + frac * 112;
+                  const dbVal = params.maxDb - frac * (params.maxDb - params.minDb);
+                  return (
+                    <g key={frac}>
+                      <line x1="32" y1={y} x2="250" y2={y} stroke="var(--border)" strokeDasharray="2 3" strokeOpacity="0.6" />
+                      <text x="29" y={y + 3} textAnchor="end" fill="var(--text-muted)" fontSize="8" fontFamily="JetBrains Mono, monospace">
+                        {Math.round(dbVal)}
+                      </text>
+                    </g>
+                  );
+                })}
                 {welchProfile.length > 1 && (
                   <polyline
                     fill="none"
@@ -2216,16 +2481,16 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                     strokeWidth="1.6"
                     points={welchProfile
                       .map((pt, i) => {
-                        const x = 28 + (i / (welchProfile.length - 1)) * 222;
+                        const x = 32 + (i / (welchProfile.length - 1)) * 218;
                         const db = params.welchMode === 'median' ? pt.medianDb : pt.meanDb;
                         const norm = (db - params.minDb) / Math.max(1, params.maxDb - params.minDb);
-                        const y = 128 - Math.max(0, Math.min(1, norm)) * 116;
+                        const y = 124 - Math.max(0, Math.min(1, norm)) * 112;
                         return `${x.toFixed(1)},${y.toFixed(1)}`;
                       })
                       .join(' ')}
                   />
                 )}
-                <text x="138" y="144" textAnchor="middle" fill="var(--text-muted)" fontSize="9">
+                <text x="141" y="144" textAnchor="middle" fill="var(--text-muted)" fontSize="9">
                   Frequency ({((welchProfile[0]?.f ?? freqMinHz) / 1000).toFixed(1)} –{' '}
                   {((welchProfile[welchProfile.length - 1]?.f ?? Math.min(nyqHz, freqMaxHz)) / 1000).toFixed(1)} kHz)
                 </text>
@@ -2255,7 +2520,9 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   hits={hits}
                   segmentationMask={segmentationMask}
                   showOverlays={showOverlays}
+                  overlayMode={overlayMode}
                   activeProgress={activeProgress}
+                  dbUnitLabel={dbUnitLabel}
                   pitchContour={pitchEnabled ? pitchContour : null}
                   traceMode={traceMode}
                   tracedPoints={tracedPoints}
@@ -2297,6 +2564,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   onSeek={onSeek}
                   height={96}
                   globalPeak={globalWaveformPeak}
+                  sampleRepr={summary.sampleRepr}
                   viewStartSec={viewStartSec}
                   viewEndSec={viewEndSec}
                   totalDurationSec={totalDur}
@@ -2407,6 +2675,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 onSeek={onSeek}
                 height={46}
                 globalPeak={globalWaveformPeak}
+                sampleRepr={summary.sampleRepr}
                 viewStartSec={viewStartSec}
                 viewEndSec={viewEndSec}
                 totalDurationSec={totalDur}
@@ -2774,9 +3043,13 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                       ? `Channel ${Math.min(summary.channels - 1, compareChannelB) + 1}`
                       : 'Raw Unfiltered Reference'}
                     {compareTileBSilent && (
-                      <span className="px-1.5 py-0.2 rounded-xs bg-[var(--warn-soft)] text-[var(--warn)] font-normal text-[9.5px]">
-                        Ch {Math.min(summary.channels - 1, compareChannelB) + 1} silent (-140 dBFS) — try Active vs Raw
-                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setCompareMode('raw')}
+                        className="px-1.5 py-0.2 rounded-xs bg-[var(--warn-soft)] border border-[var(--warn)]/50 text-[var(--warn)] hover:bg-[var(--warn)]/20 font-medium text-[9.5px] cursor-pointer"
+                      >
+                        Ch {Math.min(summary.channels - 1, compareChannelB) + 1} silent — Switch to Active vs Raw
+                      </button>
                     )}
                   </span>
                   <span className="text-[var(--text-muted)]">

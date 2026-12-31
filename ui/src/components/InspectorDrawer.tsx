@@ -94,9 +94,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   const vPeakFromVpp = (Number(vppInput) || 0) / 2;
   const dbFromMvPa =
     Number(mvPaInput) > 0 ? 20 * Math.log10((Number(mvPaInput) * 1e-3) / 1e6) : -172.0;
-  const showReefWarning =
-    (activeSpecies?.recommend_shrimp_veto || summary?.recommendedShrimpVeto) &&
-    !params.shrimpVetoEnabled;
+  const showReefWarning = Boolean(summary?.recommendedShrimpVeto) && !params.shrimpVetoEnabled;
 
   return (
     <aside className="w-[276px] shrink-0 h-full border-r border-[var(--border)] bg-[var(--bg-surface)] flex flex-col overflow-hidden">

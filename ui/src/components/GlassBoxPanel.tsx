@@ -15,6 +15,7 @@ import type {
   DetectorTelemetryBundle,
   DspParams,
   GroundTruthEvent,
+  OverlayDisplayMode,
   ProgressEventPayload,
   SelectionRow,
   SpectrogramTile,
@@ -174,6 +175,7 @@ interface GlassBoxPanelProps {
   densityHistogram?: number[];
   globalWaveformPeak?: number;
   showOverlays: boolean;
+  overlayMode?: OverlayDisplayMode;
   activeProgress: ProgressEventPayload | null;
   dbUnitLabel?: string;
   onChangeParams: (patch: Partial<DspParams>) => void;
@@ -216,6 +218,7 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
   densityHistogram,
   globalWaveformPeak,
   showOverlays,
+  overlayMode = 'auto',
   activeProgress,
   dbUnitLabel = 'dBFS',
   onChangeParams,
@@ -254,6 +257,12 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
   // Track 3: Interactive draggable threshold offset (0 Rust IPCs during drag!)
   const [thresholdOffset, setThresholdOffset] = useState(0);
   const [draggingThresh, setDraggingThresh] = useState(false);
+  const [track3Hover, setTrack3Hover] = useState<{
+    t: number;
+    stat: number;
+    thresh: number;
+    floor: number;
+  } | null>(null);
   const decisionCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const decisionBoundsRef = useRef<{ padT: number; ph: number; yMin: number; yMax: number; baseThresh: number }>({
     padT: 6,
@@ -944,6 +953,7 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
           matchedGtIndices={diffMetrics?.matchedGtIndices}
           densityHistogram={densityHistogram}
           showOverlays={showOverlays}
+          overlayMode={overlayMode}
           activeProgress={activeProgress}
           dbUnitLabel={dbUnitLabel}
           title={`${summary.name} (Glass-Box)`}
@@ -971,6 +981,7 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
           onSeek={onSeek}
           height={50}
           globalPeak={globalWaveformPeak}
+          sampleRepr={summary.sampleRepr}
           viewStartSec={viewStartSec}
           viewEndSec={viewEndSec}
           totalDurationSec={summary.durationSec}
@@ -1034,6 +1045,29 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
               e.preventDefault();
               setDraggingThresh(true);
             }}
+            onMouseMove={(e) => {
+              if (!telemetry || telemetry.times_sec.length === 0) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+              const tCur = viewStartSec + frac * (viewEndSec - viewStartSec);
+              // Binary search nearest time sample in telemetry.times_sec
+              const arr = telemetry.times_sec;
+              let lo = 0;
+              let hi = arr.length - 1;
+              while (lo < hi) {
+                const mid = (lo + hi) >> 1;
+                if (arr[mid] < tCur) lo = mid + 1;
+                else hi = mid;
+              }
+              const idx = Math.max(0, Math.min(arr.length - 1, lo));
+              setTrack3Hover({
+                t: arr[idx],
+                stat: telemetry.decision_curve[idx] ?? 0,
+                thresh: (telemetry.threshold_curve[idx] ?? 0) + thresholdOffset,
+                floor: telemetry.noise_floor_curve[idx] ?? 0,
+              });
+            }}
+            onMouseLeave={() => setTrack3Hover(null)}
             title="Drag vertically to shift detection threshold and preview triggers & F1 live (0 Rust IPCs)"
           >
             <canvas
@@ -1043,6 +1077,17 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
               data-pad-r="0"
               className="w-full h-full block"
             />
+            {track3Hover && (
+              <div
+                data-testid="glassbox-track3-hover"
+                className="absolute top-1 right-1.5 px-1.5 py-0.5 rounded-xs bg-[var(--bg-elevated)]/92 border border-[var(--border-strong)] text-[9.5px] font-mono-num text-[var(--text-primary)] pointer-events-none shadow-sm"
+              >
+                t={track3Hover.t.toFixed(3)}s · Stat{' '}
+                <span className="text-[var(--accent)]">{track3Hover.stat.toFixed(1)}</span> · Thresh{' '}
+                <span className="text-[var(--err)]">{track3Hover.thresh.toFixed(1)}</span> · Floor{' '}
+                <span className="text-[var(--text-muted)]">{track3Hover.floor.toFixed(1)}</span>
+              </div>
+            )}
           </div>
           <div className="w-12 shrink-0 border-l border-[var(--border)] bg-[var(--bg-surface)] flex flex-col justify-center gap-0.5 pl-1 text-[8.5px] font-mono-num select-none">
             <span className="text-[var(--accent)]">Stat</span>

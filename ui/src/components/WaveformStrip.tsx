@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { WaveformData } from '../types/soniclet';
 
 interface WaveformStripProps {
@@ -8,6 +8,7 @@ interface WaveformStripProps {
   height?: number;
   fullHeight?: boolean;
   globalPeak?: number;
+  sampleRepr?: string;
   viewStartSec?: number;
   viewEndSec?: number;
   totalDurationSec?: number;
@@ -21,6 +22,7 @@ export const WaveformStrip: React.FC<WaveformStripProps> = ({
   height = 54,
   fullHeight = false,
   globalPeak,
+  sampleRepr,
   viewStartSec,
   viewEndSec,
   totalDurationSec,
@@ -28,6 +30,7 @@ export const WaveformStrip: React.FC<WaveformStripProps> = ({
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
+  const [autoGain, setAutoGain] = useState(true);
 
   // Native non-passive wheel listener for cursor-anchored time zoom & Shift+Wheel / horizontal trackpad pan
   const wheelHandlerRef = useRef<(e: WheelEvent) => void>(() => {});
@@ -108,13 +111,20 @@ export const WaveformStrip: React.FC<WaveformStripProps> = ({
 
     if (waveform && waveform.min.length > 0) {
       const n = waveform.min.length;
-      let peak = globalPeak && Number.isFinite(globalPeak) && globalPeak > 0.05 ? globalPeak : 0.05;
-      if (!globalPeak || !Number.isFinite(globalPeak)) {
-        for (let i = 0; i < n; i++) {
-          const a = Math.max(Math.abs(waveform.min[i]), Math.abs(waveform.max[i]));
-          if (a > peak) peak = a;
-        }
+      let visiblePeak = 0;
+      for (let i = 0; i < n; i++) {
+        const a = Math.max(Math.abs(waveform.min[i]), Math.abs(waveform.max[i]));
+        if (Number.isFinite(a) && a > visiblePeak) visiblePeak = a;
       }
+      const isRawAdc = Boolean(sampleRepr?.startsWith('raw_adc'));
+      const bitsMatch = isRawAdc ? sampleRepr?.match(/raw_adc_(\d+)/) : null;
+      const adcFullScale = bitsMatch ? Math.pow(2, Math.max(7, Number(bitsMatch[1]) - 1)) : 32768;
+      const fixedFullScale = isRawAdc ? adcFullScale : 1.0;
+      const peak = autoGain
+        ? Math.max(1e-4, visiblePeak * 1.08)
+        : globalPeak && Number.isFinite(globalPeak) && globalPeak > 1e-4
+          ? globalPeak
+          : Math.max(fixedFullScale, visiblePeak);
 
       ctx.save();
       ctx.globalAlpha = 0.35;
@@ -146,8 +156,33 @@ export const WaveformStrip: React.FC<WaveformStripProps> = ({
         ctx.lineTo(px, h);
         ctx.stroke();
       }
+
+      // Crisp peak-scale readout badge in top-right corner so Auto-Gain vs Full-Scale is transparent
+      // Note: WaveformMipmap returns native SampleRepresentation values (raw ADC counts for PCM,
+      // normalized full-scale [-1, +1] for IEEE float / lossy).
+      const fsPct = isRawAdc ? (visiblePeak / adcFullScale) * 100 : visiblePeak * 100;
+      const scaleLbl = isRawAdc
+        ? `±${Math.round(visiblePeak).toLocaleString()} cnt (${fsPct.toFixed(1)}% FS)${autoGain ? ' · AUTO' : ' · FS'}`
+        : `±${visiblePeak >= 0.1 ? visiblePeak.toFixed(2) : visiblePeak.toFixed(3)} FS${autoGain ? ' · AUTO' : ' · 1.0'}`;
+      ctx.font = `${Math.round(9 * dpr)}px "JetBrains Mono", monospace`;
+      const tw = ctx.measureText(scaleLbl).width + 8 * dpr;
+      const th = 12 * dpr;
+      const bx = Math.max(4 * dpr, w - tw - 4 * dpr);
+      const by = 2 * dpr;
+      const surface = styles.getPropertyValue('--bg-surface').trim() || '#0F1522';
+      ctx.save();
+      ctx.globalAlpha = 0.86;
+      ctx.fillStyle = surface;
+      ctx.fillRect(bx, by, tw, th);
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = border;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(bx, by, tw, th);
+      ctx.fillStyle = muted;
+      ctx.fillText(scaleLbl, bx + 4 * dpr, by + 9 * dpr);
+      ctx.restore();
     }
-  }, [waveform, playheadSec, globalPeak]);
+  }, [waveform, playheadSec, globalPeak, autoGain, sampleRepr]);
 
   useEffect(() => {
     draw();
@@ -173,8 +208,25 @@ export const WaveformStrip: React.FC<WaveformStripProps> = ({
       }`}
       style={fullHeight ? undefined : { height }}
     >
-      <div className="w-11 shrink-0 border-r border-[var(--border)] flex items-center justify-center text-[10px] font-mono-num text-[var(--text-muted)]">
-        AMP
+      <div className="w-11 shrink-0 border-r border-[var(--border)] flex flex-col items-center justify-center gap-0.5 text-[9.5px] font-mono-num text-[var(--text-muted)]">
+        <span>AMP</span>
+        <button
+          type="button"
+          data-testid="waveform-autogain-toggle"
+          onClick={() => setAutoGain((v) => !v)}
+          title={
+            autoGain
+              ? 'Visible-Window Auto-Gain ON — click to lock to full-scale (±1.0)'
+              : 'Fixed Full-Scale (±1.0) — click to enable visible-window Auto-Gain'
+          }
+          className={`px-1 py-0 rounded-xs border text-[8.5px] leading-tight transition-colors ${
+            autoGain
+              ? 'border-[var(--accent)]/50 bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+              : 'border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+          }`}
+        >
+          {autoGain ? 'AUTO' : '1.0'}
+        </button>
       </div>
       <div
         ref={trackRef}

@@ -207,6 +207,7 @@ function loadLocalUserSettings(): UserSettings {
 interface SavedSessionSnapshot {
   theme?: ThemeId;
   packId?: string;
+  fileName?: string;
   params?: Partial<DspParams>;
   calibration?: Partial<CalibrationState>;
   selections?: SelectionRow[];
@@ -316,16 +317,15 @@ export const App: React.FC = () => {
   const summaryRef = useRef(summary);
   summaryRef.current = summary;
 
-  // Selections with bounded Undo / Redo history (auto-restored across reload!)
-  const [selections, setSelections] = useState<SelectionRow[]>(() =>
-    Array.isArray(savedSession.selections) ? savedSession.selections : [],
-  );
+  // Selections with bounded Undo / Redo history (restored on reload ONLY when the same file loads)
+  const [selections, setSelections] = useState<SelectionRow[]>([]);
   const [undoStack, setUndoStack] = useState<SelectionRow[][]>([]);
   const [redoStack, setRedoStack] = useState<SelectionRow[][]>([]);
   const [selectedRowId, setSelectedRowId] = useState<string | null>(null);
   const [hits, setHits] = useState<DetectorHit[]>([]);
   const [densityHistogram, setDensityHistogram] = useState<number[] | undefined>(undefined);
   const [lastTelemetry, setLastTelemetry] = useState<DetectorTelemetryBundle | null>(null);
+  const [lastDiagnosticNote, setLastDiagnosticNote] = useState<string | null>(null);
   const [groundTruth, setGroundTruth] = useState<GroundTruthEvent[]>([]);
   const [syntheticSceneMeta, setSyntheticSceneMeta] = useState<SyntheticSceneMeta | null>(null);
   const [microscopeTarget, setMicroscopeTarget] = useState<MicroscopeTarget | null>(null);
@@ -601,6 +601,7 @@ export const App: React.FC = () => {
       const snap: SavedSessionSnapshot = {
         theme,
         packId,
+        fileName: summary?.name,
         params,
         calibration: { ...calibration, tfText: null },
         selections: persistedSelections,
@@ -615,6 +616,7 @@ export const App: React.FC = () => {
     userSettings.autoSaveSession,
     theme,
     packId,
+    summary?.name,
     params,
     calibration,
     selections,
@@ -732,14 +734,23 @@ export const App: React.FC = () => {
   const applyLoadedSummary = useCallback(
     (s: AudioSummary, switchView = true, note?: string, isBootRestore = false) => {
       sonicBackend.stopPlayback();
-      const keepBootSelections = isBootRestore && isFirstBootLoadRef.current;
+      const keepBootSelections =
+        isBootRestore &&
+        isFirstBootLoadRef.current &&
+        Boolean(savedSession.fileName) &&
+        savedSession.fileName === s.name &&
+        Array.isArray(savedSession.selections) &&
+        savedSession.selections.length > 0;
       isFirstBootLoadRef.current = false;
-      if (!keepBootSelections) {
+      if (keepBootSelections) {
+        setSelections(savedSession.selections ?? []);
+      } else {
         setSelections([]);
-        setUndoStack([]);
-        setRedoStack([]);
-        setSelectedRowId(null);
       }
+      setUndoStack([]);
+      setRedoStack([]);
+      setSelectedRowId(null);
+      setLastDiagnosticNote(null);
       setSummary(s);
       setActiveChannel(0);
       const initialEnd = Math.min(s.durationSec, 30.0);
@@ -1988,16 +1999,22 @@ export const App: React.FC = () => {
           }
 
           if (res.cancelled) {
+            setLastDiagnosticNote(null);
             const msg = `Scan cancelled — kept ${res.hits.length.toLocaleString()} partial detections (${res.computeMs.toFixed(0)} ms)`;
             showToast(msg, 'info');
             logDiag(msg, 'warn', 'Detector');
           } else if (asRows.length > 0) {
+            setLastDiagnosticNote(null);
             showToast(`${res.summary} (${res.computeMs.toFixed(1)} ms)`, 'ok');
             logDiag(`${res.summary} [${res.computeMs.toFixed(1)} ms]`, 'info', 'Detector');
           } else if (res.diagnosticNote) {
+            setLastDiagnosticNote(`0 detections — ${res.diagnosticNote}`);
             showToast(`0 detections — ${res.diagnosticNote}`, 'warn');
             logDiag(`0 detections: ${res.diagnosticNote} [${res.computeMs.toFixed(1)} ms]`, 'warn', 'Detector');
           } else {
+            setLastDiagnosticNote(
+              `${res.summary} — try lowering the threshold, enabling Entire File scope, or widening the frequency band.`,
+            );
             showToast(
               `${res.summary} (${res.computeMs.toFixed(1)} ms) — try lowering threshold or widening band`,
               'warn',
@@ -3351,6 +3368,43 @@ export const App: React.FC = () => {
                   setGroundTruth([]);
                   setSyntheticSceneMeta(null);
                 }}
+                lastDiagnosticNote={lastDiagnosticNote}
+                onClearDiagnosticNote={() => setLastDiagnosticNote(null)}
+                onIsolateMhtTrains={async () => {
+                  try {
+                    const res = await sonicBackend.reclassifyClicksOffline('mht');
+                    const trains = res.mht?.trains ?? [];
+                    if (trains.length === 0) {
+                      showToast(
+                        'MHT found 0 regular click trains (likely irregular coastal snapping shrimp)',
+                        'info',
+                      );
+                      logDiag(res.summary, 'info', 'MHT');
+                      return;
+                    }
+                    const trainSpans = trains.map((tr) => [
+                      tr.start_sec - 0.005,
+                      tr.end_sec + 0.005,
+                    ] as const);
+                    const inTrain = (t: number) =>
+                      trainSpans.some(([s, e]) => t >= s && t <= e);
+                    const keptHits = hits.filter((h) => inTrain((h.tStart + h.tEnd) * 0.5));
+                    setHits(keptHits);
+                    pushSelectionHistory(
+                      selections.filter(
+                        (s) => s.source !== 'detector' || inTrain((s.beginTimeSec + s.endTimeSec) * 0.5),
+                      ),
+                    );
+                    showToast(
+                      `Isolated ${trains.length} regular MHT click train${trains.length === 1 ? '' : 's'} (${keptHits.length} clicks retained)`,
+                      'ok',
+                    );
+                    logDiag(res.summary, 'info', 'MHT');
+                  } catch (err) {
+                    const msg = err instanceof Error ? err.message : String(err);
+                    showToast(`MHT isolation unavailable: ${msg}`, 'warn');
+                  }
+                }}
               />
             )}
             {view === 'flowchart' && (
@@ -3545,7 +3599,11 @@ export const App: React.FC = () => {
               : 'No recording loaded · Ready'}
           </span>
           <span className="hidden md:inline">
-            {calibration.enabled ? `CAL: ${calibration.standard}` : 'UNCALIBRATED (dBFS)'}
+            {calibration.enabled
+              ? `CAL: ${calibration.standard}`
+              : summary?.sampleRepr?.startsWith('raw_adc')
+                ? 'UNCALIBRATED (RAW ADC)'
+                : 'UNCALIBRATED (dBFS)'}
           </span>
         </div>
 
@@ -3613,18 +3671,64 @@ export const App: React.FC = () => {
 
       <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
 
-      <DetectionMicroscopeModal
-        target={microscopeTarget}
-        channel={activeChannel}
-        colormap={params.colormap}
-        dbUnitLabel={calibration.enabled ? 'dB re 1 µPa²/Hz' : 'dBFS'}
-        onClose={() => setMicroscopeTarget(null)}
-        onPlayRange={(s, e) => handlePlayRange(s, e, false)}
-        onVerifySelection={(id, status) =>
-          pushSelectionHistory(selections.map((row) => (row.id === id ? { ...row, status } : row)))
-        }
-        onRelabelSelection={(id, sp) => handleUpdateSelection(id, { species: sp })}
-      />
+      {(() => {
+        const microscopeItems: MicroscopeTarget[] =
+          selections.length > 0
+            ? selections.map((s) => ({
+                tStart: s.beginTimeSec,
+                tEnd: s.endTimeSec,
+                fLow: s.lowFreqHz,
+                fHigh: s.highFreqHz,
+                label: s.species !== 'Unassigned' ? s.species : s.label,
+                detector: s.label,
+                snrDb: s.snrDb,
+                selectionId: s.id,
+              }))
+            : hits.map((h) => ({
+                tStart: h.tStart,
+                tEnd: h.tEnd,
+                fLow: h.fLow,
+                fHigh: h.fHigh,
+                label: h.label,
+                detector: h.detector,
+                snrDb: h.snrDb,
+              }));
+        const microscopeIdx = microscopeTarget
+          ? microscopeItems.findIndex((it) =>
+              microscopeTarget.selectionId
+                ? it.selectionId === microscopeTarget.selectionId
+                : Math.abs(it.tStart - microscopeTarget.tStart) < 1e-3 &&
+                  Math.abs(it.tEnd - microscopeTarget.tEnd) < 1e-3,
+            )
+          : -1;
+        const microDbUnit = calibration.enabled
+          ? 'dB re 1 µPa²/Hz'
+          : summary?.sampleRepr?.startsWith('raw_adc')
+            ? 'dB re cnt²/Hz'
+            : 'dBFS/Hz';
+        return (
+          <DetectionMicroscopeModal
+            target={microscopeTarget}
+            items={microscopeItems}
+            activeIndex={microscopeIdx}
+            onSelectIndex={(nextIdx) => {
+              const next = microscopeItems[nextIdx];
+              if (!next) return;
+              setMicroscopeTarget(next);
+              if (next.selectionId) setSelectedRowId(next.selectionId);
+            }}
+            channel={activeChannel}
+            colormap={params.colormap}
+            dbUnitLabel={microDbUnit}
+            onClose={() => setMicroscopeTarget(null)}
+            onPlayRange={(s, e) => handlePlayRange(s, e, false)}
+            onVerifySelection={(id, status) =>
+              pushSelectionHistory(selections.map((row) => (row.id === id ? { ...row, status } : row)))
+            }
+            onRelabelSelection={(id, sp) => handleUpdateSelection(id, { species: sp })}
+          />
+        );
+      })()}
 
       {/* Go To Time Quick Jump Popover (Ctrl+G) */}
       {goToOpen && summary && (

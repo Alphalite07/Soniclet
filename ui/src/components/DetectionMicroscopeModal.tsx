@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, Loader2, Microscope, Play, Tag, X } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, Loader2, Microscope, Play, Tag, X } from 'lucide-react';
 import { sonicBackend } from '../backend/SonicBackend';
 import type { ColormapId, DetectionMicroscopeBundle } from '../types/soniclet';
 import { sampleColormapRgb } from '../webgl/SpectrogramWebGL';
@@ -17,6 +17,9 @@ export interface MicroscopeTarget {
 
 interface DetectionMicroscopeModalProps {
   target: MicroscopeTarget | null;
+  items?: MicroscopeTarget[];
+  activeIndex?: number;
+  onSelectIndex?: (nextIdx: number) => void;
   channel: number;
   colormap: ColormapId;
   dbUnitLabel?: string;
@@ -28,6 +31,9 @@ interface DetectionMicroscopeModalProps {
 
 export const DetectionMicroscopeModal: React.FC<DetectionMicroscopeModalProps> = ({
   target,
+  items,
+  activeIndex,
+  onSelectIndex,
   channel,
   colormap,
   dbUnitLabel = 'dBFS',
@@ -84,14 +90,68 @@ export const DetectionMicroscopeModal: React.FC<DetectionMicroscopeModalProps> =
     };
   }, [target, channel]);
 
+  const totalNav = items && items.length > 1 ? items.length : 0;
+  const curIdx =
+    totalNav > 0 && typeof activeIndex === 'number' && activeIndex >= 0
+      ? Math.min(totalNav - 1, activeIndex)
+      : -1;
+  const canStep = totalNav > 1 && curIdx >= 0 && Boolean(onSelectIndex);
+
   useEffect(() => {
     if (!target) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      const el = e.target as HTMLElement | null;
+      const inField =
+        el &&
+        (el.tagName === 'INPUT' ||
+          el.tagName === 'TEXTAREA' ||
+          el.tagName === 'SELECT' ||
+          el.isContentEditable);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+        return;
+      }
+      if (inField) return;
+      if (e.key === 'ArrowLeft' && canStep && onSelectIndex) {
+        e.preventDefault();
+        onSelectIndex((curIdx - 1 + totalNav) % totalNav);
+        return;
+      }
+      if (e.key === 'ArrowRight' && canStep && onSelectIndex) {
+        e.preventDefault();
+        onSelectIndex((curIdx + 1) % totalNav);
+        return;
+      }
+      if (e.key === ' ' && onPlayRange) {
+        e.preventDefault();
+        onPlayRange(Math.max(0, target.tStart - 0.05), target.tEnd + 0.05);
+        return;
+      }
+      const lower = e.key.toLowerCase();
+      if ((lower === 'y' || lower === 'a') && target.selectionId && onVerifySelection) {
+        e.preventDefault();
+        onVerifySelection(target.selectionId, 'accepted');
+        if (canStep && onSelectIndex && curIdx + 1 < totalNav) {
+          onSelectIndex(curIdx + 1);
+        } else {
+          onClose();
+        }
+        return;
+      }
+      if ((lower === 'n' || lower === 'r') && target.selectionId && onVerifySelection) {
+        e.preventDefault();
+        onVerifySelection(target.selectionId, 'rejected');
+        if (canStep && onSelectIndex && curIdx + 1 < totalNav) {
+          onSelectIndex(curIdx + 1);
+        } else {
+          onClose();
+        }
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [target, onClose]);
+  }, [target, onClose, canStep, curIdx, totalNav, onSelectIndex, onPlayRange, onVerifySelection]);
 
   // Q1: Zoomed Waveform (Raw vs Zero-Phase Filtered) + Hilbert Envelope + D_95 Span + Onset/Peak/Precursor
   useEffect(() => {
@@ -543,11 +603,45 @@ export const DetectionMicroscopeModal: React.FC<DetectionMicroscopeModalProps> =
             </span>
           </div>
           <div className="flex items-center gap-2 shrink-0">
+            {canStep && onSelectIndex && (
+              <div
+                data-testid="microscope-nav"
+                className="flex items-center gap-1 rounded-sm bg-[var(--bg-surface)] border border-[var(--border)] px-1 py-0.5 text-[10.5px] font-mono-num"
+              >
+                <button
+                  type="button"
+                  data-testid="microscope-prev"
+                  onClick={() => onSelectIndex((curIdx - 1 + totalNav) % totalNav)}
+                  title="Previous Detection (←)"
+                  className="px-1 py-0.5 rounded-xs hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center gap-0.5"
+                >
+                  <ChevronLeft className="w-3 h-3" />
+                  Prev
+                </button>
+                <span
+                  data-testid="microscope-counter"
+                  className="px-1.5 text-[var(--text-primary)] font-semibold"
+                >
+                  {curIdx + 1} / {totalNav}
+                </span>
+                <button
+                  type="button"
+                  data-testid="microscope-next"
+                  onClick={() => onSelectIndex((curIdx + 1) % totalNav)}
+                  title="Next Detection (→)"
+                  className="px-1 py-0.5 rounded-xs hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center gap-0.5"
+                >
+                  Next
+                  <ChevronRight className="w-3 h-3" />
+                </button>
+              </div>
+            )}
             {onPlayRange && (
               <button
                 type="button"
                 onClick={() => onPlayRange(Math.max(0, target.tStart - 0.05), target.tEnd + 0.05)}
                 className="px-2.5 py-1 rounded-sm bg-[var(--accent-soft)] border border-[var(--accent)]/40 text-[var(--accent)] text-[11px] font-medium flex items-center gap-1 hover:opacity-90"
+                title="Play Clip (Space)"
               >
                 <Play className="w-3 h-3" />
                 Play Clip
@@ -738,7 +832,7 @@ export const DetectionMicroscopeModal: React.FC<DetectionMicroscopeModalProps> =
             )}
           </div>
           <span className="text-[10.5px] font-mono-num text-[var(--text-muted)]">
-            Zero-phase Rust DSP · Analytic SPWVD · Esc to close
+            ←/→ Prev/Next · Y/N Triage · Space Play · Esc Close
           </span>
         </div>
       </div>

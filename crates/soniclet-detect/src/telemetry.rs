@@ -536,6 +536,23 @@ pub fn compute_detector_sanity_report(
         });
     }
 
+    if is_click_detector
+        && total_detections >= 20
+        && (shrimp_veto_enabled || detections_per_sec >= 10.0)
+    {
+        warnings.push(SanityWarning {
+            code: "MHT_TRAIN_ISOLATION".into(),
+            severity: SanitySeverity::Info,
+            title: format!(
+                "Isolate Odontocete Trains from {} Clicks ({:.1}/s)",
+                total_detections, detections_per_sec
+            ),
+            detail: "In dense impulsive coastal soundscapes, regular echolocation trains (stable ICI) stand out sharply from stochastic snapping-shrimp clicks under Multi-Hypothesis Tracking (MHT).".into(),
+            suggested_action: "Isolate Regular Click Trains (MHT)".into(),
+            action_param: Some("isolate_mht_trains".into()),
+        });
+    }
+
     if requested_dbpp_mode && !is_calibrated {
         warnings.push(SanityWarning {
             code: "UNCALIBRATED_DBPP".into(),
