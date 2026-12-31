@@ -52,6 +52,7 @@ jobs:
           mkdir -p ui/public/docs
           cp docs/Tutorial.pdf ui/public/docs/Tutorial.pdf
           cp docs/Verification_Dossier.pdf ui/public/docs/Verification_Dossier.pdf
+          cp docs/Literature_Validation_and_Paper_Proof.pdf ui/public/docs/Literature_Validation_and_Paper_Proof.pdf
           cp docs/Engineering_Chronicle.pdf ui/public/docs/Engineering_Chronicle.pdf
 
       - name: Build Soniclet React + WebGL2 production bundle

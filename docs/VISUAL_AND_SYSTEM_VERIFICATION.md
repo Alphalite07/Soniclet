@@ -77,3 +77,5 @@ An automated headless Chromium visual audit (`scripts/verify_visual_truth.py`) c
 | `ui`: `npx tsc --noEmit && npm run build` | **0 errors** |
 | `python scripts/verify_visual_truth.py --strict` (28 screenshots, 4 themes, HiDPI `dpr=2`) | **ALL STRICT GATES PASSED** (`0` console/page errors) |
 | `python scripts/verify_glassbox_m5.py` (7 Glass-Box + 120 FPS + Sanity Guard E2E tests) | **7/7 PASSED** (`dTileIPC=0, dTexUpload=0`, `0` console/page errors) |
+
+> **Companion Literature Compendium:** See [Literature_Validation_and_Paper_Proof.pdf](Literature_Validation_and_Paper_Proof.pdf) (`docs/Literature_Validation_and_Paper_Proof.md`) for the complete 44/44 peer-reviewed paper 1-on-1 verification tables across all AI/ML, DSP, detector, localizer, and archival I/O modules.

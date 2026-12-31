@@ -20,25 +20,31 @@ use soniclet_ai::{
 use soniclet_core::{CalibrationMode, DiagnosticLog, SampleRepresentation};
 use soniclet_detect::{
     beamform_scan_response, chinese_whispers_cluster_clicks, classify_clicks_matched_template,
-    collate_and_classify_encounters, denoise_spectrogram_4stage, detect_and_mask_impulses,
-    estimate_multipath_range_with_depth, estimate_sperm_whale_ipi, estimate_tdoa_bearing_gcc_phat,
-    extract_rocca_50_features, kalman_smooth_track_2d, localize_2d_tdoa,
-    localize_3d_tdoa_with_uncertainty, match_click_waveform_template, predict_whistle,
-    run_airgun_detector, run_bled, run_fin_whale_index, run_fish_chorus_detector, run_gpl_detector,
-    run_mht_click_train_detector, run_nonlinear_detector, run_ship_detector, run_template_match,
-    run_vad_segmenter, run_whistle_and_moan, solve_tma_bearings, train_rocca_rf, AirgunConfig,
-    BledConfig, CavitationTiltFilter, ClassifiedClick, ClickDetection, DetectionEvent,
-    DetectorContact, EncounterWindowConfig, FinWhaleConfig, FishChorusConfig, GplConfig,
-    MatchedTemplatePair, MhtClickTrainConfig, NlpConfig, RoccaFeatures, RoccaRfConfig,
-    ShipDetectorConfig, TemplateMatchConfig, TmaObservation, VadConfig, VetoConfig, WhistleContour,
+    classify_clicks_pamguard, collate_and_classify_encounters, compute_au_click_metrics,
+    denoise_spectrogram_4stage, detect_and_mask_impulses, estimate_multipath_range_with_depth,
+    estimate_sperm_whale_ipi, estimate_tdoa_bearing_gcc_phat, extract_rocca_50_features,
+    kalman_smooth_track_2d, localize_2d_tdoa, localize_3d_tdoa_with_uncertainty,
+    match_click_waveform_template, predict_whistle, run_airgun_detector, run_bled,
+    run_fin_whale_index, run_fish_chorus_detector, run_gpl_detector, run_mht_click_train_detector,
+    run_nonlinear_detector, run_ship_detector, run_spice_batch_detector, run_template_match,
+    run_vad_segmenter, run_whistle_and_moan, solve_tma_bearings, time_overlaps_veto_intervals,
+    train_rocca_rf, AirgunConfig, BledConfig, CavitationTiltFilter, ClassifiedClick,
+    ClickDetection, DetectionEvent, DetectorContact, EncounterWindowConfig, FinWhaleConfig,
+    FishChorusConfig, GplConfig, MatchedTemplatePair, MhtClickTrainConfig, NlpConfig,
+    PamGuardClickPreset, RoccaFeatures, RoccaRfConfig, ShipDetectorConfig, SpiceBatchConfig,
+    SpiceThresholdMode, TemplateMatchConfig, TmaObservation, VadConfig, VetoConfig, WhistleContour,
     WhistleMoanConfig,
 };
 use soniclet_dsp::{
-    compute_cepstrogram, compute_ltsa_columns, compute_mel_spectrogram, compute_morlet_scalogram,
-    compute_pitch_contour, compute_power_cepstrum, compute_sonar_range, compute_spectrogram,
-    compute_spwvd, fft_filter_zero_phase, francois_garrison_absorption, mackenzie_sound_speed_mps,
-    separate_hpss, spectral_gate_wiener, CepstrogramConfig, DenoiseConfig, HpssMode, LtsaConfig,
-    SonarRangeRequest, SpectrogramConfig, SpwvdConfig, WaveletConfig, WindowKind,
+    compute_cepstrogram, compute_decidecade_bands, compute_ecoacoustic_indices,
+    compute_hybrid_millidecades, compute_ltsa_columns, compute_mel_spectrogram,
+    compute_morlet_scalogram, compute_pcen_matrix, compute_pitch_contour, compute_power_cepstrum,
+    compute_selection_metrics, compute_sonar_range, compute_spectrogram, compute_spwvd,
+    compute_welch_psd, compute_welch_psd_with_mode, fft_filter_zero_phase,
+    francois_garrison_absorption, mackenzie_sound_speed_mps, median_bias_chi2_1,
+    median_bias_chi2_2, separate_hpss, spectral_gate_wiener, CepstrogramConfig, DenoiseConfig,
+    HpssMode, LtsaConfig, PcenConfig, SonarRangeRequest, SpectrogramConfig, SpwvdConfig,
+    WaveletConfig, WelchAveraging, WindowKind,
 };
 use soniclet_io::{
     parse_pgdf_bytes, write_pgdf_click_fixture, write_pgdf_whistle_fixture, UniversalAudioSource,
@@ -1120,9 +1126,11 @@ fn domain2_localization_sonar_probes() -> Value {
         .map(|&(f, t, s, ph, z)| francois_garrison_absorption(f, t, s, ph, z).0)
         .collect();
     let mack_cases = [
+        (0.0, 35.0, 0.0),
         (10.0, 35.0, 0.0),
         (20.0, 35.0, 100.0),
         (4.0, 34.8, 2000.0),
+        (2.0, 35.0, 4000.0),
         (28.0, 36.5, 30.0),
     ];
     let mack_results: Vec<f64> = mack_cases
@@ -2309,6 +2317,510 @@ fn domain5_surface_probes(out_dir: &Path) -> Value {
     })
 }
 
+fn domain6_literature_benchmarks() -> Value {
+    let mut rng = Lcg(0xCAFE_BEEF);
+
+    // 6.1 (#37) Welch (1967), ISO 18405:2017 & Merchant et al. (2015) Median-Welch chi^2 bias
+    let t0 = Instant::now();
+    let fs_w = 16_384.0_f64;
+    let n_w = 16_384usize;
+    let sig_w: Vec<f64> = (0..n_w)
+        .map(|i| {
+            let t = i as f64 / fs_w;
+            0.5 * (TAU * 1024.0 * t).sin() + 0.25 * (TAU * 3072.0 * t).sin()
+        })
+        .collect();
+    let wcfg = SpectrogramConfig {
+        nfft: 1024,
+        overlap_pct: 50.0,
+        window: WindowKind::HannSymmetric,
+        detrend_mean: false,
+        window_len: None,
+    };
+    let welch_mean = compute_welch_psd(
+        &sig_w,
+        fs_w,
+        &wcfg,
+        &CalibrationMode::Uncalibrated,
+        SampleRepresentation::NormalizedFullScale,
+    )
+    .expect("welch mean");
+    let sel_m = compute_selection_metrics(
+        &sig_w,
+        fs_w,
+        &wcfg,
+        &CalibrationMode::Uncalibrated,
+        SampleRepresentation::NormalizedFullScale,
+    )
+    .expect("iso18405 metrics");
+    let noise_w: Vec<f64> = (0..65_536).map(|_| rng.next_gaussian()).collect();
+    let welch_med = compute_welch_psd_with_mode(
+        &noise_w,
+        fs_w,
+        &SpectrogramConfig {
+            nfft: 512,
+            overlap_pct: 0.0,
+            window: WindowKind::HannSymmetric,
+            detrend_mean: false,
+            window_len: None,
+        },
+        &CalibrationMode::Uncalibrated,
+        SampleRepresentation::NormalizedFullScale,
+        WelchAveraging::RobustMedian,
+    )
+    .expect("welch median");
+    let welch_mean_noise = compute_welch_psd_with_mode(
+        &noise_w,
+        fs_w,
+        &SpectrogramConfig {
+            nfft: 512,
+            overlap_pct: 0.0,
+            window: WindowKind::HannSymmetric,
+            detrend_mean: false,
+            window_len: None,
+        },
+        &CalibrationMode::Uncalibrated,
+        SampleRepresentation::NormalizedFullScale,
+        WelchAveraging::Mean,
+    )
+    .expect("welch mean noise");
+    let chi2_2_m128 = median_bias_chi2_2(128);
+    let chi2_2_asymp = median_bias_chi2_2(100_000);
+    let chi2_1_asymp = median_bias_chi2_1(100_000);
+    let welch_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // 6.2 (#38) Martin et al. (2021) Hybrid Millidecade Spectra (HMS) & IEC 61260-1 Decidecades
+    let t0 = Instant::now();
+    let n_bins_hms = 4001usize; // 0..4000 Hz at 1 Hz df
+    let freqs_hms: Vec<f64> = (0..n_bins_hms).map(|k| k as f64).collect();
+    let flat_psd_db: Vec<f64> = vec![60.0; n_bins_hms]; // constant 1e6 linear PSD/Hz
+    let hms_bins = compute_hybrid_millidecades(&freqs_hms, &flat_psd_db);
+    let dec_bins = compute_decidecade_bands(&freqs_hms, &flat_psd_db);
+    let hms_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // 6.3 (#39) Wang et al. (2017) & Lostanlen et al. (2019) PCEN
+    let t0 = Instant::now();
+    let pcen_nt = 32usize;
+    let pcen_nf = 24usize;
+    let pcen_sr = 16_000.0_f64;
+    let pcen_hop = 256usize;
+    let mut pcen_in = vec![0.0_f64; pcen_nt * pcen_nf];
+    for t in 0..pcen_nt {
+        for f in 0..pcen_nf {
+            let bg = 0.25 + 0.05 * (f as f64 / pcen_nf as f64);
+            let burst = if (12..=15).contains(&t) && (8..=12).contains(&f) {
+                3.5
+            } else {
+                0.0
+            };
+            pcen_in[t * pcen_nf + f] = bg + burst;
+        }
+    }
+    let pcen_cfg = PcenConfig::default();
+    let pcen_out = compute_pcen_matrix(&pcen_in, pcen_nt, pcen_nf, pcen_sr, pcen_hop, &pcen_cfg);
+    let pcen_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // 6.4 (#40) Ecoacoustic Indices (Pieretti 2011 ACI, Villanueva-Rivera 2011 ADI/AEI, Boelman 2007 BI, Kasten 2012 NDSI)
+    let t0 = Instant::now();
+    let fs_eco = 22_050.0_f64;
+    let n_eco = (fs_eco * 2.0) as usize;
+    let mut eco_sig = vec![0.0_f64; n_eco];
+    for (i, slot) in eco_sig.iter_mut().enumerate() {
+        let t = i as f64 / fs_eco;
+        // Modulated biophony (3.5 kHz & 5.2 kHz pulses) + quiet anthrophony (1.4 kHz hum)
+        let mod_env = 0.5 + 0.5 * (TAU * 6.0 * t).sin();
+        *slot = 0.04 * (TAU * 1_400.0 * t).sin()
+            + 0.35 * mod_env * (TAU * 3_500.0 * t).sin()
+            + 0.28 * (0.5 + 0.5 * (TAU * 9.0 * t).cos()) * (TAU * 5_200.0 * t).sin()
+            + rng.next_gaussian() * 0.005;
+    }
+    let eco_spec = compute_spectrogram(
+        &eco_sig,
+        fs_eco,
+        &SpectrogramConfig {
+            nfft: 512,
+            overlap_pct: 50.0,
+            window: WindowKind::HannSymmetric,
+            detrend_mean: true,
+            window_len: None,
+        },
+        &CalibrationMode::Uncalibrated,
+        SampleRepresentation::NormalizedFullScale,
+    )
+    .expect("eco spec");
+    let eco_idx =
+        compute_ecoacoustic_indices(&eco_spec, (1000.0, 2000.0), (2000.0, 8000.0), -50.0, 10);
+    let eco_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // 6.5 (#41) Frasier et al. (2017) SPICE Click Detector & Au (1993) Click Biometrics
+    let t0 = Instant::now();
+    let fs_sp = 192_000.0_f64;
+    let n_sp = (fs_sp * 0.5) as usize;
+    let mut sp_sig: Vec<f64> = (0..n_sp).map(|_| rng.next_gaussian() * 1e-4).collect();
+    let sp_click_times = [0.10_f64, 0.20, 0.30, 0.40];
+    for &tc in &sp_click_times {
+        let c_idx = (tc * fs_sp) as i32;
+        for d in -48i32..=48 {
+            let k = c_idx + d;
+            if k >= 0 && (k as usize) < n_sp {
+                let dt = d as f64 / fs_sp;
+                let env = (-0.5 * (dt / 0.000045).powi(2)).exp();
+                sp_sig[k as usize] += 0.35 * env * (TAU * 42_000.0 * dt).cos();
+            }
+        }
+    }
+    let sp_cfg = SpiceBatchConfig {
+        threshold_mode: SpiceThresholdMode::SnrDb,
+        snr_threshold_db: 12.0,
+        bp_low_hz: 10_000.0,
+        bp_high_hz: 90_000.0,
+        rm_loner_clicks: false,
+        rm_echos: false,
+        ..SpiceBatchConfig::default()
+    };
+    let sp_out = run_spice_batch_detector(
+        &sp_sig,
+        fs_sp,
+        &CalibrationMode::Uncalibrated,
+        SampleRepresentation::NormalizedFullScale,
+        &sp_cfg,
+    )
+    .expect("spice batch");
+    let au_metrics = sp_out.clicks.first().map(|c| {
+        compute_au_click_metrics(&c.msn_waveform, fs_sp, &sp_out.f_khz, &c.msp_spectrum_db)
+    });
+    let sp_first_wave = sp_out
+        .clicks
+        .first()
+        .map(|c| c.msn_waveform.clone())
+        .unwrap_or_default();
+    let sp_first_spec = sp_out
+        .clicks
+        .first()
+        .map(|c| c.msp_spectrum_db.clone())
+        .unwrap_or_default();
+    let spice_au_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // 6.6 (#42) Au & Banks (1998), Versluis et al. (2000) & Lillis et al. (2017) Shrimp Cavitation Veto
+    let t0 = Instant::now();
+    let fs_rv = 96_000.0_f64;
+    let n_rv = (fs_rv * 1.5) as usize;
+    let mut rv_gauss: Vec<f64> = (0..n_rv).map(|_| rng.next_gaussian() * 0.01).collect();
+    let mut rv_reef = rv_gauss.clone();
+    // Inject 20 broadband 2-40 kHz snapping-shrimp cavitation impulses
+    for idx in 0..20usize {
+        let tc = 0.06 + idx as f64 * 0.068;
+        let c = (tc * fs_rv) as i32;
+        for d in -40i32..=40 {
+            let k = c + d;
+            if k >= 0 && (k as usize) < n_rv {
+                let dt = d as f64 / fs_rv;
+                let env = (-0.5 * (dt / 0.00009).powi(2)).exp();
+                // Broadband LF-dominant cavitation (4.5 kHz + 8 kHz + 24 kHz)
+                let snap = 0.45
+                    * env
+                    * ((TAU * 4_500.0 * dt).cos()
+                        + 0.7 * (TAU * 8_500.0 * dt).cos()
+                        + 0.35 * (TAU * 26_000.0 * dt).cos());
+                rv_reef[k as usize] += snap;
+            }
+        }
+    }
+    // Inject 6 narrowband HF dolphin clicks (36 kHz, zero LF energy)
+    let dolph_times = [0.16_f64, 0.36, 0.56, 0.76, 0.96, 1.16];
+    for &tc in &dolph_times {
+        let c = (tc * fs_rv) as i32;
+        for d in -35i32..=35 {
+            let k = c + d;
+            if k >= 0 && (k as usize) < n_rv {
+                let dt = d as f64 / fs_rv;
+                let env = (-0.5 * (dt / 0.00005).powi(2)).exp();
+                rv_reef[k as usize] += 0.38 * env * (TAU * 36_000.0 * dt).cos();
+            }
+        }
+    }
+    let veto_gauss = detect_and_mask_impulses(&rv_gauss, fs_rv, &VetoConfig::default());
+    let veto_reef = detect_and_mask_impulses(&rv_reef, fs_rv, &VetoConfig::default());
+    let sp_reef_cfg = SpiceBatchConfig {
+        threshold_mode: SpiceThresholdMode::SnrDb,
+        snr_threshold_db: 12.0,
+        bp_low_hz: 10_000.0,
+        bp_high_hz: 45_000.0,
+        rm_loner_clicks: false,
+        rm_echos: false,
+        ..SpiceBatchConfig::default()
+    };
+    let sp_no_veto = run_spice_batch_detector(
+        &rv_reef,
+        fs_rv,
+        &CalibrationMode::Uncalibrated,
+        SampleRepresentation::NormalizedFullScale,
+        &sp_reef_cfg,
+    )
+    .expect("spice reef no veto");
+    let sp_with_veto_count = sp_no_veto
+        .clicks
+        .iter()
+        .filter(|c| {
+            !time_overlaps_veto_intervals(c.peak_time_sec, &veto_reef.blanked_intervals_sec, 0.002)
+        })
+        .count();
+    let dolph_kept = dolph_times
+        .iter()
+        .filter(|&&tc| {
+            sp_no_veto.clicks.iter().any(|c| {
+                (c.peak_time_sec - tc).abs() < 0.005
+                    && !time_overlaps_veto_intervals(
+                        c.peak_time_sec,
+                        &veto_reef.blanked_intervals_sec,
+                        0.002,
+                    )
+            })
+        })
+        .count();
+    let _ = &mut rv_gauss;
+    let shrimp_veto_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // 6.7 (#43) Beaked Whale FM Upsweep (Zimmer 2005 / Baumann-Pickering 2013) & NBHF (Kyhn 2013)
+    let t0 = Instant::now();
+    // 192 kHz Beaked Whale FM upsweep clicks (25 -> 48 kHz over 300 us)
+    let fs_bk = 192_000.0_f64;
+    let n_bk = (fs_bk * 0.6) as usize;
+    let mut bk_sig: Vec<f64> = (0..n_bk).map(|_| rng.next_gaussian() * 2e-4).collect();
+    let bk_times = [0.10_f64, 0.22, 0.34, 0.46];
+    let mut bk_clicks = Vec::new();
+    for &tc in &bk_times {
+        let dur = 0.00032_f64;
+        let c = (tc * fs_bk) as usize;
+        let half = (0.5 * dur * fs_bk) as usize;
+        for j in 0..(2 * half) {
+            let t = j as f64 / fs_bk;
+            let env = (PI * t / dur).sin();
+            let f0 = 26_000.0;
+            let f1 = 48_000.0;
+            let phase = TAU * (f0 * t + 0.5 * (f1 - f0) * t * t / dur);
+            let idx = c.saturating_sub(half) + j;
+            if idx < n_bk {
+                bk_sig[idx] += 0.45 * env * phase.sin();
+            }
+        }
+        bk_clicks.push(ClickDetection {
+            peak_time_sec: tc,
+            pk_pk_amplitude: 0.9,
+            peak_freq_hz: 37_000.0,
+            ici_ms: Some(120.0),
+            snr_db: 28.0,
+            event: DetectionEvent {
+                start_sec: tc - 0.0002,
+                end_sec: tc + 0.0002,
+                low_freq_hz: 24_000.0,
+                high_freq_hz: 52_000.0,
+                peak_freq_hz: Some(37_000.0),
+                snr_db: 28.0,
+                confidence: 0.95,
+                label: "Click".into(),
+                detector: "SPICE".into(),
+                notes: String::new(),
+            },
+        });
+    }
+    let bk_cls = classify_clicks_pamguard(
+        &bk_sig,
+        fs_bk,
+        &bk_clicks,
+        PamGuardClickPreset::BeakedWhaleSweep,
+    );
+    let bk_matched = bk_cls
+        .iter()
+        .filter(|c| c.species_class.to_lowercase().contains("beaked"))
+        .count();
+
+    // 288 kHz NBHF porpoise/Kogia clicks (130 kHz narrowband, ~100 us)
+    let fs_nb = 288_000.0_f64;
+    let n_nb = (fs_nb * 0.4) as usize;
+    let mut nb_sig: Vec<f64> = (0..n_nb).map(|_| rng.next_gaussian() * 2e-4).collect();
+    let nb_times = [0.08_f64, 0.16, 0.24, 0.32];
+    let mut nb_clicks = Vec::new();
+    for &tc in &nb_times {
+        let c = (tc * fs_nb) as i32;
+        for d in -45i32..=45 {
+            let k = c + d;
+            if k >= 0 && (k as usize) < n_nb {
+                let dt = d as f64 / fs_nb;
+                let env = (-0.5 * (dt / 0.000045).powi(2)).exp();
+                nb_sig[k as usize] += 0.42 * env * (TAU * 130_000.0 * dt).cos();
+            }
+        }
+        nb_clicks.push(ClickDetection {
+            peak_time_sec: tc,
+            pk_pk_amplitude: 0.84,
+            peak_freq_hz: 130_000.0,
+            ici_ms: Some(80.0),
+            snr_db: 28.0,
+            event: DetectionEvent {
+                start_sec: tc - 0.0001,
+                end_sec: tc + 0.0001,
+                low_freq_hz: 115_000.0,
+                high_freq_hz: 145_000.0,
+                peak_freq_hz: Some(130_000.0),
+                snr_db: 28.0,
+                confidence: 0.95,
+                label: "Click".into(),
+                detector: "SPICE".into(),
+                notes: String::new(),
+            },
+        });
+    }
+    let nb_cls = classify_clicks_pamguard(
+        &nb_sig,
+        fs_nb,
+        &nb_clicks,
+        PamGuardClickPreset::NbhfPorpoiseKogia,
+    );
+    let nb_matched = nb_cls
+        .iter()
+        .filter(|c| {
+            let s = c.species_class.to_lowercase();
+            s.contains("nbhf") || s.contains("porpoise")
+        })
+        .count();
+    // 96 kHz Nyquist guard for NBHF (Nyquist 48 kHz < 110 kHz NBHF band -> 0 matches!)
+    let nb_nyq_cls = classify_clicks_pamguard(
+        &rv_reef[..48_000],
+        96_000.0,
+        &[ClickDetection {
+            peak_time_sec: 0.16,
+            pk_pk_amplitude: 0.76,
+            peak_freq_hz: 36_000.0,
+            ici_ms: None,
+            snr_db: 24.0,
+            event: DetectionEvent {
+                start_sec: 0.159,
+                end_sec: 0.161,
+                low_freq_hz: 20_000.0,
+                high_freq_hz: 45_000.0,
+                peak_freq_hz: Some(36_000.0),
+                snr_db: 24.0,
+                confidence: 0.9,
+                label: "Click".into(),
+                detector: "SPICE".into(),
+                notes: String::new(),
+            },
+        }],
+        PamGuardClickPreset::NbhfPorpoiseKogia,
+    );
+    let nb_nyq_matched = nb_nyq_cls
+        .iter()
+        .filter(|c| {
+            let s = c.species_class.to_lowercase();
+            s.contains("nbhf") || s.contains("porpoise")
+        })
+        .count();
+    let bk_nb_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // 6.8 (#44) Gordon (1991) & Growcott et al. (2011) Sperm Whale IPI Multi-Point Table
+    let t0 = Instant::now();
+    let fs_ipi = 48_000.0_f64;
+    let target_ipis_ms = [2.5_f64, 4.0, 5.0, 6.0, 7.0];
+    let mut ipi_table = Vec::new();
+    for &ipi_target in &target_ipis_ms {
+        let mut clicks = Vec::new();
+        for _ in 0..8usize {
+            let mut w = vec![0.0_f64; 1024];
+            for (p_idx, &amp) in [1.0_f64, 0.62, 0.34, 0.16].iter().enumerate() {
+                let c = 120.0 + (p_idx as f64) * ipi_target * 0.001 * fs_ipi;
+                for (i, slot) in w.iter_mut().enumerate() {
+                    let dt = (i as f64 - c) / fs_ipi;
+                    let env = (-0.5 * (dt / 0.00014).powi(2)).exp();
+                    *slot += amp * env * (TAU * 7_500.0 * dt).sin();
+                }
+            }
+            clicks.push(w);
+        }
+        let res = estimate_sperm_whale_ipi(&clicks, fs_ipi).expect("sperm ipi table");
+        ipi_table.push(json!({
+            "target_ipi_ms": ipi_target,
+            "measured_ipi_ms": res.ipi_ms,
+            "growcott_m": res.body_length_m,
+            "gordon_m": res.gordon_body_length_m,
+            "confidence": res.confidence,
+        }));
+    }
+    let ipi_table_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    json!({
+        "welch_iso18405": {
+            "fs": fs_w,
+            "signal": sig_w,
+            "welch_freqs": welch_mean.freqs_hz,
+            "welch_psd_linear": welch_mean.psd_linear,
+            "sel_metrics": sel_m,
+            "median_noise_psd_db": welch_med.psd_db,
+            "mean_noise_psd_db": welch_mean_noise.psd_db,
+            "chi2_2_m128": chi2_2_m128,
+            "chi2_2_asymp": chi2_2_asymp,
+            "chi2_1_asymp": chi2_1_asymp,
+            "runtime_ms": welch_ms,
+        },
+        "hms_martin2021": {
+            "hms_bins": hms_bins,
+            "dec_bins": dec_bins,
+            "runtime_ms": hms_ms,
+        },
+        "pcen_lostanlen2019": {
+            "ntime": pcen_nt,
+            "nfreq": pcen_nf,
+            "sr": pcen_sr,
+            "hop": pcen_hop,
+            "cfg": pcen_cfg,
+            "input": pcen_in,
+            "output": pcen_out,
+            "runtime_ms": pcen_ms,
+        },
+        "ecoacoustic_indices": {
+            "freqs_hz": eco_spec.freqs_hz,
+            "ntime": eco_spec.ntime,
+            "nfreq": eco_spec.nfreq,
+            "psd_linear": eco_spec.psd_linear,
+            "psd_db_f32": eco_spec.psd_db_f32,
+            "indices": eco_idx,
+            "runtime_ms": eco_ms,
+        },
+        "spice_au1993": {
+            "detected_count": sp_out.clicks.len(),
+            "expected_count": sp_click_times.len(),
+            "f_khz": sp_out.f_khz,
+            "first_waveform": sp_first_wave,
+            "first_spectrum_db": sp_first_spec,
+            "au_metrics": au_metrics,
+            "sr": fs_sp,
+            "runtime_ms": spice_au_ms,
+        },
+        "shrimp_cavitation_veto": {
+            "gauss_kurtosis": veto_gauss.excess_kurtosis_2_20khz,
+            "reef_kurtosis": veto_reef.excess_kurtosis_2_20khz,
+            "impulses_blanked": veto_reef.impulses_blanked,
+            "spice_without_veto": sp_no_veto.clicks.len(),
+            "spice_with_veto": sp_with_veto_count,
+            "dolph_kept": dolph_kept,
+            "dolph_total": dolph_times.len(),
+            "runtime_ms": shrimp_veto_ms,
+        },
+        "beaked_nbhf_clicks": {
+            "beaked_matched": bk_matched,
+            "beaked_total": bk_times.len(),
+            "nbhf_matched": nb_matched,
+            "nbhf_total": nb_times.len(),
+            "nbhf_96k_nyquist_guard_matched": nb_nyq_matched,
+            "runtime_ms": bk_nb_ms,
+        },
+        "sperm_ipi_table": {
+            "rows": ipi_table,
+            "runtime_ms": ipi_table_ms,
+        },
+    })
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
@@ -2341,6 +2853,7 @@ fn main() {
         "domain3_detectors_dsp": domain3_detectors_dsp_probes(),
         "domain4_io": domain4_io_probes(&out_dir, wav_pcm16.as_deref(), wav_f32.as_deref()),
         "domain5_surface": domain5_surface_probes(&out_dir),
+        "domain6_literature": domain6_literature_benchmarks(),
     });
 
     std::fs::write(

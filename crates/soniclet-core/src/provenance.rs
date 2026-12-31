@@ -26,13 +26,19 @@ pub struct GoldStandardProvenance {
     pub one_to_one_all_features: Vec<OneToOneFeatureProof>,
 }
 
-/// Complete 1-on-1 external cross-tool verification entry spanning all AI/ML, DSP, Detector,
-/// Localization, Archival I/O, and Cross-Surface modules.
+/// Complete 1-on-1 external cross-tool & peer-reviewed literature verification entry spanning all
+/// AI/ML, DSP, Detector, Localization, Archival I/O, and Cross-Surface modules.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OneToOneFeatureProof {
     pub id: String,
     pub domain: String,
     pub module_name: String,
+    #[serde(default)]
+    pub paper_citation: String,
+    #[serde(default)]
+    pub paper_doi_or_standard: String,
+    #[serde(default)]
+    pub published_benchmark: String,
     pub soniclet_value: String,
     pub reference_tool: String,
     pub reference_value: String,
@@ -225,14 +231,31 @@ mod tests {
             "All 12 1-to-1 cross-tool proof entries must pass"
         );
         assert!(
-            prov.one_to_one_all_features.len() >= 34,
-            "Expected >= 34 complete 1-on-1 all-feature proofs, found {}",
+            prov.one_to_one_all_features.len() >= 44,
+            "Expected >= 44 complete 1-on-1 all-feature & published-paper proofs, found {}",
             prov.one_to_one_all_features.len()
         );
         assert!(
             prov.one_to_one_all_features.iter().all(|e| e.passed),
             "All complete 1-on-1 all-feature proofs must pass"
         );
+        for e in &prov.one_to_one_all_features {
+            assert!(
+                !e.paper_citation.trim().is_empty(),
+                "Missing paper_citation on 1-on-1 proof '{}'",
+                e.id
+            );
+            assert!(
+                !e.paper_doi_or_standard.trim().is_empty(),
+                "Missing paper_doi_or_standard on 1-on-1 proof '{}'",
+                e.id
+            );
+            assert!(
+                !e.published_benchmark.trim().is_empty(),
+                "Missing published_benchmark on 1-on-1 proof '{}'",
+                e.id
+            );
+        }
         let domains: HashSet<&str> = prov
             .one_to_one_all_features
             .iter()

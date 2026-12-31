@@ -363,7 +363,7 @@ def main() -> int:
     one_to_one_updated = False
     if args.sync and not args.check and one_to_one_data is not None:
         new_entries = one_to_one_data.get("entries", [])
-        if isinstance(new_entries, list) and len(new_entries) >= 34:
+        if isinstance(new_entries, list) and len(new_entries) >= 44:
             if prov.get("one_to_one_all_features") != new_entries:
                 prov["one_to_one_all_features"] = new_entries
                 one_to_one_updated = True
@@ -411,7 +411,7 @@ def main() -> int:
     if one_to_one_data is not None:
         measured_1to1 = one_to_one_data.get("entries", [])
         reg_1to1 = prov.get("one_to_one_all_features", [])
-        # Compare cross-platform invariants (id, module_name, domain, repro_anchor, passed)
+        # Compare cross-platform invariants (id, module_name, domain, paper_citation, paper_doi_or_standard, repro_anchor, passed)
         # so OS-dependent pip patch versions and glibc/MSVC 1-ULP formatting do not cause false drift.
         def _canonical_1to1(items: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
             return [
@@ -419,6 +419,8 @@ def main() -> int:
                     it.get("id"),
                     it.get("module_name"),
                     it.get("domain"),
+                    it.get("paper_citation"),
+                    it.get("paper_doi_or_standard"),
                     it.get("repro_anchor"),
                     bool(it.get("passed")),
                 )

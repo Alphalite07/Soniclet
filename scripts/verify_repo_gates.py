@@ -269,11 +269,20 @@ def check_one_to_one_provenance() -> tuple[bool, str]:
         )
     )
     entries = prov.get("one_to_one_all_features", [])
-    if len(entries) < 34:
-        return False, f"Expected >= 34 one_to_one_all_features entries, found {len(entries)}"
+    if len(entries) < 44:
+        return False, f"Expected >= 44 one_to_one_all_features entries, found {len(entries)}"
     failed = [e.get("id") for e in entries if not e.get("passed")]
     if failed:
         return False, f"Failed one_to_one_all_features entries: {failed}"
+    missing_lit = [
+        e.get("id")
+        for e in entries
+        if not str(e.get("paper_citation", "")).strip()
+        or not str(e.get("paper_doi_or_standard", "")).strip()
+        or not str(e.get("published_benchmark", "")).strip()
+    ]
+    if missing_lit:
+        return False, f"Missing peer-reviewed citation metadata on entries: {missing_lit}"
     req_domains = {
         "AI & ML Studio",
         "Core DSP & ISO 18405",
@@ -287,8 +296,57 @@ def check_one_to_one_provenance() -> tuple[bool, str]:
         return False, f"Missing 1-on-1 proof domains: {missing}"
     return (
         True,
-        f"{len(entries)}/{len(entries)} 1-on-1 All-AI & All-Features proofs verified across 5 domains",
+        f"{len(entries)}/{len(entries)} 1-on-1 Published-Paper & Cross-Tool proofs verified across 5 domains",
     )
+
+
+def check_pdfs_and_markdown_tables() -> tuple[bool, str]:
+    req_pdfs = [
+        "Tutorial.pdf",
+        "Verification_Dossier.pdf",
+        "Literature_Validation_and_Paper_Proof.pdf",
+        "Engineering_Chronicle.pdf",
+    ]
+    errors: list[str] = []
+    for pdf in req_pdfs:
+        p_doc = REPO_ROOT / "docs" / pdf
+        p_ui = REPO_ROOT / "ui" / "public" / "docs" / pdf
+        if not p_doc.is_file() or not p_doc.read_bytes().startswith(b"%PDF-1."):
+            errors.append(f"Missing or invalid PDF: docs/{pdf}")
+        if not p_ui.is_file() or p_ui.stat().st_size != p_doc.stat().st_size:
+            errors.append(f"Out-of-sync UI PDF: ui/public/docs/{pdf}")
+
+    # Verify 0 unescaped Markdown table column mismatches across README.md and docs/*.md
+    md_files = [REPO_ROOT / "README.md"] + sorted((REPO_ROOT / "docs").glob("*.md"))
+    for md in md_files:
+        lines = md.read_text(encoding="utf-8", errors="replace").splitlines()
+        in_table = False
+        header_pipes = 0
+        in_code = False
+        for idx, line in enumerate(lines, start=1):
+            s = line.strip()
+            if s.startswith("```"):
+                in_code = not in_code
+                in_table = False
+                continue
+            if in_code:
+                continue
+            if s.startswith("|") and s.endswith("|"):
+                p = sum(1 for i, ch in enumerate(s) if ch == "|" and (i == 0 or s[i - 1] != "\\"))
+                if not in_table:
+                    in_table = True
+                    header_pipes = p
+                elif p != header_pipes:
+                    errors.append(
+                        f"Markdown table column mismatch {md.relative_to(REPO_ROOT).as_posix()}:{idx} "
+                        f"(expected {header_pipes} pipes, got {p})"
+                    )
+            else:
+                in_table = False
+
+    if errors:
+        return False, "; ".join(errors[:6])
+    return True, f"All 4 PDFs synced (docs/ == ui/public/docs/) & 0 Markdown table mismatches across {len(md_files)} docs"
 
 
 def main() -> int:
@@ -300,7 +358,8 @@ def main() -> int:
         ("4. Case-exact Markdown & workflow links", check_case_exact_links(tracked)),
         ("5. Zero privacy / local path leaks", check_privacy_leaks(tracked)),
         ("6. Identity & test count sync", check_identity_and_test_count_sync()),
-        ("7. Complete 1-on-1 All-AI & Feature provenance", check_one_to_one_provenance()),
+        ("7. Complete 1-on-1 Published-Paper provenance", check_one_to_one_provenance()),
+        ("8. 4-PDF sync & Markdown table integrity", check_pdfs_and_markdown_tables()),
     ]
     failed = 0
     for name, (ok, detail) in gates:

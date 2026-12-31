@@ -165,6 +165,9 @@ export const ProofHubView: React.FC<ProofHubViewProps> = ({
       return (
         row.module_name.toLowerCase().includes(q) ||
         row.domain.toLowerCase().includes(q) ||
+        (row.paper_citation ?? '').toLowerCase().includes(q) ||
+        (row.paper_doi_or_standard ?? '').toLowerCase().includes(q) ||
+        (row.published_benchmark ?? '').toLowerCase().includes(q) ||
         row.reference_tool.toLowerCase().includes(q) ||
         row.delta_or_error.toLowerCase().includes(q) ||
         row.detail.toLowerCase().includes(q) ||
@@ -260,7 +263,7 @@ export const ProofHubView: React.FC<ProofHubViewProps> = ({
               [2, '2. Validation Results & Methodology'],
               [3, '3. Real-World Datasets'],
               [4, `4. References & Credits (${references.length})`],
-              [5, `5. 1-to-1 Cross-Tool & AI Proof (${oneToOneAll.length || 36} Modules)`],
+              [5, `5. 1-to-1 Cross-Tool & Paper Proof (${oneToOneAll.length || 44} Modules)`],
             ] as const
           ).map(([id, label]) => (
             <button
@@ -293,6 +296,7 @@ export const ProofHubView: React.FC<ProofHubViewProps> = ({
                 {[
                   ['Tutorial.pdf', 'Complete Tutorial (PDF)'],
                   ['Verification_Dossier.pdf', 'Verification Dossier (PDF)'],
+                  ['Literature_Validation_and_Paper_Proof.pdf', 'Literature Validation & Paper Proof (PDF)'],
                   ['Engineering_Chronicle.pdf', 'Engineering Chronicle (PDF)'],
                 ].map(([file, label]) => (
                   <button
@@ -651,14 +655,14 @@ export const ProofHubView: React.FC<ProofHubViewProps> = ({
                     <div className="flex flex-wrap items-center gap-2">
                       <ShieldCheck className="w-5 h-5 text-[var(--ok)] shrink-0" />
                       <h2 className="text-[14px] font-semibold text-[var(--text-primary)] m-0">
-                        Complete 1-on-1 Cross-Tool Proof Matrix — All AI &amp; All Features
+                        Complete 1-on-1 Published-Paper &amp; Cross-Tool Proof Matrix — All AI &amp; All Features
                       </h2>
                       <span className="px-2 py-0.5 rounded-xs text-[10px] font-mono-num font-semibold bg-[var(--ok-soft)] text-[var(--ok)] border border-[var(--ok)]/30">
-                        {oneToOneAll.filter((r) => r.passed).length} / {oneToOneAll.length} PASS · 5 DOMAINS
+                        {oneToOneAll.filter((r) => r.passed).length} / {oneToOneAll.length} PASS · PEER-REVIEWED &amp; CROSS-TOOL
                       </span>
                     </div>
                     <p className="text-[11px] text-[var(--text-muted)] m-0 leading-relaxed max-w-4xl">
-                      Reproducible 1-on-1 external verification across 100% of Soniclet&apos;s AI/ML Studio (ROCCA 50 + RF/OOD, Agile MLP + Hard-Negative Mining, 2D Spec CNN, live Microsoft ONNX Runtime classifiers &amp; 2D segmentation masks, Jacobi PCA + Chinese Whispers, scikit-learn Eval/Calibration, delphinID Fusion, Geo-Prior), Localization &amp; Sonar Physics, PAMGuard Detectors, Core DSP (librosa Mel, SPWVD, HPSS, YIN, Wiener), External Third-Party Archival I/O (scipy.io.loadmat, ElementTree, struct.unpack, scipy.io.wavfile), and Flowchart/CLI Parity.
+                      Reproducible 1-on-1 validation anchored to live-verified peer-reviewed papers &amp; standards (ISO 18405, Welch 1967, Merchant 2015, Martin 2021, Lostanlen 2019, Au 1993, Frasier 2017, Oswald 2007, Breiman 2001, Davis &amp; Goadrich 2006, Rankin 2024, Kahl 2021, Webber/Gillespie 2022, Francois-Garrison 1982, Mackenzie 1981, Gordon 1991, Growcott 2011, Roch 2016) AND external libraries (SciPy, scikit-learn, librosa, ONNX Runtime, loadmat, ElementTree).
                     </p>
                   </div>
                 </div>
@@ -735,13 +739,19 @@ export const ProofHubView: React.FC<ProofHubViewProps> = ({
                             key={row.id}
                             className="hover:bg-[var(--bg-hover)]/70 transition-colors align-top"
                           >
-                            <td className="px-2 py-1.5 max-w-[200px]">
+                            <td className="px-2 py-1.5 max-w-[230px]">
                               <div className="font-semibold text-[var(--text-primary)] leading-snug">
                                 {row.module_name}
                               </div>
+                              {row.paper_citation && (
+                                <div className="text-[9.5px] text-[var(--accent)] leading-tight mt-0.5">
+                                  {row.paper_citation}
+                                  {row.paper_doi_or_standard ? ` · ${row.paper_doi_or_standard}` : ''}
+                                </div>
+                              )}
                               <div
-                                className="text-[9px] font-mono-num text-[var(--text-muted)] truncate max-w-[185px]"
-                                title={row.repro_anchor}
+                                className="text-[9px] font-mono-num text-[var(--text-muted)] truncate max-w-[215px]"
+                                title={row.published_benchmark || row.repro_anchor}
                               >
                                 {row.repro_anchor}
                               </div>

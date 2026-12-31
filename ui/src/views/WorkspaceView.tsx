@@ -953,7 +953,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   const applyDetectorDefaults = (id: string, nyq: number) => {
     const opt = DETECTOR_OPTIONS.find((d) => d.id === id);
     if (!opt) return;
-    const clampedLo = Math.max(1, Math.min(Math.round(nyq * 0.75), opt.defLowHz));
+    const adaptiveDefLowHz = (id === 'bled' || id === 'gpl') && nyq <= 2500 ? 15 : opt.defLowHz;
+    const clampedLo = Math.max(1, Math.min(Math.round(nyq * 0.75), adaptiveDefLowHz));
     const clampedHi = Math.max(clampedLo + 10, Math.min(Math.round(nyq * 0.98), opt.defHighHz));
     setDetLowHz(clampedLo);
     setDetHighHz(clampedHi);

@@ -3338,6 +3338,9 @@ export interface OneToOneFeatureProof {
   id: string;
   domain: string;
   module_name: string;
+  paper_citation?: string;
+  paper_doi_or_standard?: string;
+  published_benchmark?: string;
   soniclet_value: string;
   reference_tool: string;
   reference_value: string;

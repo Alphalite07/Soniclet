@@ -6,6 +6,7 @@ import { TUTORIAL_CHAPTERS } from '../data/presets';
 const PDF_DOCS = [
   { file: 'Tutorial.pdf', label: 'Complete Tutorial (PDF)' },
   { file: 'Verification_Dossier.pdf', label: 'Verification Dossier (PDF)' },
+  { file: 'Literature_Validation_and_Paper_Proof.pdf', label: 'Literature Validation & Paper Proof (PDF)' },
   { file: 'Engineering_Chronicle.pdf', label: 'Engineering Chronicle (PDF)' },
 ];
 

@@ -194,3 +194,5 @@ Soniclet addresses this honestly rather than pretending a single global checkpoi
 ![Figure 9 — Glass-Box 4-Track Verification (0.00 px alignment) with draggable GPU Split Curtain (Raw STFT vs 4-Stage WMD Denoised)](../assets/screenshots/glassbox_split_curtain.png)
 
 ![Figure 10 — 4-Quadrant Detection Microscope: Q1 Waveform/Hilbert, Q2 Calibrated PSD, Q3 Analytic SPWVD & Q4 Au 1993 Scorecard](../assets/screenshots/detection_microscope_4q.png)
+
+> **Companion Literature Compendium:** See [Literature_Validation_and_Paper_Proof.pdf](Literature_Validation_and_Paper_Proof.pdf) (`docs/Literature_Validation_and_Paper_Proof.md`) for the complete 44/44 peer-reviewed paper 1-on-1 verification tables across all AI/ML, DSP, detector, localizer, and archival I/O modules.

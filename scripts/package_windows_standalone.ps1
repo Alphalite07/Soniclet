@@ -11,6 +11,7 @@ New-Item -ItemType Directory -Force -Path "ui\public\docs" | Out-Null
 foreach ($pdf in @(
     "Tutorial.pdf",
     "Verification_Dossier.pdf",
+    "Literature_Validation_and_Paper_Proof.pdf",
     "Engineering_Chronicle.pdf"
 )) {
     if (Test-Path "docs\$pdf") {

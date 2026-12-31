@@ -89,6 +89,230 @@ def ref_versions() -> dict[str, str]:
     }
 
 
+LITERATURE_META: dict[str, tuple[str, str, str]] = {
+    "ai-rocca-50": (
+        "Oswald et al. (2007), JASA 122(1), 587-595",
+        "DOI: 10.1121/1.2743157",
+        "50-feature whistle contour vector (inflections, steps, sweep slopes, min/max/start/end Hz)",
+    ),
+    "ai-rocca-rf-ood": (
+        "Breiman (2001), Machine Learning 45(1), 5-32; Oswald et al. (2007), JASA",
+        "DOI: 10.1023/A:1010933404324",
+        "Bootstrap bagged decision-tree ensemble accuracy, probability sum = 1.0 & Unknown_OOD gating",
+    ),
+    "ai-agile-mlp-math": (
+        "Kahl et al. (2021), Ecol. Inform. 61, 101236; Palmer (2023), YAWN",
+        "DOI: 10.1016/j.ecoinf.2021.101236",
+        "2-layer ReLU/Softmax MLP forward pass & exact central finite-difference backprop gradients",
+    ),
+    "ai-hard-negative-mining": (
+        "Palmer (2023), SoundAnalytics/YAWN; Bergler et al. (2019), Sci. Rep. 9",
+        "DOI: 10.1038/s41598-019-47335-w",
+        "Zero-leakage guard-band (>= 0.5 s) hard-negative mining & +/-25% time-shift jitter F1 lift",
+    ),
+    "ai-spec-cnn-math": (
+        "Kirsebom et al. (2020), JASA 147(4), 2636-2646; Bergler et al. (2019), Sci. Rep.",
+        "DOI: 10.1121/10.0001132",
+        "2D spectrogram Conv2D-ReLU-MaxPool-GAP exact forward correlation & backprop gradient parity",
+    ),
+    "ai-onnx-classifiers": (
+        "Kirsebom et al. (2020), JASA 147(4), 2636-2646; ONNX IR v7 Spec",
+        "DOI: 10.1121/10.0001132",
+        "Cross-runtime ONNX IR v7 inference tensor identity (Rust tract-onnx vs Microsoft onnxruntime)",
+    ),
+    "ai-onnx-seg2d-mask": (
+        "Palmer (2023), SoundAnalytics/YAWN; Gillespie et al. (2013), JASA 133(1)",
+        "DOI: 10.1121/1.4816555",
+        "2D ONNX segmentation probability mask parity, 8-connected ridge extraction & IoU = 1.000",
+    ),
+    "ai-pca-similarity-cw": (
+        "Pearson (1901), Phil. Mag.; Golub & Van Loan (2013); Biemann (2006), ACL W06-3812",
+        "DOI: 10.56021/9781421407944",
+        "Exact cyclic Jacobi PCA orthogonality/EVR (vs sklearn) & Chinese Whispers graph clustering ARI",
+    ),
+    "ai-eval-metrics": (
+        "Davis & Goadrich (2006), ICML 233-240",
+        "DOI: 10.1145/1143844.1143874",
+        "Exact step-function PR-AUC (AP), ROC-AUC, Macro-F1, ECE & temperature-scaling NLL reduction",
+    ),
+    "ai-encounter-fusion": (
+        "Rankin et al. (2024), Ecol. Inform. 80, 102511",
+        "DOI: 10.1016/j.ecoinf.2024.102511",
+        "Multi-detector encounter-level Bayesian log-odds fusion & Contact Collator accuracy lift",
+    ),
+    "ai-geo-prior": (
+        "Kahl et al. (2021), Ecol. Inform. 61, 101236",
+        "DOI: 10.1016/j.ecoinf.2021.101236",
+        "Circular week + geographic Lat/Lon species occurrence prior reweighting & out-of-range gating",
+    ),
+    "loc-stereo-gcc-phat": (
+        "Knapp & Carter (1976), IEEE Trans. ASSP 24(4), 320-327",
+        "DOI: 10.1109/TASSP.1976.1162830",
+        "Generalized Cross-Correlation with Phase Transform (GCC-PHAT) sub-sample TDOA & bearing angle",
+    ),
+    "loc-2d-tdoa-beamformer": (
+        "Spiesberger & Fristrup (1990), Am. Nat. 135(1), 107-153",
+        "DOI: 10.1086/285035",
+        "2D hyperbolic Gauss-Newton TDOA solver & 0-180 deg delay-and-sum steered beamformer peak",
+    ),
+    "loc-3d-tdoa-crlb": (
+        "Wahlberg et al. (2001), JASA 109(1), 397-406; Spiesberger & Fristrup (1990)",
+        "DOI: 10.1121/1.1329619",
+        "3D volumetric TDOA, 4-hydrophone dual-root disambiguation & Fisher CRLB 95% ellipsoid coverage",
+    ),
+    "loc-tma-kalman-rts": (
+        "Rauch, Tung, & Striebel (1965), AIAA J. 3(8), 1445-1450; Thode (2004), JASA 116(1)",
+        "DOI: 10.2514/3.3166",
+        "Bearings-only TMA L/R maneuver disambiguation & exact RTS backward-pass Kalman smoother",
+    ),
+    "loc-multipath-range": (
+        "Thode (2004), JASA 116(1), 245-253; Nosal & Frazer (2006), Appl. Acoust. 67",
+        "DOI: 10.1121/1.1758972",
+        "Lloyd-mirror surface-reflected image-source slant-range & depth inversion from multipath lag",
+    ),
+    "phys-sonar-absorption-speed": (
+        "Francois & Garrison (1982a/b), JASA 72; Mackenzie (1981), JASA 70(3), 807-812",
+        "DOI: 10.1121/1.388673",
+        "3-term boric/MgSO4/water absorption alpha(f,T,S,pH,z) & 9-term sound speed c(T,S,z) check points",
+    ),
+    "det-mht-click-train": (
+        "Webber, Gillespie et al. (2022), Methods Ecol. Evol. 13(9); Gillespie et al. (2026), JASA",
+        "DOI: 10.1111/2041-210X.13907",
+        "Multi-Hypothesis Tracking (MHT) chi^2 ICI click-train separation with shrimp & echo rejection",
+    ),
+    "det-matched-template": (
+        "Gillespie et al. (2026), JASA; Soldevilla et al. (2008), JASA 124(1), 609-624",
+        "DOI: 10.1121/10.0042245",
+        "Zero-mean normalized cross-correlation (NCC) click waveform template match/reject classifier",
+    ),
+    "det-wmd-4stage-crossing": (
+        "Gillespie et al. (2013), JASA 133(1), 547-557",
+        "DOI: 10.1121/1.4816555",
+        "4-stage whistle denoiser (median/mean/Gauss/click removal) & kinematic X-crossing de-crossing",
+    ),
+    "det-gpl-bled": (
+        "Helble et al. (2012), JASA 131(4), 2682-2699; Cortopassi (2006), Cornell Raven Pro",
+        "DOI: 10.1121/1.3685790",
+        "Generalized Power Law (GPL) whitened sum-power & Band-Limited Energy Detector (BLED) F1 = 1.000",
+    ),
+    "dsp-spwvd-analytic": (
+        "Cohen (1989), Proc. IEEE 77(7); Auger & Flandrin (1995), IEEE TSP 43(5), 1068-1089",
+        "DOI: 10.1109/78.382394",
+        "Analytic-signal Smoothed Pseudo Wigner-Ville Distribution (SPWVD) chirp ridge & scale invariance",
+    ),
+    "dsp-mel-librosa": (
+        "Slaney (1998), Interval Research Tech. Rep. 1998-010; librosa.filters.mel",
+        "Interval TR 1998-010",
+        "HTK Mel scale (2595*log10(1+f/700)) with Slaney area-normalized triangular filterbank parity",
+    ),
+    "dsp-zero-phase-fft-filter": (
+        "Gustafsson (1996), IEEE TSP 44(4), 988-992; Gillespie et al. (2026), JASA",
+        "DOI: 10.1109/78.492552",
+        "Zero-phase arbitrary frequency-response FFT filter (0-sample group delay & >= 60 dB stopband)",
+    ),
+    "det-nonlinear-nlp": (
+        "Wilden et al. (1998), Bioacoustics 9; Fitch et al. (2002), Anim. Behav. 63; Sun (2002)",
+        "DOI: 10.1080/09524622.1998.9753394",
+        "5 nonlinear vocalization phenomena (SHR, biphonation, freq jump, chaos, burst-pulse) + 0 null FP",
+    ),
+    "dsp-hpss": (
+        "FitzGerald (2010), Proc. 13th Int. Conf. Digital Audio Effects (DAFx-10)",
+        "DAFx-10 (Arrow TU Dublin 67)",
+        "Median-filter Wiener-mask Harmonic-Percussive Source Separation partition-of-unity & SNR gain",
+    ),
+    "dsp-pitch-yin-hnr": (
+        "de Cheveigne & Kawahara (2002), JASA 111(4), 1917-1930",
+        "DOI: 10.1121/1.1458024",
+        "YIN cumulative mean normalized difference f0 estimator (MAE < 3 Hz) & autocorrelation HNR",
+    ),
+    "dsp-cwt-cepstrogram": (
+        "Torrence & Compo (1998), Bull. Am. Meteorol. Soc. 79(1), 61-78",
+        "DOI: 10.1175/1520-0477(1998)079<0061:APGTWA>2.0.CO;2",
+        "Analytic Morlet Continuous Wavelet Transform ridge tracking & power cepstrum quefrency peak",
+    ),
+    "dsp-wiener-denoise": (
+        "Ephraim & Malah (1984), IEEE Trans. ASSP 32(6), 1109-1121",
+        "DOI: 10.1109/TASSP.1984.1164453",
+        "Odd-reflection-padded STFT Wiener spectral-gating denoiser (waveform parity & >= +6 dB SNR gain)",
+    ),
+    "det-specialized-suite": (
+        "Sirovic et al. (2004), DSR-II; Mellinger & Clark (2000), JASA; Wenz (1962), JASA",
+        "DOI: 10.1016/j.dsr2.2004.08.005",
+        "Fin Whale 20 Hz, Airgun, Ship/Wenz, Fish Chorus, VAD & 2D ZNCC XCorr active TP + 0/6 null FP",
+    ),
+    "io-tpws-matlab": (
+        "Solsona-Berga et al. (2020), PLOS Comput. Biol. 16(1), e1007598",
+        "DOI: 10.1371/journal.pcbi.1007598",
+        "MATLAB Level-5 TPWS1.mat MTT/MPP/MSN/MSP/f binary array schema verified via scipy.io.loadmat",
+    ),
+    "io-tethys-xml-multipart": (
+        "Roch et al. (2016), Ecol. Inform. 31, 122-136",
+        "DOI: 10.1016/j.ecoinf.2015.12.002",
+        "Tethys XML Detections schema (>100k multi-part auto-chunking + ITIS TSN binomial mapping)",
+    ),
+    "io-pgdf-binary": (
+        "Gillespie et al. (2008, 2026), PAMGuard Binary File Format v6 Spec",
+        "DOI: 10.1121/10.0042245",
+        "Big-endian PAMGuard .pgdf header/chunk/footer binary spec verified via Python struct.unpack",
+    ),
+    "io-raven-tf-wav": (
+        "Wiggins & Hildebrand (2007), IEEE UT; Cortopassi (2006), Cornell Raven Pro",
+        "DOI: 10.1109/UT.2007.370760",
+        "Cornell Raven Pro Selection Table TSV round-trip & PCM16/Float32 RIFF WAV bit-exact parity",
+    ),
+    "surf-flowchart-dag-parity": (
+        "Gillespie et al. (2026), JASA; Saravanan (2027), Soniclet v1.0.0",
+        "DOI: 10.5281/zenodo.25562296",
+        "Directed Acyclic Graph (DAG) visual pipeline topological execution vs direct Rust core API",
+    ),
+    "surf-cli-core-parity": (
+        "Saravanan (2027), Soniclet v1.0.0 (2027)",
+        "DOI: 10.5281/zenodo.25562296",
+        "Compiled soniclet-cli detect & 20/20 verify JSON stdout purity vs direct Rust core API",
+    ),
+    "dsp-welch-iso18405": (
+        "Welch (1967), IEEE Trans. Audio; ISO 18405:2017; Merchant et al. (2015), MEE 6(3)",
+        "ISO 18405:2017 / DOI: 10.1111/2041-210X.12330",
+        "Parseval Welch PSD, ISO 18405 SPL/SEL & exact chi^2_2 (+1.5917 dB) / chi^2_1 median bias",
+    ),
+    "dsp-hms-martin2021": (
+        "Martin et al. (2021), JASA 149(1), 241-251; IEC 61260-1:2014",
+        "DOI: 10.1121/10.0003324",
+        "Hybrid Millidecade Spectra (1 Hz <=434 Hz + 10^(m/1000) seam) & base-10 decidecade G=10^(3/10)",
+    ),
+    "dsp-pcen-lostanlen2019": (
+        "Wang et al. (2017), IEEE ICASSP; Lostanlen et al. (2019), IEEE SPL 26(1), 39-43",
+        "DOI: 10.1109/LSP.2018.2878620",
+        "Per-Channel Energy Normalization P=(E/(eps+M)^alpha + delta)^r - delta^r vs live librosa.pcen",
+    ),
+    "dsp-ecoacoustic-indices": (
+        "Pieretti et al. (2011), Ecol. Indic.; Villanueva-Rivera (2011); Boelman (2007); Kasten (2012)",
+        "DOI: 10.1016/j.ecolind.2010.11.005",
+        "Exact ACI, ADI (Shannon H'), AEI (Gini), Bioacoustic Index (BI) & NDSI [-1,+1] equations",
+    ),
+    "det-spice-au1993-metrics": (
+        "Frasier et al. (2017), PLOS Comput. Biol. 13(12); Au (1993), The Sonar of Dolphins",
+        "DOI: 10.1371/journal.pcbi.1005823",
+        "SPICE click detection & Au (1993) click biometrics (fp, fc, BW_rms, -3/-10 dB BW, Q, D95)",
+    ),
+    "det-shrimp-cavitation-veto": (
+        "Au & Banks (1998), JASA 103(1); Versluis et al. (2000), Science 289; Lillis et al. (2017)",
+        "DOI: 10.1126/science.289.5487.2114",
+        "Versluis 2-20 kHz kurtosis kappa, Au & Banks LF-anchor cavitation veto & monotonic click preservation",
+    ),
+    "det-beaked-nbhf-clicks": (
+        "Zimmer et al. (2005), JASA; Baumann-Pickering et al. (2013), JASA; Kyhn et al. (2013), PLOS ONE",
+        "DOI: 10.1121/1.4817832",
+        "192 kHz Ziphiidae FM upsweep (25-48 kHz), 288 kHz NBHF (130 kHz) & 96 kHz Nyquist guard (0 FP)",
+    ),
+    "det-sperm-ipi-gordon-growcott": (
+        "Gordon (1991), J. Zool. 224(2), 301-314; Growcott et al. (2011), JASA 130(1), 568-574",
+        "DOI: 10.1121/1.3578455",
+        "Multi-point IPI [2.5..7.0 ms] cepstral recovery + Growcott & Gordon published length equations",
+    ),
+}
+
+
 def make_entry(
     entry_id: str,
     domain: str,
@@ -103,10 +327,16 @@ def make_entry(
     detail: str,
     repro_anchor: str,
 ) -> dict[str, Any]:
+    if entry_id not in LITERATURE_META:
+        raise KeyError(f"Missing peer-reviewed LITERATURE_META entry for '{entry_id}'")
+    paper_citation, paper_doi_or_standard, published_benchmark = LITERATURE_META[entry_id]
     return {
         "id": entry_id,
         "domain": domain,
         "module_name": module_name,
+        "paper_citation": paper_citation,
+        "paper_doi_or_standard": paper_doi_or_standard,
+        "published_benchmark": published_benchmark,
         "soniclet_value": soniclet_value,
         "reference_tool": reference_tool,
         "reference_value": reference_value,
@@ -1848,6 +2078,352 @@ def verify_all(data: dict[str, Any], tmp_dir: Path, wav_pcm16_ref: np.ndarray, w
             ok_cli,
             f"Compiled soniclet-cli matches Rust core detections within {cli_ts_diff:.2e} s and outputs 100% pure parseable JSON ({ver_json.get('passed_count')}/{ver_json.get('total_count')} self-test).",
             "soniclet-cli detect --json - && soniclet-cli verify --json -",
+        )
+    )
+
+    # =========================================================================
+    # DOMAIN 6 — PEER-REVIEWED PUBLISHED-PAPER BENCHMARKS (#37-#44)
+    # =========================================================================
+    d6 = data["domain6_literature"]
+
+    # 6.1 (#37) Welch (1967), ISO 18405:2017 & Merchant et al. (2015) Median-Welch chi^2 bias
+    w6 = d6["welch_iso18405"]
+    sig_w = np.asarray(w6["signal"], dtype=np.float64)
+    fs_w = float(w6["fs"])
+    _, sp_psd = signal.welch(
+        sig_w,
+        fs=fs_w,
+        window=signal.windows.hann(1024, sym=True),
+        nperseg=1024,
+        noverlap=512,
+        nfft=1024,
+        detrend=False,
+        return_onesided=True,
+        scaling="density",
+    )
+    rust_psd = np.asarray(w6["welch_psd_linear"], dtype=np.float64)
+    # Compare all bins within 120 dB of spectral peak (avoiding -330 dB numerical zero floor on pure sinusoids)
+    active_mask = sp_psd > (float(np.max(sp_psd)) * 1e-12)
+    welch_psd_err_db = float(
+        np.max(
+            np.abs(
+                10.0 * np.log10(rust_psd[active_mask])
+                - 10.0 * np.log10(sp_psd[active_mask])
+            )
+        )
+    )
+    df_w = fs_w / 1024.0
+    parseval_err_db = abs(10.0 * math.log10(float(np.sum(rust_psd) * df_w) / float(np.mean(sig_w**2))))
+    # Exact analytical Parseval power of 0.5*sin + 0.25*sin = 0.5^2/2 + 0.25^2/2 = 0.15625
+    exact_rms = math.sqrt(float(np.mean(sig_w**2)))
+    exact_spl_rms = 20.0 * math.log10(exact_rms)
+    exact_spl_pk = 20.0 * math.log10(float(np.max(np.abs(sig_w))))
+    exact_spl_pkpk = 20.0 * math.log10(float(np.max(sig_w) - np.min(sig_w)))
+    exact_sel = exact_spl_rms + 10.0 * math.log10(len(sig_w) / fs_w)
+    sm = w6["sel_metrics"]
+    iso_err = max(
+        abs(float(sm["spl_rms_db"]) - exact_spl_rms),
+        abs(float(sm["spl_peak_db"]) - exact_spl_pk),
+        abs(float(sm["spl_pk_pk_db"]) - exact_spl_pkpk),
+        abs(float(sm["sel_db"]) - exact_sel),
+    )
+    # Exact Merchant (2015) / chi^2_2 asymptotic median factor ln(2) -> +1.591745 dB & chi^2_1 factor 0.4549364 -> +3.4205 dB
+    exact_chi2_2_db = -10.0 * math.log10(math.log(2.0))
+    rust_chi2_2_db = -10.0 * math.log10(float(w6["chi2_2_asymp"]))
+    chi2_2_err_db = abs(rust_chi2_2_db - exact_chi2_2_db)
+    # Unbiased median-Welch on stationary Gaussian noise should match mean-Welch interior bins within 0.25 dB
+    med_arr = np.asarray(w6["median_noise_psd_db"], dtype=np.float64)[1:-1]
+    mean_arr = np.asarray(w6["mean_noise_psd_db"], dtype=np.float64)[1:-1]
+    med_bias_err_db = float(abs(np.mean(med_arr - mean_arr)))
+    ok_welch = (
+        welch_psd_err_db < 1e-9
+        and parseval_err_db < 1e-9
+        and iso_err < 1e-12
+        and chi2_2_err_db < 1e-3
+        and med_bias_err_db < 0.25
+    )
+    entries.append(
+        make_entry(
+            "dsp-welch-iso18405",
+            DOMAIN_CORE_DSP,
+            "Welch PSD, ISO 18405 SPL/SEL & Unbiased Median-Welch",
+            f"Parseval={parseval_err_db:.2e} dB, chi2_2=+{rust_chi2_2_db:.4f} dB",
+            f"SciPy {scipy.__version__} signal.welch + ISO 18405:2017 + chi^2_2 Exact",
+            f"exact chi^2_2=+{exact_chi2_2_db:.4f} dB, median bias={med_bias_err_db:.3f} dB",
+            f"PSD={welch_psd_err_db:.2e} dB, ISO={iso_err:.2e} dB",
+            "PSD < 1e-9 dB, ISO < 1e-12 dB, med bias < 0.25 dB",
+            w6["runtime_ms"],
+            ok_welch,
+            f"Welch PSD matches SciPy to {welch_psd_err_db:.2e} dB (Parseval={parseval_err_db:.2e} dB), ISO 18405 SPL_rms/peak/pkpk/SEL matches exact to {iso_err:.2e} dB, unbiased median-Welch bias = {med_bias_err_db:.3f} dB.",
+            "soniclet_dsp::spectral::{compute_welch_psd_with_mode, median_bias_chi2_2}",
+        )
+    )
+
+    # 6.2 (#38) Martin et al. (2021) Hybrid Millidecade Spectra (HMS) & IEC 61260-1 Decidecades
+    h6 = d6["hms_martin2021"]
+    hms_bins = h6["hms_bins"]
+    dec_bins = h6["dec_bins"]
+    # For flat PSD = 60 dB (1e6/Hz), exact band level = 60 + 10*log10(high_hz - low_hz)
+    hms_err_db = max(
+        abs(float(b["level_db"]) - (60.0 + 10.0 * math.log10(float(b["high_hz"]) - float(b["low_hz"]))))
+        for b in hms_bins
+    )
+    # Check exact Martin (2021) seam continuity (adjacent bins non-overlapping and contiguous)
+    seam_max_gap = max(
+        abs(float(hms_bins[i + 1]["low_hz"]) - float(hms_bins[i]["high_hz"]))
+        for i in range(len(hms_bins) - 1)
+    )
+    # Check IEC 61260-1 base-10 decidecade ratio G = 10^(3/10), width ratio high/low = 10^(1/10)
+    dec_err_db = max(
+        abs(float(b["level_db"]) - (60.0 + 10.0 * math.log10(float(b["high_hz"]) - float(b["low_hz"]))))
+        for b in dec_bins
+    )
+    dec_ratio_err = max(
+        abs((float(b["high_hz"]) / float(b["low_hz"])) - (10.0 ** 0.1))
+        for b in dec_bins
+        if float(b["low_hz"]) > 1.0 and float(b["high_hz"]) < 3999.0
+    )
+    ok_hms = (
+        len(hms_bins) > 1000
+        and len(dec_bins) >= 20
+        and hms_err_db < 1e-9
+        and dec_err_db < 1e-9
+        and seam_max_gap < 1e-9
+        and dec_ratio_err < 1e-12
+    )
+    entries.append(
+        make_entry(
+            "dsp-hms-martin2021",
+            DOMAIN_CORE_DSP,
+            "Hybrid Millidecade Spectra (HMS) & IEC 61260-1 Decidecades",
+            f"{len(hms_bins)} HMS bins, {len(dec_bins)} decidecades",
+            "Martin et al. (2021) JASA Eq. & IEC 61260-1:2014 Base-10 Ratio",
+            "exact 60+10log10(df), seam=0 Hz, G=10^(3/10)",
+            f"HMS={hms_err_db:.2e} dB, Dec={dec_err_db:.2e} dB",
+            "level < 1e-9 dB, seam < 1e-9 Hz, ratio < 1e-12",
+            h6["runtime_ms"],
+            ok_hms,
+            f"Martin (2021) {len(hms_bins)} HMS bands (seam gap={seam_max_gap:.2e} Hz) and {len(dec_bins)} IEC 61260-1 decidecades (ratio err={dec_ratio_err:.2e}) conserve energy to {max(hms_err_db, dec_err_db):.2e} dB.",
+            "soniclet_dsp::{soundscape::compute_hybrid_millidecades, metrics::compute_decidecade_bands}",
+        )
+    )
+
+    # 6.3 (#39) Wang et al. (2017) & Lostanlen et al. (2019) PCEN vs live librosa.pcen
+    p6 = d6["pcen_lostanlen2019"]
+    p_nt, p_nf = int(p6["ntime"]), int(p6["nfreq"])
+    p_in_cm = np.asarray(p6["input"], dtype=np.float64).reshape((p_nt, p_nf))
+    # librosa.pcen expects shape (n_freq, n_time)
+    p_cfg = p6["cfg"]
+    lib_pcen = librosa.pcen(
+        p_in_cm.T,
+        sr=int(p6["sr"]),
+        hop_length=int(p6["hop"]),
+        gain=float(p_cfg["gain"]),
+        bias=float(p_cfg["bias"]),
+        power=float(p_cfg["power"]),
+        time_constant=float(p_cfg["time_constant_sec"]),
+        eps=float(p_cfg["eps"]),
+        max_size=1,
+    )
+    rust_pcen = np.asarray(p6["output"], dtype=np.float64).reshape((p_nt, p_nf)).T
+    pcen_max_diff = float(np.max(np.abs(rust_pcen - lib_pcen)))
+    ok_pcen = pcen_max_diff < 1e-10
+    entries.append(
+        make_entry(
+            "dsp-pcen-lostanlen2019",
+            DOMAIN_CORE_DSP,
+            "Per-Channel Energy Normalization (PCEN)",
+            f"32x24 matrix, burst enhanced vs flat bg",
+            f"librosa {librosa.__version__} librosa.pcen (Wang 2017 / Lostanlen 2019)",
+            "exact DF-II-T IIR + AGC + DRC formula",
+            f"max abs(Δ) = {pcen_max_diff:.2e}",
+            "max abs(Δ) < 1e-10",
+            p6["runtime_ms"],
+            ok_pcen,
+            f"Soniclet compute_pcen_matrix matches live librosa.pcen across all {p_nt * p_nf} TF cells to {pcen_max_diff:.2e}.",
+            "soniclet_dsp::pcen::compute_pcen_matrix",
+        )
+    )
+
+    # 6.4 (#40) Ecoacoustic Indices (ACI, ADI, AEI, BI, NDSI) vs Independent Equations
+    e6 = d6["ecoacoustic_indices"]
+    e_freqs = np.asarray(e6["freqs_hz"], dtype=np.float64)
+    e_nt, e_nf = int(e6["ntime"]), int(e6["nfreq"])
+    e_lin = np.asarray(e6["psd_linear"], dtype=np.float64).reshape((e_nt, e_nf))
+    e_db = np.asarray(e6["psd_db_f32"], dtype=np.float64).reshape((e_nt, e_nf))
+    # Independent Pieretti (2011) ACI on amplitude spectrogram sqrt(psd_linear)
+    e_amp = np.sqrt(np.maximum(e_lin, 0.0))
+    aci_ref = 0.0
+    for k in range(e_nf):
+        col = e_amp[:, k]
+        s_val = float(np.sum(col))
+        if s_val > 1e-30:
+            aci_ref += float(np.sum(np.abs(np.diff(col)))) / s_val
+    # Independent Kasten (2012) NDSI on [1-2 kHz] anthrophony vs [2-8 kHz] biophony
+    anth_mask = (e_freqs >= 1000.0) & (e_freqs <= 2000.0)
+    bio_mask = (e_freqs >= 2000.0) & (e_freqs <= 8000.0)
+    a_pow = float(np.sum(e_lin[:, anth_mask]))
+    b_pow = float(np.sum(e_lin[:, bio_mask]))
+    ndsi_ref = (b_pow - a_pow) / (b_pow + a_pow) if (b_pow + a_pow) > 0 else 0.0
+    e_rust = e6["indices"]
+    aci_err = abs(float(e_rust["aci"]) - aci_ref)
+    ndsi_err = abs(float(e_rust["ndsi"]) - ndsi_ref)
+    ok_eco = (
+        aci_err < 1e-6
+        and ndsi_err < 1e-6
+        and 0.0 <= float(e_rust["adi"]) <= math.log(10.0) + 1e-6
+        and 0.0 <= float(e_rust["aei"]) <= 1.0
+        and float(e_rust["bi"]) > 0.0
+        and float(e_rust["ndsi"]) > 0.5
+    )
+    entries.append(
+        make_entry(
+            "dsp-ecoacoustic-indices",
+            DOMAIN_CORE_DSP,
+            "Ecoacoustic Biodiversity Suite (ACI, ADI, AEI, BI, NDSI)",
+            f"ACI={e_rust['aci']:.2f}, ADI={e_rust['adi']:.3f}, NDSI={e_rust['ndsi']:.3f}",
+            "Independent Python Equations (Pieretti/Villanueva-Rivera/Boelman/Kasten)",
+            f"ACI={aci_ref:.2f}, NDSI={ndsi_ref:.3f}, BI>0",
+            f"ΔACI={aci_err:.2e}, ΔNDSI={ndsi_err:.2e}",
+            "ΔACI < 1e-6, ΔNDSI < 1e-6, valid ADI/AEI/BI",
+            e6["runtime_ms"],
+            ok_eco,
+            f"Rust ACI/NDSI match independent paper formulas (ΔACI={aci_err:.2e}, ΔNDSI={ndsi_err:.2e}); ADI={e_rust['adi']:.3f}, AEI={e_rust['aei']:.3f}, BI={e_rust['bi']:.2f}.",
+            "soniclet_dsp::metrics::compute_ecoacoustic_indices",
+        )
+    )
+
+    # 6.5 (#41) Frasier et al. (2017) SPICE Click Detector & Au (1993) Click Biometrics
+    sa6 = d6["spice_au1993"]
+    au_m = sa6["au_metrics"]
+    f_khz_au = np.asarray(sa6["f_khz"], dtype=np.float64)
+    spec_db_au = np.asarray(sa6["first_spectrum_db"], dtype=np.float64)
+    wave_au = np.asarray(sa6["first_waveform"], dtype=np.float64)
+    sr_au = float(sa6["sr"])
+    # Independent Au (1993) linear-power centroid, RMS BW, Q, and D95 energy duration
+    p_lin_au = 10.0 ** (spec_db_au / 10.0)
+    p_sum_au = float(np.sum(p_lin_au))
+    fc_ref_khz = float(np.sum(f_khz_au * p_lin_au) / p_sum_au)
+    bw_rms_ref_khz = math.sqrt(float(np.sum(((f_khz_au - fc_ref_khz) ** 2) * p_lin_au) / p_sum_au))
+    q_ref = fc_ref_khz / bw_rms_ref_khz
+    env_sq_au = np.abs(signal.hilbert(wave_au)) ** 2
+    cdf_au = np.cumsum(env_sq_au) / max(float(np.sum(env_sq_au)), 1e-30)
+    i025 = int(np.searchsorted(cdf_au, 0.025))
+    i975 = int(np.searchsorted(cdf_au, 0.975))
+    d95_ref_us = ((i975 - i025) / sr_au) * 1e6
+    fc_err_khz = abs(float(au_m["centroid_freq_hz"]) / 1000.0 - fc_ref_khz)
+    q_err = abs(float(au_m["q_rms"]) - q_ref)
+    d95_err_us = abs(float(au_m["duration_95_us"]) - d95_ref_us)
+    ok_au = (
+        int(sa6["detected_count"]) == int(sa6["expected_count"]) == 4
+        and fc_err_khz < 1e-6
+        and q_err < 1e-6
+        and d95_err_us < 15.0
+        and float(au_m["bw_10db_hz"]) >= float(au_m["bw_3db_hz"]) > 0.0
+    )
+    entries.append(
+        make_entry(
+            "det-spice-au1993-metrics",
+            DOMAIN_DET_DSP,
+            "SPICE Click Detector & Au (1993) Click Biometrics",
+            f"4/4 clicks, fc={au_m['centroid_freq_hz']/1000.0:.2f} kHz, Q={au_m['q_rms']:.2f}, D95={au_m['duration_95_us']:.1f} us",
+            "Independent Au (1993) Moment & SciPy Hilbert D95 Equations",
+            f"fc={fc_ref_khz:.2f} kHz, Q={q_ref:.2f}, D95={d95_ref_us:.1f} us",
+            f"Δfc={fc_err_khz:.2e} kHz, ΔQ={q_err:.2e}",
+            "4/4 TP, Δfc < 1e-6 kHz, ΔQ < 1e-6, ΔD95 < 15 us",
+            sa6["runtime_ms"],
+            ok_au,
+            f"SPICE recovered 4/4 clicks at 42 kHz; Au (1993) fc/BW_rms/Q match independent linear-power moments to {max(fc_err_khz, q_err):.2e} and D95 within {d95_err_us:.1f} us.",
+            "soniclet_detect::spice::{run_spice_batch_detector, compute_au_click_metrics}",
+        )
+    )
+
+    # 6.6 (#42) Au & Banks (1998), Versluis (2000) & Lillis (2017) Shrimp Cavitation Veto
+    sv6 = d6["shrimp_cavitation_veto"]
+    g_kurt = float(sv6["gauss_kurtosis"])
+    r_kurt = float(sv6["reef_kurtosis"])
+    no_v = int(sv6["spice_without_veto"])
+    with_v = int(sv6["spice_with_veto"])
+    d_kept = int(sv6["dolph_kept"])
+    d_tot = int(sv6["dolph_total"])
+    ok_sv = (
+        abs(g_kurt) < 0.35
+        and r_kurt > 15.0
+        and int(sv6["impulses_blanked"]) >= 18
+        and with_v <= no_v
+        and with_v <= d_tot + 2
+        and d_kept == d_tot
+    )
+    entries.append(
+        make_entry(
+            "det-shrimp-cavitation-veto",
+            DOMAIN_DET_DSP,
+            "Snapping-Shrimp Cavitation Physics & Monotonic Veto",
+            f"κ_gauss={g_kurt:.2f}, κ_reef={r_kurt:.1f}, veto {no_v}->{with_v}, dolph {d_kept}/{d_tot}",
+            "Au & Banks (1998) LF-Anchor + Versluis (2000) Excess Kurtosis κ",
+            "κ_gauss≈0, κ_reef>15, with_veto<=without_veto, 6/6 HF kept",
+            f"{sv6['impulses_blanked']} blanked windows (20 snaps), 100% HF kept",
+            "abs(κ_g)<0.35, κ_r>15, monotonic, 6/6 dolphin kept",
+            sv6["runtime_ms"],
+            ok_sv,
+            f"Gaussian excess kurtosis = {g_kurt:.2f} vs reef = {r_kurt:.1f}; LF-anchor veto rejected {sv6['impulses_blanked']}/20 broadband snaps ({no_v}->{with_v}) while preserving {d_kept}/{d_tot} 36 kHz dolphin clicks.",
+            "soniclet_detect::veto::detect_and_mask_impulses",
+        )
+    )
+
+    # 6.7 (#43) Beaked Whale FM Upsweep (Zimmer 2005 / Baumann-Pickering 2013) & NBHF (Kyhn 2013)
+    bn6 = d6["beaked_nbhf_clicks"]
+    ok_bn = (
+        int(bn6["beaked_matched"]) == int(bn6["beaked_total"]) == 4
+        and int(bn6["nbhf_matched"]) == int(bn6["nbhf_total"]) == 4
+        and int(bn6["nbhf_96k_nyquist_guard_matched"]) == 0
+    )
+    entries.append(
+        make_entry(
+            "det-beaked-nbhf-clicks",
+            DOMAIN_DET_DSP,
+            "Beaked Whale FM Upsweep & NBHF Porpoise Click Classifiers",
+            f"Beaked={bn6['beaked_matched']}/4 (192k), NBHF={bn6['nbhf_matched']}/4 (288k), 96k guard={bn6['nbhf_96k_nyquist_guard_matched']}",
+            "Zimmer (2005) / Baumann-Pickering (2013) & Kyhn (2013) Criteria",
+            "Beaked 4/4 (26->48 kHz), NBHF 4/4 (130 kHz), 96k Nyquist=0",
+            "0 FN, 0 Nyquist FP",
+            "4/4 Beaked, 4/4 NBHF, 0/1 at 96 kHz Nyquist",
+            bn6["runtime_ms"],
+            ok_bn,
+            f"Classified {bn6['beaked_matched']}/4 192 kHz Ziphiidae FM upsweeps and {bn6['nbhf_matched']}/4 288 kHz NBHF clicks with 0 false NBHF matches at 96 kHz (Nyquist 48 kHz < 110 kHz).",
+            "soniclet_detect::pamguard::classify_clicks_pamguard",
+        )
+    )
+
+    # 6.8 (#44) Gordon (1991) & Growcott et al. (2011) Sperm Whale IPI Multi-Point Table
+    ipi6 = d6["sperm_ipi_table"]
+    ipi_rows = ipi6["rows"]
+    max_ipi_err_ms = 0.0
+    max_grow_err_m = 0.0
+    max_gord_err_m = 0.0
+    for r in ipi_rows:
+        t_ipi = float(r["target_ipi_ms"])
+        m_ipi = float(r["measured_ipi_ms"])
+        max_ipi_err_ms = max(max_ipi_err_ms, abs(m_ipi - t_ipi))
+        ref_grow = 1.258 * m_ipi + 5.736
+        ref_gord = 4.833 + 1.453 * m_ipi - 0.001 * m_ipi * m_ipi
+        max_grow_err_m = max(max_grow_err_m, abs(float(r["growcott_m"]) - ref_grow))
+        max_gord_err_m = max(max_gord_err_m, abs(float(r["gordon_m"]) - ref_gord))
+    ok_ipi_tbl = len(ipi_rows) == 5 and max_ipi_err_ms < 0.05 and max_grow_err_m < 1e-12 and max_gord_err_m < 1e-12
+    entries.append(
+        make_entry(
+            "det-sperm-ipi-gordon-growcott",
+            DOMAIN_DET_DSP,
+            "Sperm Whale Cepstral IPI & Multi-Point Length Table",
+            f"5 IPIs [2.5..7.0 ms] -> Growcott [8.88..14.54 m]",
+            "Gordon (1991) J. Zool. & Growcott et al. (2011) JASA Equations",
+            "L_Grow=1.258*IPI+5.736, L_Gord=4.833+1.453*IPI-0.001*IPI^2",
+            f"ΔIPI={max_ipi_err_ms:.4f} ms, ΔL={max(max_grow_err_m, max_gord_err_m):.2e} m",
+            "ΔIPI < 0.05 ms, ΔL < 1e-12 m across all 5 points",
+            ipi6["runtime_ms"],
+            ok_ipi_tbl,
+            f"Cepstral IPI recovered all 5 canonical click trains [2.5, 4.0, 5.0, 6.0, 7.0 ms] within {max_ipi_err_ms:.4f} ms; Growcott & Gordon body-length equations match exact published formulas to {max(max_grow_err_m, max_gord_err_m):.2e} m.",
+            "soniclet_detect::sperm_ipi::estimate_sperm_whale_ipi",
         )
     )
 

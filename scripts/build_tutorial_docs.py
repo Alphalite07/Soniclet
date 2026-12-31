@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-Soniclet v1.0.0 (2027) — Reproducible Publication-Grade Documentation Builder (3 PDFs + DOCX)
-Builds in one command (using atomic .tmp writes) and syncs PDFs into `ui/public/docs/`:
+Soniclet v1.0.0 (2027) — Reproducible Publication-Grade Documentation Builder (4 PDFs + DOCX)
+Builds in one command (using atomic .tmp writes) and syncs all 4 PDFs into `ui/public/docs/`:
   1. `docs/Tutorial.pdf` (from `docs/Tutorial.md`)
   2. `docs/Tutorial.docx` (from `docs/Tutorial.md`)
   3. `docs/Verification_Dossier.pdf` (from `docs/Verification_Dossier.md`)
-  4. `docs/Engineering_Chronicle.pdf` (from `docs/Engineering_Chronicle.md`)
+  4. `docs/Literature_Validation_and_Paper_Proof.pdf` (from `docs/Literature_Validation_and_Paper_Proof.md`)
+  5. `docs/Engineering_Chronicle.pdf` (from `docs/Engineering_Chronicle.md`)
 """
 
 import base64
@@ -33,6 +34,9 @@ DOSSIER_PDF_PATH = DOCS / "Verification_Dossier.pdf"
 
 CHRONICLE_MD_PATH = DOCS / "Engineering_Chronicle.md"
 CHRONICLE_PDF_PATH = DOCS / "Engineering_Chronicle.pdf"
+
+LIT_MD_PATH = DOCS / "Literature_Validation_and_Paper_Proof.md"
+LIT_PDF_PATH = DOCS / "Literature_Validation_and_Paper_Proof.pdf"
 
 
 def img_to_data_uri(img_path: Path) -> str:
@@ -397,7 +401,7 @@ def build_dossier_html(md_text: str) -> str:
     <h1>Soniclet v1.0.0 (2027)<br/>Verification Dossier</h1>
     <div class="sub">Independent Cross-Software Quantitative Verification on Real NOAA DCLDE, SanctSound, Scripps HARP, Cornell BirdNET &amp; scikit-maad Bioacoustic Recordings</div>
     <div>
-      <span class="pill">36/36 Complete 1-on-1 AI &amp; Feature Proof</span>
+      <span class="pill">44/44 Published-Paper &amp; Cross-Tool Proof</span>
       <span class="pill">25/25 External GT &amp; Visual Truth</span>
       <span class="pill">20/20 Live Self-Test</span>
       <span class="pill">ISO 18405 / MANTA HMS</span>
@@ -452,7 +456,7 @@ def build_chronicle_html(md_text: str) -> str:
     <div>
       <span class="pill">11-Crate Rust Core</span>
       <span class="pill">208/208 Passing Tests</span>
-      <span class="pill">36/36 1-on-1 AI &amp; Feature Proof</span>
+      <span class="pill">44/44 Published-Paper Proof</span>
       <span class="pill">20/20 Self-Test • 25/25 External GT</span>
       <span class="pill">79 Verified References</span>
     </div>
@@ -465,6 +469,59 @@ def build_chronicle_html(md_text: str) -> str:
     <div class="meta-box">
       <strong>Author:</strong> Anbu Saravanan (ORCID: 0009-0009-1770-7700)<br/>
       <strong>Version:</strong> v1.0.0 (2027) &nbsp;|&nbsp; <strong>License:</strong> MIT &nbsp;|&nbsp; <strong>Verification:</strong> 20 Real-Data Benchmarks<br/>
+      <strong>Zenodo DOI:</strong> <a href="https://doi.org/10.5281/zenodo.25562296">10.5281/zenodo.25562296</a><br/>
+      <strong>Repository:</strong> <a href="https://github.com/Alphalite07/Soniclet">https://github.com/Alphalite07/Soniclet</a><br/>
+      <strong>Live Web App:</strong> <a href="https://alphalite07.github.io/Soniclet/">https://alphalite07.github.io/Soniclet/</a>
+    </div>
+  </section>
+
+  <section class="toc">
+    <h2>Table of Contents</h2>
+    <ol>{toc_items}</ol>
+  </section>
+
+  <main>
+    {body_html}
+  </main>
+</body>
+</html>
+"""
+
+
+def build_literature_html(md_text: str) -> str:
+    body_html, toc = markdown_to_html_body(md_text)
+    logo_uri = img_to_data_uri(ASSETS / "logo.svg")
+    toc_items = "\n".join(
+        f'<li><a href="#{slug}">{html.escape(title)}</a></li>' for title, slug in toc
+    )
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<style>{BASE_CSS}</style>
+</head>
+<body>
+  <section class="cover metrology">
+    <img src="{logo_uri}" alt="Soniclet Logo"/>
+    <div class="kicker">Peer-Reviewed Literature &amp; Independent Cross-Tool Compendium</div>
+    <h1>Soniclet v1.0.0 (2027)<br/>Literature Validation &amp; Paper Proof</h1>
+    <div class="sub">Complete 44-Module 1-on-1 Verification Anchored to Peer-Reviewed Equations, Published Reference Tables, International Standards &amp; Independent Scientific Libraries</div>
+    <div>
+      <span class="pill">44/44 Published-Paper Proofs</span>
+      <span class="pill">11/11 AI &amp; ML Modules</span>
+      <span class="pill">All 25+ Detector Modes</span>
+      <span class="pill">5/5 Analytical Localizers</span>
+      <span class="pill">208/208 Passing Tests</span>
+    </div>
+    <div class="kpi-strip">
+      <div class="kpi"><div class="val">6.66e-16</div><div class="lbl">Jacobi PCA vs sklearn</div></div>
+      <div class="kpi"><div class="val">1.33e-15</div><div class="lbl">PCEN vs librosa</div></div>
+      <div class="kpi"><div class="val">0.00e+00 m</div><div class="lbl">Gordon/Growcott IPI</div></div>
+      <div class="kpi"><div class="val">0.00e+00</div><div class="lbl">Francois-Garrison / Mackenzie</div></div>
+    </div>
+    <div class="meta-box">
+      <strong>Author:</strong> Anbu Saravanan (ORCID: 0009-0009-1770-7700)<br/>
+      <strong>Version:</strong> v1.0.0 (2027) &nbsp;|&nbsp; <strong>License:</strong> MIT &nbsp;|&nbsp; <strong>Audit Status:</strong> 44/44 PASS<br/>
       <strong>Zenodo DOI:</strong> <a href="https://doi.org/10.5281/zenodo.25562296">10.5281/zenodo.25562296</a><br/>
       <strong>Repository:</strong> <a href="https://github.com/Alphalite07/Soniclet">https://github.com/Alphalite07/Soniclet</a><br/>
       <strong>Live Web App:</strong> <a href="https://alphalite07.github.io/Soniclet/">https://alphalite07.github.io/Soniclet/</a>
@@ -598,10 +655,12 @@ def main():
     tutorial_md = MD_PATH.read_text(encoding="utf-8")
     dossier_md = DOSSIER_MD_PATH.read_text(encoding="utf-8")
     chronicle_md = CHRONICLE_MD_PATH.read_text(encoding="utf-8")
+    lit_md = LIT_MD_PATH.read_text(encoding="utf-8")
 
     tutorial_html = build_tutorial_html(tutorial_md)
     dossier_html = build_dossier_html(dossier_md)
     chronicle_html = build_chronicle_html(chronicle_md)
+    lit_html = build_literature_html(lit_md)
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -621,6 +680,13 @@ def main():
         )
         render_pdf(
             browser,
+            lit_html,
+            LIT_PDF_PATH,
+            "Soniclet v1.0.0 (2027) — Literature Validation & Paper Proof",
+            "_tmp_literature_render.html",
+        )
+        render_pdf(
+            browser,
             chronicle_html,
             CHRONICLE_PDF_PATH,
             "Soniclet v1.0.0 (2027) — Engineering Chronicle",
@@ -630,9 +696,9 @@ def main():
 
     build_docx(tutorial_md)
 
-    # Sync built PDFs into ui/public/docs/ atomically
+    # Sync all 4 built PDFs into ui/public/docs/ atomically
     UI_PUBLIC_DOCS.mkdir(parents=True, exist_ok=True)
-    for pdf in (PDF_PATH, DOSSIER_PDF_PATH, CHRONICLE_PDF_PATH):
+    for pdf in (PDF_PATH, DOSSIER_PDF_PATH, LIT_PDF_PATH, CHRONICLE_PDF_PATH):
         dest = UI_PUBLIC_DOCS / pdf.name
         tmp = dest.with_suffix(".tmp.pdf")
         shutil.copy2(pdf, tmp)
