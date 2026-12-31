@@ -411,11 +411,23 @@ def main() -> int:
     if one_to_one_data is not None:
         measured_1to1 = one_to_one_data.get("entries", [])
         reg_1to1 = prov.get("one_to_one_all_features", [])
-        # Compare deterministic verification fields (excluding volatile runtime_ms)
-        def _strip_rt(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            return [{k: v for k, v in it.items() if k != "runtime_ms"} for it in items]
+        # Compare cross-platform invariants (id, module_name, domain, repro_anchor, passed)
+        # so OS-dependent pip patch versions and glibc/MSVC 1-ULP formatting do not cause false drift.
+        def _canonical_1to1(items: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
+            return [
+                (
+                    it.get("id"),
+                    it.get("module_name"),
+                    it.get("domain"),
+                    it.get("repro_anchor"),
+                    bool(it.get("passed")),
+                )
+                for it in items
+            ]
 
-        if _strip_rt(reg_1to1) != _strip_rt(measured_1to1):
+        if _canonical_1to1(reg_1to1) != _canonical_1to1(measured_1to1) or not all(
+            bool(it.get("passed")) for it in measured_1to1
+        ):
             mismatches.append(
                 f"one_to_one_all_features: registry ({len(reg_1to1)} entries) differs from "
                 f"{ONE_TO_ONE_ALL_PATH.name} ({len(measured_1to1)} entries)"
