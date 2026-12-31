@@ -111,30 +111,21 @@ impl LiveAudioInput {
         };
 
         let stream = match config.sample_format() {
-            SampleFormat::F32 => build_input_stream::<f32>(
-                &device,
-                &config.into(),
-                channels,
-                shared,
-                err_fn,
-                |s| s as f64,
-            ),
-            SampleFormat::I16 => build_input_stream::<i16>(
-                &device,
-                &config.into(),
-                channels,
-                shared,
-                err_fn,
-                |s| (s as f64) / 32768.0,
-            ),
-            SampleFormat::U16 => build_input_stream::<u16>(
-                &device,
-                &config.into(),
-                channels,
-                shared,
-                err_fn,
-                |s| ((s as f64) / 32768.0) - 1.0,
-            ),
+            SampleFormat::F32 => {
+                build_input_stream::<f32>(&device, &config.into(), channels, shared, err_fn, |s| {
+                    s as f64
+                })
+            }
+            SampleFormat::I16 => {
+                build_input_stream::<i16>(&device, &config.into(), channels, shared, err_fn, |s| {
+                    (s as f64) / 32768.0
+                })
+            }
+            SampleFormat::U16 => {
+                build_input_stream::<u16>(&device, &config.into(), channels, shared, err_fn, |s| {
+                    ((s as f64) / 32768.0) - 1.0
+                })
+            }
             other => {
                 return Err(LiveInputError::ConfigError(format!(
                     "Unsupported input sample format: {:?}",
@@ -174,12 +165,7 @@ impl LiveAudioInput {
     }
 
     pub fn recorded_duration_sec(&self) -> f64 {
-        let n = self
-            .shared
-            .recorded
-            .lock()
-            .map(|r| r.len())
-            .unwrap_or(0);
+        let n = self.shared.recorded.lock().map(|r| r.len()).unwrap_or(0);
         n as f64 / self.sample_rate.max(1) as f64
     }
 
@@ -242,9 +228,13 @@ where
 }
 
 /// Save live normalized `f64` samples (`[-1, 1]`) as a clean 16-bit PCM WAV file.
-pub fn save_live_wav_i16(path: &Path, sample_rate: u32, samples: &[f64]) -> Result<(), LiveInputError> {
-    let mut f = File::create(path)
-        .map_err(|e| LiveInputError::SaveError(path.display().to_string(), e))?;
+pub fn save_live_wav_i16(
+    path: &Path,
+    sample_rate: u32,
+    samples: &[f64],
+) -> Result<(), LiveInputError> {
+    let mut f =
+        File::create(path).map_err(|e| LiveInputError::SaveError(path.display().to_string(), e))?;
     let data_bytes = (samples.len() * 2) as u32;
     let _ = f.write_all(b"RIFF");
     let _ = f.write_u32::<LittleEndian>(36 + data_bytes);

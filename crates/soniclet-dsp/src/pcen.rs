@@ -180,8 +180,7 @@ pub fn compute_pcen_spectrogram(
         });
     }
 
-    let overlap_samples =
-        ((overlap_pct.clamp(0.0, 99.0) / 100.0) * nfft as f64).round() as usize;
+    let overlap_samples = ((overlap_pct.clamp(0.0, 99.0) / 100.0) * nfft as f64).round() as usize;
     let hop = (nfft - overlap_samples).max(1);
     let ntime = (samples.len() - nfft) / hop + 1;
     let nfreq = nfft / 2 + 1;
@@ -217,12 +216,7 @@ pub fn compute_pcen_spectrogram(
     for col in 0..ntime {
         let start = col * hop;
         let slice = &samples[start..start + nfft];
-        let mean = slice
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite())
-            .sum::<f64>()
-            / (nfft as f64);
+        let mean = slice.iter().copied().filter(|v| v.is_finite()).sum::<f64>() / (nfft as f64);
         for i in 0..nfft {
             let v = if slice[i].is_finite() {
                 slice[i] - mean

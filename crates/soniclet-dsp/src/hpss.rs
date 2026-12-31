@@ -50,10 +50,7 @@ fn median_in_place(buf: &mut [f64]) -> f64 {
         buf[mid]
     } else {
         let hi = buf[mid];
-        let lo = buf[..mid]
-            .iter()
-            .copied()
-            .fold(f64::NEG_INFINITY, f64::max);
+        let lo = buf[..mid].iter().copied().fold(f64::NEG_INFINITY, f64::max);
         0.5 * (lo + hi)
     }
 }
@@ -134,8 +131,12 @@ pub fn separate_hpss(samples: &[f64], nfft: usize, hop: usize, mode: HpssMode) -
     }
 
     // Median filter kernel half-widths (odd sizes, Fitzgerald 2010 standard 17)
-    let lh_half = (17usize.min(n_frames) / 2).max(1).min(n_frames.saturating_sub(1));
-    let lp_half = (17usize.min(n_bins) / 2).max(1).min(n_bins.saturating_sub(1));
+    let lh_half = (17usize.min(n_frames) / 2)
+        .max(1)
+        .min(n_frames.saturating_sub(1));
+    let lp_half = (17usize.min(n_bins) / 2)
+        .max(1)
+        .min(n_bins.saturating_sub(1));
 
     let mut h_med = vec![vec![0.0_f64; n_bins]; n_frames];
     let mut p_med = vec![vec![0.0_f64; n_bins]; n_frames];

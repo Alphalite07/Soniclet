@@ -346,7 +346,13 @@ impl TransferFunction {
                         freq_hz.ln(),
                     )
                 } else {
-                    Self::lerp(f0, self.db_offsets[idx - 1], f1, self.db_offsets[idx], freq_hz)
+                    Self::lerp(
+                        f0,
+                        self.db_offsets[idx - 1],
+                        f1,
+                        self.db_offsets[idx],
+                        freq_hz,
+                    )
                 }
             }
         }
@@ -496,8 +502,13 @@ mod tests {
         let mid_log = tf.interpolate_db_with_mode(1000.0, TfInterpMode::LogFreqClamped);
         assert!((mid_log - 70.0).abs() < 1e-9);
         // Out-of-band clamped flat
-        assert!((tf.interpolate_db_with_mode(10.0, TfInterpMode::LogFreqClamped) - 80.0).abs() < 1e-12);
-        assert!((tf.interpolate_db_with_mode(50_000.0, TfInterpMode::LogFreqClamped) - 60.0).abs() < 1e-12);
+        assert!(
+            (tf.interpolate_db_with_mode(10.0, TfInterpMode::LogFreqClamped) - 80.0).abs() < 1e-12
+        );
+        assert!(
+            (tf.interpolate_db_with_mode(50_000.0, TfInterpMode::LogFreqClamped) - 60.0).abs()
+                < 1e-12
+        );
 
         let cal = CalibrationMode::TritonTf {
             tf,
@@ -511,7 +522,12 @@ mod tests {
 
         // Clipping detection on 16-bit raw counts & float32
         let raw16 = [0.0, 12000.0, 32767.0, -32768.0, -100.0];
-        let rep16 = detect_clipping(&raw16, SampleRepresentation::RawAdcCounts { bits_per_sample: 16 });
+        let rep16 = detect_clipping(
+            &raw16,
+            SampleRepresentation::RawAdcCounts {
+                bits_per_sample: 16,
+            },
+        );
         assert!(rep16.is_clipped);
         assert_eq!(rep16.clipped_samples, 2);
         assert_eq!(rep16.asymmetric_neg_fullscale_count, 1);

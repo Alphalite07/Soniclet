@@ -406,17 +406,12 @@ mod tests {
 
         // 1. All below threshold -> MUST return 0 contours (anti-hallucination!)
         let empty_mask = vec![0.2_f32; h * w];
-        let none = extract_contours_from_mask_2d(
-            &empty_mask,
-            h,
-            w,
-            0.5,
-            0.0,
-            2.0,
-            2_000.0,
-            20_000.0,
+        let none =
+            extract_contours_from_mask_2d(&empty_mask, h, w, 0.5, 0.0, 2.0, 2_000.0, 20_000.0);
+        assert!(
+            none.is_empty(),
+            "Below-threshold mask must yield 0 contours"
         );
-        assert!(none.is_empty(), "Below-threshold mask must yield 0 contours");
 
         // 2. Clear sweeping contour across columns 4..26
         let mut mask = vec![0.05_f32; h * w];
@@ -427,8 +422,7 @@ mod tests {
                 mask[(r + 1) * w + c] = 0.70;
             }
         }
-        let contours =
-            extract_contours_from_mask_2d(&mask, h, w, 0.5, 1.0, 3.0, 2_000.0, 20_000.0);
+        let contours = extract_contours_from_mask_2d(&mask, h, w, 0.5, 1.0, 3.0, 2_000.0, 20_000.0);
         assert_eq!(contours.len(), 1);
         let c0 = &contours[0];
         assert_eq!(c0.rocca_features.len(), 50);

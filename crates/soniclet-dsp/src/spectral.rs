@@ -1,9 +1,9 @@
 use crate::windows::{generate_window, WindowKind};
-use soniclet_core::{SonicError, SonicResult, CalibrationMode, SampleRepresentation};
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use realfft::RealFftPlanner;
 use serde::{Deserialize, Serialize};
+use soniclet_core::{CalibrationMode, SampleRepresentation, SonicError, SonicResult};
 
 const PSD_FLOOR: f64 = 1e-300;
 
@@ -525,7 +525,9 @@ mod tests {
         let n = n_seg * nfft;
         let mut rng: u64 = 0x5EED_CAFE_BABE;
         let mut next_u = || -> f64 {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((rng >> 11) as f64) / ((1u64 << 53) as f64)
         };
 
@@ -555,15 +557,9 @@ mod tests {
         let mean_clean =
             compute_welch_psd_with_mode(&clean, fs, &cfg, &cal, repr, WelchAveraging::Mean)
                 .unwrap();
-        let med_clean = compute_welch_psd_with_mode(
-            &clean,
-            fs,
-            &cfg,
-            &cal,
-            repr,
-            WelchAveraging::RobustMedian,
-        )
-        .unwrap();
+        let med_clean =
+            compute_welch_psd_with_mode(&clean, fs, &cfg, &cal, repr, WelchAveraging::RobustMedian)
+                .unwrap();
 
         // (a) On white Gaussian noise, RobustMedian must match Mean within < 0.5 dB across bins
         let interior = 2..(mean_clean.psd_db.len() - 2);
@@ -635,9 +631,13 @@ mod tests {
         let fs = 16_000.0;
         let mut rng: u64 = 0x9988_7766_5544;
         let mut next_g = || -> f64 {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let u1 = (((rng >> 11) as f64) / ((1u64 << 53) as f64)).clamp(1e-12, 1.0 - 1e-12);
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let u2 = ((rng >> 11) as f64) / ((1u64 << 53) as f64);
             (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
         };
@@ -653,15 +653,45 @@ mod tests {
             detrend_mean: false,
             window_len: None,
         };
-        let wm1 = compute_welch_psd_with_mode(&noise[..256], fs, &cfg1, &cal, repr, WelchAveraging::Mean).unwrap();
-        let wmed1 = compute_welch_psd_with_mode(&noise[..256], fs, &cfg1, &cal, repr, WelchAveraging::RobustMedian).unwrap();
+        let wm1 =
+            compute_welch_psd_with_mode(&noise[..256], fs, &cfg1, &cal, repr, WelchAveraging::Mean)
+                .unwrap();
+        let wmed1 = compute_welch_psd_with_mode(
+            &noise[..256],
+            fs,
+            &cfg1,
+            &cal,
+            repr,
+            WelchAveraging::RobustMedian,
+        )
+        .unwrap();
         for k in 0..wm1.psd_db.len() {
             assert!((wm1.psd_db[k] - wmed1.psd_db[k]).abs() < 1e-12);
         }
 
         // Mel NFFT invariance: nfft=512 vs nfft=2048 must agree within < 0.5 dB
-        let sp512 = compute_spectrogram(&noise, fs, &SpectrogramConfig { nfft: 512, ..Default::default() }, &cal, repr).unwrap();
-        let sp2048 = compute_spectrogram(&noise, fs, &SpectrogramConfig { nfft: 2048, ..Default::default() }, &cal, repr).unwrap();
+        let sp512 = compute_spectrogram(
+            &noise,
+            fs,
+            &SpectrogramConfig {
+                nfft: 512,
+                ..Default::default()
+            },
+            &cal,
+            repr,
+        )
+        .unwrap();
+        let sp2048 = compute_spectrogram(
+            &noise,
+            fs,
+            &SpectrogramConfig {
+                nfft: 2048,
+                ..Default::default()
+            },
+            &cal,
+            repr,
+        )
+        .unwrap();
         let m512 = compute_mel_spectrogram(&sp512, 32, 100.0, 7500.0);
         let m2048 = compute_mel_spectrogram(&sp2048, 32, 100.0, 7500.0);
         let avg512 = m512.iter().map(|&v| v as f64).sum::<f64>() / m512.len() as f64;

@@ -74,8 +74,8 @@ pub fn run_vad_segmenter(
 
     let hop_sec = (hop as f64 / sample_rate).max(1e-6);
     let half_bg = ((10.0 / hop_sec).round() as usize).clamp(8, n_frames);
-    let guard_bg = ((cfg.min_duration_sec.max(0.2) * 0.5 / hop_sec).round() as usize)
-        .min(half_bg / 2);
+    let guard_bg =
+        ((cfg.min_duration_sec.max(0.2) * 0.5 / hop_sec).round() as usize).min(half_bg / 2);
     let mut bg_floor = Vec::with_capacity(n_frames);
     let mut scratch = Vec::with_capacity((2 * half_bg + 1).min(n_frames));
     for f in 0..n_frames {

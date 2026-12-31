@@ -1,13 +1,13 @@
 use crate::sniff::{sniff_bytes, sniff_file, ContainerKind};
 use crate::sud_hrp::{inspect_hrp_bytes, inspect_sud_bytes};
 use crate::xwav::{parse_wav_or_xwav, parse_xflac_harp, HarpHeader, WavHeader};
-use soniclet_core::{
-    SonicError, SonicResult, DiagnosticLog, SampleRepresentation, Subsystem, TimeOrigin,
-    TimelineSegment, VirtualTimeline,
-};
 use byteorder::{LittleEndian, ReadBytesExt};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
+use soniclet_core::{
+    DiagnosticLog, SampleRepresentation, SonicError, SonicResult, Subsystem, TimeOrigin,
+    TimelineSegment, VirtualTimeline,
+};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -95,7 +95,10 @@ impl UniversalAudioSource {
                 ),
             });
         }
-        if matches!(container, ContainerKind::SoundTrapSud | ContainerKind::RawHrp) {
+        if matches!(
+            container,
+            ContainerKind::SoundTrapSud | ContainerKind::RawHrp
+        ) {
             let bytes = std::fs::read(path).map_err(|source| SonicError::Io {
                 path: path.to_path_buf(),
                 source,
@@ -334,7 +337,10 @@ impl UniversalAudioSource {
                 ),
             });
         }
-        if matches!(container, ContainerKind::SoundTrapSud | ContainerKind::RawHrp) {
+        if matches!(
+            container,
+            ContainerKind::SoundTrapSud | ContainerKind::RawHrp
+        ) {
             return Self::open_sud_or_hrp(&path, container, &bytes, log);
         }
 
@@ -368,10 +374,12 @@ impl UniversalAudioSource {
             })?;
         let track_id = track.id;
         let codec_params = track.codec_params.clone();
-        let sample_rate = codec_params.sample_rate.ok_or_else(|| SonicError::DecodeFailure {
-            path: path.clone(),
-            detail: "Audio stream did not report a sample rate".into(),
-        })?;
+        let sample_rate = codec_params
+            .sample_rate
+            .ok_or_else(|| SonicError::DecodeFailure {
+                path: path.clone(),
+                detail: "Audio stream did not report a sample rate".into(),
+            })?;
         let num_channels = codec_params.channels.map(|c| c.count() as u16).unwrap_or(1);
         let bits_per_sample = codec_params.bits_per_sample.map(|b| b as u16);
         let is_lossy = container.is_lossy();
@@ -385,7 +393,10 @@ impl UniversalAudioSource {
                     "Lossy codec detected ({}): spectral levels are relative dB re FS²/Hz only.",
                     container.display_name()
                 ),
-                Some("Use uncompressed WAV/XWAV/FLAC for absolute ISO 18405 SPL publications.".into()),
+                Some(
+                    "Use uncompressed WAV/XWAV/FLAC for absolute ISO 18405 SPL publications."
+                        .into(),
+                ),
             );
         }
 
@@ -818,11 +829,18 @@ impl UniversalAudioSource {
                         detail: info.diagnostic_note,
                     });
                 }
-                let sr = info.sample_rate_hz.ok_or_else(|| SonicError::UnsupportedFormat {
-                    path: path.to_path_buf(),
-                    detail: "SoundTrap .sud header did not specify a valid sample rate.".into(),
-                })?;
-                (sr, info.num_channels, info.bits_per_sample, info.payload_offset)
+                let sr = info
+                    .sample_rate_hz
+                    .ok_or_else(|| SonicError::UnsupportedFormat {
+                        path: path.to_path_buf(),
+                        detail: "SoundTrap .sud header did not specify a valid sample rate.".into(),
+                    })?;
+                (
+                    sr,
+                    info.num_channels,
+                    info.bits_per_sample,
+                    info.payload_offset,
+                )
             }
             ContainerKind::RawHrp => {
                 let info = inspect_hrp_bytes(bytes)?;
@@ -1018,7 +1036,11 @@ fn estimate_coastal_health(samples: &[f64], sample_rate: f64) -> (f64, f64, f64,
         let var = m2 / n_f;
         if var > 1e-30 {
             let k = (m4 / n_f) / (var * var) - 3.0;
-            if k.is_finite() { k } else { 0.0 }
+            if k.is_finite() {
+                k
+            } else {
+                0.0
+            }
         } else {
             0.0
         }
@@ -1116,7 +1138,7 @@ fn resolve_timestamp(
 
 /// Best-effort non-fatal parser for common passive acoustic filename patterns:
 /// - 14-digit `YYYYMMDDHHMMSS` (e.g. `20250214_135300` or `20250214135300`)
-/// - 12-digit SoundTrap `<serial>.YYMMDDHHMMSS` (e.g. `9775.260410180001` -> `2026-04-10T18:00:01Z`)
+/// - 12-digit SoundTrap `<serial>.YYMMDDHHMMSS` (e.g. `1234.260410180001` -> `2026-04-10T18:00:01Z`)
 fn try_parse_filename_utc(stem: &str) -> Option<DateTime<Utc>> {
     // 1. Check dot/underscore-delimited SoundTrap 12-digit YYMMDDHHMMSS tokens first
     for token in stem.split(['.', '_', '-']) {

@@ -11,10 +11,9 @@ use soniclet_detect::{
     estimate_tdoa_bearing, extract_rocca_50_features, identify_click_trains, localize_2d_tdoa,
     localize_3d_tdoa, predict_whistle, run_bled, run_fish_chorus_detector,
     run_spice_click_detector, run_whistle_and_moan, scene_coastal_reef_shrimp_and_dolphin,
-    scene_dolphin_whistles_overlapping, solve_tma_bearings,
-    time_overlaps_veto_intervals, train_rocca_rf, BledConfig, DetectionEvent, FishChorusConfig,
-    PamGuardClickPreset, RoccaRfConfig, SpiceClickConfig, TmaObservation, VetoConfig,
-    WhistleContour, WhistleMoanConfig,
+    scene_dolphin_whistles_overlapping, solve_tma_bearings, time_overlaps_veto_intervals,
+    train_rocca_rf, BledConfig, DetectionEvent, FishChorusConfig, PamGuardClickPreset,
+    RoccaRfConfig, SpiceClickConfig, TmaObservation, VetoConfig, WhistleContour, WhistleMoanConfig,
 };
 use soniclet_dsp::{
     compute_spectrogram, compute_spwvd, compute_welch_psd, design_butterworth_sos,
@@ -150,8 +149,9 @@ fn check_2_triton_tf_interp() -> SelfTestCheckResult {
                 .abs()
                 .max((low - exp_low).abs())
                 .max((high - exp_high).abs());
-            let flags_ok =
-                tf.is_extrapolated(10.0) && !tf.is_extrapolated(550.0) && tf.is_extrapolated(20_000.0);
+            let flags_ok = tf.is_extrapolated(10.0)
+                && !tf.is_extrapolated(550.0)
+                && tf.is_extrapolated(20_000.0);
             let ok = max_err.is_finite() && max_err < 1e-10 && flags_ok;
             (
                 format!("{:.3e} dB", max_err),
@@ -201,13 +201,21 @@ fn check_3_iso18405_sensor_chain() -> SelfTestCheckResult {
     };
 
     let (measured, passed, detail) = match (
-        compute_welch_psd(&sig_fs, fs, &cfg, &cal, SampleRepresentation::NormalizedFullScale),
+        compute_welch_psd(
+            &sig_fs,
+            fs,
+            &cfg,
+            &cal,
+            SampleRepresentation::NormalizedFullScale,
+        ),
         compute_welch_psd(
             &sig_raw,
             fs,
             &cfg,
             &cal,
-            SampleRepresentation::RawAdcCounts { bits_per_sample: 16 },
+            SampleRepresentation::RawAdcCounts {
+                bits_per_sample: 16,
+            },
         ),
     ) {
         (Ok(w_fs), Ok(w_raw)) => {
@@ -310,11 +318,10 @@ fn check_5_extreme_marine_butterworth() -> SelfTestCheckResult {
                 let y = sosfiltfilt(&sos, &sig);
                 let all_finite = y.iter().all(|v| v.is_finite());
                 let interior = &y[10_000..30_000];
-                let dc_out =
-                    (interior.iter().sum::<f64>() / interior.len() as f64).abs();
+                let dc_out = (interior.iter().sum::<f64>() / interior.len() as f64).abs();
                 let dc_supp_db = 20.0 * (dc_in / dc_out.max(1e-15)).log10();
-                let ac_rms = (interior.iter().map(|v| v * v).sum::<f64>() / interior.len() as f64)
-                    .sqrt();
+                let ac_rms =
+                    (interior.iter().map(|v| v * v).sum::<f64>() / interior.len() as f64).sqrt();
                 let ok = all_finite
                     && dc_supp_db > 40.0
                     && (ac_rms - std::f64::consts::FRAC_1_SQRT_2).abs() < 0.05;
@@ -361,22 +368,21 @@ fn check_6_stereo_tdoa_bearing() -> SelfTestCheckResult {
         ch1[(450 + d) as usize] = val;
     }
 
-    let (measured, passed, detail) =
-        match estimate_tdoa_bearing(&ch0, &ch1, fs, spacing_m, c_mps) {
-            Some(est) => {
-                let err_deg = (est.bearing_deg - target_deg).abs();
-                let ok = err_deg.is_finite() && err_deg < 0.5;
-                (
-                    format!("{:.3} deg (err {:.3} deg)", est.bearing_deg, err_deg),
-                    ok,
-                    format!(
-                        "Target 60.0 deg, TDOA={:.6} s, peak_corr={:.4}",
-                        est.tdoa_sec, est.correlation_peak
-                    ),
-                )
-            }
-            None => ("None".into(), false, "TDOA estimator returned None".into()),
-        };
+    let (measured, passed, detail) = match estimate_tdoa_bearing(&ch0, &ch1, fs, spacing_m, c_mps) {
+        Some(est) => {
+            let err_deg = (est.bearing_deg - target_deg).abs();
+            let ok = err_deg.is_finite() && err_deg < 0.5;
+            (
+                format!("{:.3} deg (err {:.3} deg)", est.bearing_deg, err_deg),
+                ok,
+                format!(
+                    "Target 60.0 deg, TDOA={:.6} s, peak_corr={:.4}",
+                    est.tdoa_sec, est.correlation_peak
+                ),
+            )
+        }
+        None => ("None".into(), false, "TDOA estimator returned None".into()),
+    };
 
     SelfTestCheckResult {
         id: 6,
@@ -614,8 +620,8 @@ fn check_9_rocca_veto_fish_and_denoise() -> SelfTestCheckResult {
         .zip(&clean[s0..s1])
         .map(|(a, b)| (a - b).powi(2))
         .sum();
-    let snr_gain_db = 10.0 * (sig_p / err_out.max(1e-30)).log10()
-        - 10.0 * (sig_p / err_in.max(1e-30)).log10();
+    let snr_gain_db =
+        10.0 * (sig_p / err_out.max(1e-30)).log10() - 10.0 * (sig_p / err_in.max(1e-30)).log10();
 
     // 3. Fish Chorus detector sanity
     let fs_fish = 4_000.0;
@@ -700,7 +706,8 @@ fn check_9_rocca_veto_fish_and_denoise() -> SelfTestCheckResult {
         .count();
     let rocca_acc = rocca_ok as f64 / vx.len().max(1) as f64;
 
-    let passed = shrimp_rej >= 0.85 && snr_gain_db >= 6.0 && !fish.bouts.is_empty() && rocca_acc >= 0.90;
+    let passed =
+        shrimp_rej >= 0.85 && snr_gain_db >= 6.0 && !fish.bouts.is_empty() && rocca_acc >= 0.90;
     SelfTestCheckResult {
         id: 9,
         name: "ROCCA 50-Feat RF + Shrimp Veto + Fish Chorus + Wiener Denoise".into(),
@@ -776,7 +783,11 @@ fn check_10_sperm_ipi_and_2d_tdoa() -> SelfTestCheckResult {
                 ),
             )
         }
-        _ => ("ERROR".into(), false, "IPI or 2D TDOA solver returned None".into()),
+        _ => (
+            "ERROR".into(),
+            false,
+            "IPI or 2D TDOA solver returned None".into(),
+        ),
     };
 
     SelfTestCheckResult {
@@ -902,20 +913,54 @@ fn check_13_3d_tdoa_crlb_and_tma() -> SelfTestCheckResult {
     let loc3 = localize_3d_tdoa(&hyds, &tdoas, 1500.0);
 
     let obs = vec![
-        TmaObservation { time_sec: 0.0, boat_x_m: 0.0, boat_y_m: 0.0, heading_deg: 0.0, bearing_deg: 48.65, weight: None },
-        TmaObservation { time_sec: 30.0, boat_x_m: 0.0, boat_y_m: 120.0, heading_deg: 0.0, bearing_deg: 68.20, weight: None },
-        TmaObservation { time_sec: 60.0, boat_x_m: 0.0, boat_y_m: 240.0, heading_deg: 0.0, bearing_deg: 94.57, weight: None },
-        TmaObservation { time_sec: 90.0, boat_x_m: 0.0, boat_y_m: 360.0, heading_deg: 0.0, bearing_deg: 119.25, weight: None },
-        TmaObservation { time_sec: 120.0, boat_x_m: 40.0, boat_y_m: 460.0, heading_deg: 30.0, bearing_deg: 108.81, weight: None },
+        TmaObservation {
+            time_sec: 0.0,
+            boat_x_m: 0.0,
+            boat_y_m: 0.0,
+            heading_deg: 0.0,
+            bearing_deg: 48.65,
+            weight: None,
+        },
+        TmaObservation {
+            time_sec: 30.0,
+            boat_x_m: 0.0,
+            boat_y_m: 120.0,
+            heading_deg: 0.0,
+            bearing_deg: 68.20,
+            weight: None,
+        },
+        TmaObservation {
+            time_sec: 60.0,
+            boat_x_m: 0.0,
+            boat_y_m: 240.0,
+            heading_deg: 0.0,
+            bearing_deg: 94.57,
+            weight: None,
+        },
+        TmaObservation {
+            time_sec: 90.0,
+            boat_x_m: 0.0,
+            boat_y_m: 360.0,
+            heading_deg: 0.0,
+            bearing_deg: 119.25,
+            weight: None,
+        },
+        TmaObservation {
+            time_sec: 120.0,
+            boat_x_m: 40.0,
+            boat_y_m: 460.0,
+            heading_deg: 30.0,
+            bearing_deg: 108.81,
+            weight: None,
+        },
     ];
     let tma = solve_tma_bearings(&obs);
 
     let (measured, passed, detail) = match (loc3, tma) {
         (Ok(l3), Ok(tm)) => {
-            let err3 = ((l3.x_m - 240.0).powi(2)
-                + (l3.y_m - 180.0).powi(2)
-                + (l3.z_m + 320.0).powi(2))
-            .sqrt();
+            let err3 =
+                ((l3.x_m - 240.0).powi(2) + (l3.y_m - 180.0).powi(2) + (l3.z_m + 320.0).powi(2))
+                    .sqrt();
             let sigma_ok = l3.sigma_xyz_m.iter().all(|&s| s.is_finite() && s > 0.0);
             let tma_ok = tm.primary_side == "starboard"
                 && tm.residual_deg < 0.2
@@ -1036,7 +1081,10 @@ fn check_14_spwvd_chirp_and_scale_invariance() -> SelfTestCheckResult {
         id: 14,
         name: "Analytic SPWVD Chirp Tracking & Scale-Invariant Guard".into(),
         category: "Glass-Box Physics".into(),
-        measured: format!("SPWVD {:.1}->{:.1}kHz, BLED {}=={}", f_early, f_late, n001, n1),
+        measured: format!(
+            "SPWVD {:.1}->{:.1}kHz, BLED {}=={}",
+            f_early, f_late, n001, n1
+        ),
         threshold: "df>10kHz, gain-invariant 1==1".into(),
         passed: spwvd_ok && scale_ok,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,

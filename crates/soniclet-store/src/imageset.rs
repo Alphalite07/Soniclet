@@ -50,16 +50,20 @@ pub fn export_spectrogram_png(
     let mut encoder = png::Encoder::new(BufWriter::new(file), w as u32, h as u32);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header().map_err(|e| StoreError::ImportParse {
-        path: path.to_path_buf(),
-        line: 0,
-        reason: e.to_string(),
-    })?;
-    writer.write_image_data(&rgba).map_err(|e| StoreError::ImportParse {
-        path: path.to_path_buf(),
-        line: 0,
-        reason: e.to_string(),
-    })?;
+    let mut writer = encoder
+        .write_header()
+        .map_err(|e| StoreError::ImportParse {
+            path: path.to_path_buf(),
+            line: 0,
+            reason: e.to_string(),
+        })?;
+    writer
+        .write_image_data(&rgba)
+        .map_err(|e| StoreError::ImportParse {
+            path: path.to_path_buf(),
+            line: 0,
+            reason: e.to_string(),
+        })?;
     Ok(())
 }
 
@@ -71,11 +75,21 @@ fn sample_rgb(cmap: ImageSetColormap, t: f32) -> [u8; 3] {
         }
         ImageSetColormap::Viridis => lerp_rgb(
             t,
-            &[(0.0, [68, 1, 84]), (0.33, [59, 82, 139]), (0.66, [33, 145, 140]), (1.0, [253, 231, 37])],
+            &[
+                (0.0, [68, 1, 84]),
+                (0.33, [59, 82, 139]),
+                (0.66, [33, 145, 140]),
+                (1.0, [253, 231, 37]),
+            ],
         ),
         ImageSetColormap::Inferno => lerp_rgb(
             t,
-            &[(0.0, [0, 0, 4]), (0.33, [120, 28, 109]), (0.66, [237, 105, 37]), (1.0, [252, 255, 164])],
+            &[
+                (0.0, [0, 0, 4]),
+                (0.33, [120, 28, 109]),
+                (0.66, [237, 105, 37]),
+                (1.0, [252, 255, 164]),
+            ],
         ),
     }
 }

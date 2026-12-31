@@ -1,6 +1,6 @@
+use serde::{Deserialize, Serialize};
 use soniclet_core::SonicResult;
 use soniclet_io::UniversalAudioSource;
-use serde::{Deserialize, Serialize};
 
 /// One decimated waveform summary bucket (min/max peak + RMS for 60–120 FPS zoom-out rendering).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

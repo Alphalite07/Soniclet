@@ -1,11 +1,11 @@
 use crate::filter::{design_butterworth_sos, sosfiltfilt, FilterBand};
 use crate::spectral::{compute_welch_psd, SpectrogramConfig, SpectrogramResult};
 use realfft::RealFftPlanner;
+use serde::{Deserialize, Serialize};
 use soniclet_core::{
     detect_clipping, CalibrationMode, ClippingReport, SampleRepresentation, SonicResult,
     TransferFunction,
 };
-use serde::{Deserialize, Serialize};
 
 /// Raven Pro Peak Frequency Contour (PFC) & Cortopassi (2006) robust 5%/95% energy bounds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,7 +162,11 @@ pub fn compute_selection_metrics(
                 )
             } else {
                 let shift = spl_cal - 10.0 * rms_sq.log10();
-                (spl_cal, 20.0 * pk.log10() + shift, 20.0 * pk_pk.log10() + shift)
+                (
+                    spl_cal,
+                    20.0 * pk.log10() + shift,
+                    20.0 * pk_pk.log10() + shift,
+                )
             }
         }
         _ => {
@@ -282,7 +286,10 @@ pub fn equalize_waveform_tf(samples: &[f64], sample_rate: f64, tf: &TransferFunc
     }
     let mut spec = r2c.make_output_vec();
     let mut sf = r2c.make_scratch_vec();
-    if r2c.process_with_scratch(&mut input, &mut spec, &mut sf).is_err() {
+    if r2c
+        .process_with_scratch(&mut input, &mut spec, &mut sf)
+        .is_err()
+    {
         return samples.to_vec();
     }
     let df = sample_rate / nfft as f64;
@@ -298,7 +305,10 @@ pub fn equalize_waveform_tf(samples: &[f64], sample_rate: f64, tf: &TransferFunc
     }
     let mut out = c2r.make_output_vec();
     let mut si = c2r.make_scratch_vec();
-    if c2r.process_with_scratch(&mut spec, &mut out, &mut si).is_err() {
+    if c2r
+        .process_with_scratch(&mut spec, &mut out, &mut si)
+        .is_err()
+    {
         return samples.to_vec();
     }
     let inv_n = 1.0 / nfft as f64;
@@ -312,7 +322,11 @@ fn compute_excess_kurtosis_2_20khz(samples: &[f64], sample_rate: f64) -> f64 {
     if samples.len() < 16 || !sample_rate.is_finite() || sample_rate <= 0.0 {
         return 0.0;
     }
-    let mean0 = samples.iter().copied().filter(|v| v.is_finite()).sum::<f64>()
+    let mean0 = samples
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .sum::<f64>()
         / samples.len().max(1) as f64;
     let detrended: Vec<f64> = samples
         .iter()
@@ -334,8 +348,11 @@ fn compute_excess_kurtosis_2_20khz(samples: &[f64], sample_rate: f64) -> f64 {
                 Err(_) => detrended,
             }
         } else {
-            match design_butterworth_sos(FilterBand::Highpass { cutoff_hz: 2_000.0 }, sample_rate, 4)
-            {
+            match design_butterworth_sos(
+                FilterBand::Highpass { cutoff_hz: 2_000.0 },
+                sample_rate,
+                4,
+            ) {
                 Ok(sos) => sosfiltfilt(&sos, &detrended),
                 Err(_) => detrended,
             }
@@ -958,7 +975,9 @@ mod physics_tests {
             fs,
             &cfg,
             &CalibrationMode::Uncalibrated,
-            SampleRepresentation::RawAdcCounts { bits_per_sample: 16 },
+            SampleRepresentation::RawAdcCounts {
+                bits_per_sample: 16,
+            },
         )
         .unwrap();
         let pfc = m.pfc.expect("PFC metrics should be computed");

@@ -76,7 +76,10 @@ impl<'de> Deserialize<'de> for RoccaFeatures {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let v = Vec::<f64>::deserialize(deserializer)?;
         if v.len() != 50 {
-            return Err(serde::de::Error::invalid_length(v.len(), &"50 ROCCA features"));
+            return Err(serde::de::Error::invalid_length(
+                v.len(),
+                &"50 ROCCA features",
+            ));
         }
         let mut values = [0.0_f64; 50];
         values.copy_from_slice(&v);
@@ -204,12 +207,7 @@ pub fn extract_rocca_50_features(contour: &WhistleContour) -> RoccaFeatures {
     };
     let slope_max = slopes.iter().copied().fold(0.0_f64, f64::max);
     let slope_min = slopes.iter().copied().fold(0.0_f64, f64::min);
-    let slope_std = (slopes
-        .iter()
-        .map(|s| (s - slope_mean).powi(2))
-        .sum::<f64>()
-        / ns)
-        .sqrt();
+    let slope_std = (slopes.iter().map(|s| (s - slope_mean).powi(2)).sum::<f64>() / ns).sqrt();
     let slope_beg = slopes.first().copied().unwrap_or(0.0);
     let slope_end = slopes.last().copied().unwrap_or(0.0);
 
@@ -218,7 +216,9 @@ pub fn extract_rocca_50_features(contour: &WhistleContour) -> RoccaFeatures {
             return 0.0;
         }
         let a = (q_idx * slopes.len()) / 4;
-        let b = (((q_idx + 1) * slopes.len()) / 4).max(a + 1).min(slopes.len());
+        let b = (((q_idx + 1) * slopes.len()) / 4)
+            .max(a + 1)
+            .min(slopes.len());
         slopes[a..b].iter().sum::<f64>() / (b - a) as f64
     };
 
@@ -227,14 +227,21 @@ pub fn extract_rocca_50_features(contour: &WhistleContour) -> RoccaFeatures {
     for w in infl_times.windows(2) {
         infl_dts.push((w[1] - w[0]).max(0.0));
     }
-    let (infl_dt_min, infl_dt_max, infl_dt_mean, infl_dt_std, infl_dt_med) = if infl_dts.is_empty() {
+    let (infl_dt_min, infl_dt_max, infl_dt_mean, infl_dt_std, infl_dt_med) = if infl_dts.is_empty()
+    {
         (0.0, 0.0, 0.0, 0.0, 0.0)
     } else {
         let mut sd = infl_dts.clone();
         sd.sort_by(|a, b| a.total_cmp(b));
         let mean = sd.iter().sum::<f64>() / sd.len() as f64;
         let std = (sd.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / sd.len() as f64).sqrt();
-        (sd[0], sd[sd.len() - 1], mean, std, quantile_sorted(&sd, 0.5))
+        (
+            sd[0],
+            sd[sd.len() - 1],
+            mean,
+            std,
+            quantile_sorted(&sd, 0.5),
+        )
     };
 
     let safe_div = |a: f64, b: f64| -> f64 {
@@ -435,15 +442,7 @@ pub fn train_rocca_rf(
             bag.push(rng.next_usize(n));
         }
         let tree = build_tree(
-            features,
-            labels,
-            &bag,
-            n_classes,
-            0,
-            max_depth,
-            min_leaf,
-            mtry,
-            &mut rng,
+            features, labels, &bag, n_classes, 0, max_depth, min_leaf, mtry, &mut rng,
         );
         trees.push(tree);
     }
@@ -492,9 +491,8 @@ impl RoccaRandomForest {
         // Physical odontocete whistle sanity & training-domain OOD guard
         let freq_mean = feat.values[4];
         let duration_sec = feat.values[18];
-        let mut is_ood = !feat.values.iter().all(|v| v.is_finite())
-            || duration_sec < 0.02
-            || freq_mean < 300.0;
+        let mut is_ood =
+            !feat.values.iter().all(|v| v.is_finite()) || duration_sec < 0.02 || freq_mean < 300.0;
         if !is_ood && self.feature_min.len() == 50 && self.feature_max.len() == 50 {
             // Core contour features: f_min(2), f_max(3), f_mean(4), f_range(11), duration(18)
             let mut ood_dims = 0usize;
@@ -603,7 +601,10 @@ fn build_tree(
     let mut best_thresh = 0.0_f64;
 
     for &f_idx in &feat_pool[..mtry.min(50)] {
-        let mut vals: Vec<f64> = indices.iter().map(|&idx| features[idx].values[f_idx]).collect();
+        let mut vals: Vec<f64> = indices
+            .iter()
+            .map(|&idx| features[idx].values[f_idx])
+            .collect();
         vals.sort_by(|a, b| a.total_cmp(b));
         if vals.last().copied().unwrap_or(0.0) - vals.first().copied().unwrap_or(0.0) < 1e-12 {
             continue;
@@ -661,10 +662,26 @@ fn build_tree(
         feature_idx: best_feat,
         threshold: best_thresh,
         left: Box::new(build_tree(
-            features, labels, &left_idx, n_classes, depth + 1, max_depth, min_leaf, mtry, rng,
+            features,
+            labels,
+            &left_idx,
+            n_classes,
+            depth + 1,
+            max_depth,
+            min_leaf,
+            mtry,
+            rng,
         )),
         right: Box::new(build_tree(
-            features, labels, &right_idx, n_classes, depth + 1, max_depth, min_leaf, mtry, rng,
+            features,
+            labels,
+            &right_idx,
+            n_classes,
+            depth + 1,
+            max_depth,
+            min_leaf,
+            mtry,
+            rng,
         )),
     }
 }
@@ -704,7 +721,10 @@ fn gini_from_probs(probs: &[f64]) -> f64 {
 
 fn gini_from_counts(counts: &[usize], total: usize) -> f64 {
     let inv = 1.0 / total.max(1) as f64;
-    1.0 - counts.iter().map(|&c| (c as f64 * inv).powi(2)).sum::<f64>()
+    1.0 - counts
+        .iter()
+        .map(|&c| (c as f64 * inv).powi(2))
+        .sum::<f64>()
 }
 
 struct LcgRng(u64);
@@ -713,7 +733,10 @@ impl LcgRng {
         Self(seed.wrapping_add(0x9E37_79B9_7F4A_7C15))
     }
     fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         self.0
     }
     fn next_usize(&mut self, bound: usize) -> usize {
@@ -822,7 +845,11 @@ mod tests {
             }
         }
         let acc = correct as f64 / total as f64;
-        assert!(acc >= 0.90, "Expected ROCCA RF accuracy >= 90%, got {:.1}%", acc * 100.0);
+        assert!(
+            acc >= 0.90,
+            "Expected ROCCA RF accuracy >= 90%, got {:.1}%",
+            acc * 100.0
+        );
 
         let enc_s = classify_encounter(&rf, &test_sousa).unwrap();
         assert_eq!(enc_s.predicted_class, "Sousa plumbea");

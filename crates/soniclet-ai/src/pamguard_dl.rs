@@ -1,9 +1,9 @@
 use crate::error::AiResult;
 use crate::features::{extract_mel_patch_2d, resample_linear};
 use crate::onnx_runtime::{sigmoid, softmax, OnnxSession};
+use serde::{Deserialize, Serialize};
 use soniclet_detect::DetectionEvent;
 use soniclet_dsp::{design_butterworth_sos, sosfiltfilt, FilterBand};
-use serde::{Deserialize, Serialize};
 
 /// PAMGuard Deep Learning Module supported frameworks & preprocessing transform profiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,7 +178,10 @@ pub fn run_pamguard_dl_pipeline(
         let hi_c = hi.min(nyq * 0.96);
         let lo_c = lo.clamp(1.0, hi_c * 0.8);
         if let Ok(sos) = design_butterworth_sos(
-            FilterBand::Bandpass { low_hz: lo_c, high_hz: hi_c },
+            FilterBand::Bandpass {
+                low_hz: lo_c,
+                high_hz: hi_c,
+            },
             target_sr,
             4,
         ) {
@@ -227,10 +230,7 @@ pub fn run_pamguard_dl_pipeline(
             raw
         };
 
-        if let Some((best_i, &best_p)) = probs
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
+        if let Some((best_i, &best_p)) = probs.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))
         {
             if best_p >= cfg.min_confidence {
                 let lbl = labels

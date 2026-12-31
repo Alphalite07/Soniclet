@@ -1,11 +1,11 @@
 use crate::spice::ClickDetection;
 use crate::types::DetectionEvent;
+use serde::{Deserialize, Serialize};
 use soniclet_core::{CalibrationMode, SampleRepresentation};
 use soniclet_dsp::{
     compute_welch_psd, design_butterworth_sos, sosfiltfilt, FilterBand, SpectrogramConfig,
     SpectrogramResult, WindowKind,
 };
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 // ============================================================================
@@ -68,8 +68,12 @@ pub fn classify_clicks_pamguard(
     let nfft = (half_w * 2).next_power_of_two().clamp(64, 512);
 
     let (test_band, ctrl_band, min_ratio_db, min_sweep) = match preset {
-        PamGuardClickPreset::NbhfPorpoiseKogia => ((110_000.0, 150_000.0), (40_000.0, 90_000.0), 6.0, -999.0),
-        PamGuardClickPreset::BeakedWhaleSweep => ((25_000.0, 55_000.0), (2_000.0, 18_000.0), 10.0, 3.0),
+        PamGuardClickPreset::NbhfPorpoiseKogia => {
+            ((110_000.0, 150_000.0), (40_000.0, 90_000.0), 6.0, -999.0)
+        }
+        PamGuardClickPreset::BeakedWhaleSweep => {
+            ((25_000.0, 55_000.0), (2_000.0, 18_000.0), 10.0, 3.0)
+        }
         PamGuardClickPreset::SpermWhale => ((2_000.0, 15_000.0), (20_000.0, 40_000.0), 4.0, -999.0),
         PamGuardClickPreset::Delphinid => ((15_000.0, 80_000.0), (1_000.0, 10_000.0), 6.0, -999.0),
     };
@@ -100,7 +104,11 @@ pub fn classify_clicks_pamguard(
             let raw = &samples[s0..s1];
 
             // Normalize waveform snippet (`MSN`)
-            let peak = raw.iter().map(|v| v.abs()).fold(0.0f64, f64::max).max(1e-12);
+            let peak = raw
+                .iter()
+                .map(|v| v.abs())
+                .fold(0.0f64, f64::max)
+                .max(1e-12);
             let waveform_snippet: Vec<f32> = raw.iter().map(|&v| (v / peak) as f32).collect();
 
             // Zero-crossing instantaneous frequency sweep rate (kHz / ms) — PAMGuard Sweep Classifier!
@@ -114,7 +122,10 @@ pub fn classify_clicks_pamguard(
                     (0.0, 0.0)
                 }
             } else {
-                (compute_zero_crossing_sweep_khz_per_ms(raw, sample_rate), 999.0)
+                (
+                    compute_zero_crossing_sweep_khz_per_ms(raw, sample_rate),
+                    999.0,
+                )
             };
 
             // Compute click spectrum (`MSP`)
@@ -144,7 +155,11 @@ pub fn classify_clicks_pamguard(
                             c += 1;
                         }
                     }
-                    if c > 0 { s / c as f64 } else { 1e-300 }
+                    if c > 0 {
+                        s / c as f64
+                    } else {
+                        1e-300
+                    }
                 };
                 let p_test = band_p(test_band.0, test_band.1);
                 let p_ctrl = band_p(ctrl_band.0, ctrl_band.1);
@@ -154,7 +169,8 @@ pub fn classify_clicks_pamguard(
             })
             .unwrap_or_else(|_| (vec![0.0; nfft / 2 + 1], 0.0));
 
-            let duration_ok = preset != PamGuardClickPreset::BeakedWhaleSweep || eff_dur_us >= 140.0;
+            let duration_ok =
+                preset != PamGuardClickPreset::BeakedWhaleSweep || eff_dur_us >= 140.0;
             let matched = test_control_ratio_db >= min_ratio_db
                 && sweep_rate_khz_per_ms >= min_sweep
                 && duration_ok;
@@ -299,7 +315,11 @@ fn compute_zero_crossing_sweep_khz_per_ms(x: &[f64], sr: f64) -> f64 {
     let my = pts.iter().map(|p| p.1).sum::<f64>() / n;
     let num: f64 = pts.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
     let den: f64 = pts.iter().map(|p| (p.0 - mx).powi(2)).sum();
-    if den > 1e-12 { num / den } else { 0.0 }
+    if den > 1e-12 {
+        num / den
+    } else {
+        0.0
+    }
 }
 
 /// PAMGuard Click Train Identification (CTI): groups clicks sharing consistent ICI into numbered trains.
@@ -320,7 +340,8 @@ pub fn identify_click_trains(
             let mut j = i + 1;
             let mut running_ici = ici0;
             while j + 1 < clicks.len() {
-                let next_ici = (clicks[j + 1].click.peak_time_sec - clicks[j].click.peak_time_sec) * 1000.0;
+                let next_ici =
+                    (clicks[j + 1].click.peak_time_sec - clicks[j].click.peak_time_sec) * 1000.0;
                 if (next_ici - running_ici).abs() / running_ici.max(1e-3) <= ici_tolerance_frac {
                     running_ici = 0.7 * running_ici + 0.3 * next_ici;
                     j += 1;
@@ -486,11 +507,7 @@ pub struct WhistleContour {
 /// 4. Separable 3x3 Gaussian smoothing (`[0.25, 0.5, 0.25]`)
 ///
 /// Returns a row-major `ntime * (k_hi - k_lo)` SNR matrix in dB.
-pub fn denoise_spectrogram_4stage(
-    spec: &SpectrogramResult,
-    k_lo: usize,
-    k_hi: usize,
-) -> Vec<f64> {
+pub fn denoise_spectrogram_4stage(spec: &SpectrogramResult, k_lo: usize, k_hi: usize) -> Vec<f64> {
     let nb = k_hi.saturating_sub(k_lo);
     if spec.ntime == 0 || nb == 0 {
         return Vec::new();
@@ -678,7 +695,8 @@ pub fn run_whistle_and_moan(
                 } else {
                     0.0
                 };
-                let f_hz = (spec.freqs_hz[k_lo + b] + sub * df).clamp(cfg.low_freq_hz, cfg.high_freq_hz);
+                let f_hz =
+                    (spec.freqs_hz[k_lo + b] + sub * df).clamp(cfg.low_freq_hz, cfg.high_freq_hz);
                 // Raw peak PSD in ±1 bin around k_lo + b for true fundamental-vs-harmonic level check
                 let fk = k_lo + b;
                 let fk_lo = fk.saturating_sub(1);
@@ -885,7 +903,11 @@ pub fn run_whistle_and_moan(
         let start_f = tr.points.first().unwrap().1;
         let end_f = tr.points.last().unwrap().1;
         let min_f = tr.points.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
-        let max_f = tr.points.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+        let max_f = tr
+            .points
+            .iter()
+            .map(|p| p.1)
+            .fold(f64::NEG_INFINITY, f64::max);
         let slope = (end_f - start_f) / dur.max(1e-6);
 
         let mut inflections = 0usize;
@@ -1457,8 +1479,16 @@ pub fn estimate_tdoa_bearing(
 
     let m0 = ch0[..n].iter().sum::<f64>() / n as f64;
     let m1 = ch1[..n].iter().sum::<f64>() / n as f64;
-    let norm0 = ch0[..n].iter().map(|&v| (v - m0).powi(2)).sum::<f64>().sqrt();
-    let norm1 = ch1[..n].iter().map(|&v| (v - m1).powi(2)).sum::<f64>().sqrt();
+    let norm0 = ch0[..n]
+        .iter()
+        .map(|&v| (v - m0).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    let norm1 = ch1[..n]
+        .iter()
+        .map(|&v| (v - m1).powi(2))
+        .sum::<f64>()
+        .sqrt();
     if !norm0.is_finite() || !norm1.is_finite() || norm0 <= 1e-12 || norm1 <= 1e-12 {
         return None;
     }
@@ -1591,7 +1621,9 @@ pub fn run_right_whale_upsweep_detector(
     if samples.len() < 256 || !sr.is_finite() || sr < 600.0 {
         return Vec::new();
     }
-    let nfft = ((sr * 0.128).round() as usize).next_power_of_two().clamp(128, 4096);
+    let nfft = ((sr * 0.128).round() as usize)
+        .next_power_of_two()
+        .clamp(128, 4096);
     let spec = match soniclet_dsp::compute_spectrogram(
         samples,
         sr,
@@ -1609,8 +1641,14 @@ pub fn run_right_whale_upsweep_detector(
         Err(_) => return Vec::new(),
     };
 
-    let k_lo = spec.freqs_hz.partition_point(|&f| f < 50.0).min(spec.nfreq.saturating_sub(1));
-    let k_hi = spec.freqs_hz.partition_point(|&f| f <= 250.0).clamp(k_lo + 1, spec.nfreq);
+    let k_lo = spec
+        .freqs_hz
+        .partition_point(|&f| f < 50.0)
+        .min(spec.nfreq.saturating_sub(1));
+    let k_hi = spec
+        .freqs_hz
+        .partition_point(|&f| f <= 250.0)
+        .clamp(k_lo + 1, spec.nfreq);
     let nb = k_hi - k_lo;
     if nb < 3 || spec.ntime < 8 {
         return Vec::new();
@@ -1716,7 +1754,10 @@ pub fn run_right_whale_upsweep_detector(
                 confidence: best_sc,
                 label: "RightWhale_Upcall".into(),
                 detector: "PAMGuard_RightWhaleUpsweep".into(),
-                notes: format!("upsweep_score={:.3}, peak_snr={:.1} dB", best_sc, snrs[best_t]),
+                notes: format!(
+                    "upsweep_score={:.3}, peak_snr={:.1} dB",
+                    best_sc, snrs[best_t]
+                ),
             });
             t = best_t + tpl_cols;
         } else {
@@ -2026,7 +2067,12 @@ mod pamguard_and_triton_remora_tests {
             }
         }
         let hits = run_airgun_detector(&x, fs, &AirgunConfig::default()).unwrap();
-        assert_eq!(hits.len(), 4, "Expected 4 confirmed airgun pulses, got {}", hits.len());
+        assert_eq!(
+            hits.len(),
+            4,
+            "Expected 4 confirmed airgun pulses, got {}",
+            hits.len()
+        );
     }
 
     #[test]
@@ -2056,7 +2102,9 @@ mod pamguard_and_triton_remora_tests {
                 detrend_mean: true,
             },
             &CalibrationMode::Uncalibrated,
-            SampleRepresentation::RawAdcCounts { bits_per_sample: 16 },
+            SampleRepresentation::RawAdcCounts {
+                bits_per_sample: 16,
+            },
         )
         .unwrap();
         let res = run_fin_whale_index(
@@ -2082,7 +2130,8 @@ mod pamguard_and_triton_remora_tests {
             let t = i as f64 / fs;
             let sig = if (0.5..=1.2).contains(&t) {
                 let f_t = 2000.0 + 3000.0 * ((t - 0.5) / 0.7);
-                let phase = 2.0 * PI * (2000.0 * (t - 0.5) + 0.5 * (3000.0 / 0.7) * (t - 0.5).powi(2));
+                let phase =
+                    2.0 * PI * (2000.0 * (t - 0.5) + 0.5 * (3000.0 / 0.7) * (t - 0.5).powi(2));
                 let _ = f_t;
                 500.0 * phase.sin()
             } else {
@@ -2101,7 +2150,9 @@ mod pamguard_and_triton_remora_tests {
                 window_len: None,
             },
             &CalibrationMode::Uncalibrated,
-            SampleRepresentation::RawAdcCounts { bits_per_sample: 16 },
+            SampleRepresentation::RawAdcCounts {
+                bits_per_sample: 16,
+            },
         )
         .unwrap();
 
@@ -2140,7 +2191,7 @@ mod pamguard_and_triton_remora_tests {
             let env = (-0.5 * ((i as f64 - 550.0) / 10.0).powi(2)).exp();
             let val = env * (2.0 * PI * 15_000.0 * (i as f64) / fs_b).sin();
             ch0[i + 50] = val; // arrives at ch0 0.5 ms AFTER ch1
-            ch1[i] = val;      // arrives at ch1 (x = +1.5 m) first!
+            ch1[i] = val; // arrives at ch1 (x = +1.5 m) first!
         }
         let bearing = estimate_tdoa_bearing(&ch0, &ch1, fs_b, 1.5, 1500.0).unwrap();
         assert!(
@@ -2173,7 +2224,8 @@ mod pamguard_and_triton_remora_tests {
             },
         )
         .unwrap();
-        let mut classified = classify_clicks_pamguard(&bw, fs_b, &clicks, PamGuardClickPreset::BeakedWhaleSweep);
+        let mut classified =
+            classify_clicks_pamguard(&bw, fs_b, &clicks, PamGuardClickPreset::BeakedWhaleSweep);
         assert_eq!(classified.len(), 4);
         assert!(classified[0].sweep_rate_khz_per_ms > 5.0);
         assert_eq!(classified[0].species_class, "BeakedWhale_FM");
@@ -2193,7 +2245,9 @@ mod pamguard_and_triton_remora_tests {
         let mut sig = vec![0.0f64; total_samples];
         let mut rng: u64 = 0x000D_C1DE_2027_u64;
         for s in &mut sig {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let u = ((rng >> 33) as f64 / (u32::MAX as f64)) - 0.5;
             *s = u * 8.0;
         }
@@ -2202,7 +2256,9 @@ mod pamguard_and_triton_remora_tests {
             let center = 4_000 + k * 4_400; // ~22.9 ms spacing
             let f0 = if k < 10 { 30_000.0 } else { 65_000.0 };
             // Slight realistic per-click center-frequency jitter (+/- 1.5 kHz)
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let jitter_hz = (((rng >> 33) as f64 / (u32::MAX as f64)) - 0.5) * 3_000.0;
             let fc = f0 + jitter_hz;
             for d in -50i32..=50 {
@@ -2224,7 +2280,12 @@ mod pamguard_and_triton_remora_tests {
             },
         )
         .unwrap();
-        assert_eq!(clicks.len(), 20, "Expected 20 detected clicks, got {}", clicks.len());
+        assert_eq!(
+            clicks.len(),
+            20,
+            "Expected 20 detected clicks, got {}",
+            clicks.len()
+        );
 
         let mut classified =
             classify_clicks_pamguard(&sig, fs, &clicks, PamGuardClickPreset::Delphinid);
@@ -2239,7 +2300,10 @@ mod pamguard_and_triton_remora_tests {
 
         let c0 = classified[0].cluster_id.unwrap();
         let c1 = classified[10].cluster_id.unwrap();
-        assert_ne!(c0, c1, "30 kHz and 65 kHz species must receive distinct cluster IDs");
+        assert_ne!(
+            c0, c1,
+            "30 kHz and 65 kHz species must receive distinct cluster IDs"
+        );
         for (idx, item) in classified.iter().enumerate() {
             let expected = if idx < 10 { c0 } else { c1 };
             assert_eq!(
@@ -2273,7 +2337,12 @@ mod pamguard_and_triton_remora_tests {
             *slot = s;
         }
         let hits = run_right_whale_upsweep_detector(&sig, sr, 0.35);
-        assert_eq!(hits.len(), 1, "Expected 1 Right Whale upcall, got {:?}", hits);
+        assert_eq!(
+            hits.len(),
+            1,
+            "Expected 1 Right Whale upcall, got {:?}",
+            hits
+        );
         assert!(hits[0].start_sec >= 0.8 && hits[0].start_sec <= 1.6);
 
         // 2. Click waveform template matching with 3-sample lag
@@ -2286,7 +2355,11 @@ mod pamguard_and_triton_remora_tests {
         let mut shifted = vec![0.0_f64; 64];
         shifted[3..64].copy_from_slice(&tpl[..(64 - 3)]);
         let score = match_click_waveform_template(&shifted, &tpl);
-        assert!(score > 0.95, "Expected template match > 0.95, got {:.3}", score);
+        assert!(
+            score > 0.95,
+            "Expected template match > 0.95, got {:.3}",
+            score
+        );
     }
 
     #[test]
@@ -2334,9 +2407,17 @@ mod pamguard_and_triton_remora_tests {
         let tpls = vec![builtin_matched_template_pairs()[0].clone()];
         let mut clicks = vec![beaked_clk, shrimp_clk];
         let res = classify_clicks_matched_template(&mut clicks, &freqs, &tpls);
-        assert!(res[0].accepted, "Beaked whale click must pass Beaked template: {:?}", res[0]);
+        assert!(
+            res[0].accepted,
+            "Beaked whale click must pass Beaked template: {:?}",
+            res[0]
+        );
         assert_eq!(clicks[0].species_class, "BeakedWhale_Template");
-        assert!(!res[1].accepted, "Broadband shrimp click must fail Beaked vs Shrimp margin: {:?}", res[1]);
+        assert!(
+            !res[1].accepted,
+            "Broadband shrimp click must fail Beaked vs Shrimp margin: {:?}",
+            res[1]
+        );
     }
 
     #[test]
@@ -2357,7 +2438,9 @@ mod pamguard_and_triton_remora_tests {
         let mut seed: u64 = 0x5EED_1001;
         let mut next_gauss = || -> f64 {
             let mut u = || {
-                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 ((seed >> 11) as f64 / (1u64 << 53) as f64).max(1e-12)
             };
             (-2.0 * u().ln()).sqrt() * (2.0 * PI * u()).cos()

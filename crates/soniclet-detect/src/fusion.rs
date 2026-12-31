@@ -146,10 +146,7 @@ pub fn collate_and_classify_encounters(
                 };
                 vec![(sp, p.clamp(0.0, 1.0))]
             } else {
-                let max_lo = log_odds
-                    .values()
-                    .copied()
-                    .fold(f64::NEG_INFINITY, f64::max);
+                let max_lo = log_odds.values().copied().fold(f64::NEG_INFINITY, f64::max);
                 let exps: Vec<(String, f64)> = log_odds
                     .into_iter()
                     .map(|(sp, lo)| (sp, (lo - max_lo).exp()))
@@ -252,7 +249,10 @@ mod tests {
 
         let decs = collate_and_classify_encounters(&contacts, &EncounterWindowConfig::default());
         assert!(!decs.is_empty());
-        let enc1 = decs.iter().find(|d| d.start_sec <= 1.0 && !d.vetoed).unwrap();
+        let enc1 = decs
+            .iter()
+            .find(|d| d.start_sec <= 1.0 && !d.vetoed)
+            .unwrap();
         assert_eq!(enc1.predicted_species, "Tursiops_aduncus");
         assert_eq!(enc1.supporting_detectors.len(), 3);
         assert!(
@@ -261,7 +261,10 @@ mod tests {
             enc1.posterior_probs[0].1
         );
 
-        let enc2 = decs.iter().find(|d| d.start_sec >= 8.0 && d.vetoed).unwrap();
+        let enc2 = decs
+            .iter()
+            .find(|d| d.start_sec >= 8.0 && d.vetoed)
+            .unwrap();
         assert!(enc2.vetoed);
         assert_eq!(enc2.predicted_species, "Vetoed_Noise");
     }

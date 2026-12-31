@@ -203,7 +203,10 @@ fn write_pkzip_store(entries: &[(&str, &[u8])]) -> StoreResult<Vec<u8>> {
     for &(name_str, data) in entries {
         let name = name_str.as_bytes();
         let size = u32::try_from(data.len()).map_err(|_| {
-            StoreError::InvalidRecord(format!("ZIP entry '{}' exceeds 4 GiB PKZIP 2.0 limit", name_str))
+            StoreError::InvalidRecord(format!(
+                "ZIP entry '{}' exceeds 4 GiB PKZIP 2.0 limit",
+                name_str
+            ))
         })?;
         let name_len = u16::try_from(name.len()).map_err(|_| {
             StoreError::InvalidRecord(format!("ZIP entry filename '{}' too long", name_str))
@@ -266,9 +269,8 @@ fn write_pkzip_store(entries: &[(&str, &[u8])]) -> StoreResult<Vec<u8>> {
     let cd_size = u32::try_from(buf.len() - cd_offset as usize).map_err(|_| {
         StoreError::InvalidRecord("ZIP central directory size exceeds 4 GiB".into())
     })?;
-    let count = u16::try_from(central.len()).map_err(|_| {
-        StoreError::InvalidRecord("ZIP entry count exceeds 65535".into())
-    })?;
+    let count = u16::try_from(central.len())
+        .map_err(|_| StoreError::InvalidRecord("ZIP entry count exceeds 65535".into()))?;
 
     // End of Central Directory Record (PK\x05\x06)
     buf.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
@@ -289,7 +291,8 @@ pub fn build_reproducibility_pack_zip_bytes(input: &ReproPackInput) -> StoreResu
 
     let raven_txt = format_raven_tsv_string(&input.selections);
     let selections_csv = format_csv_string(&input.selections);
-    let session_settings = build_session_settings_json(&input.session_settings_json, &input.certificate);
+    let session_settings =
+        build_session_settings_json(&input.session_settings_json, &input.certificate);
     let cert_pdf = render_verification_certificate_pdf_bytes(&input.certificate);
     let cert_json = serde_json::to_string_pretty(&input.certificate)?;
     let refs_bib = format_references_bibtex(&input.references);

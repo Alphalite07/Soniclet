@@ -1,6 +1,6 @@
 use crate::types::{merge_spans, DetectionEvent};
-use soniclet_dsp::LtsaResult;
 use serde::{Deserialize, Serialize};
+use soniclet_dsp::LtsaResult;
 
 /// Scripps Triton `Ship-Detector` inspired low-frequency vessel transit detector over LTSA data.
 #[derive(Debug, Clone, Serialize, Deserialize)]

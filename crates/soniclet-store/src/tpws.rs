@@ -45,7 +45,13 @@ fn write_tag(buf: &mut Vec<u8>, data_type: u32, num_bytes: u32) {
 }
 
 /// Serialize a 2D `f64` matrix (`rows × cols`) in column-major order as a MATLAB Level-5 `miMATRIX`.
-fn append_double_matrix(out: &mut Vec<u8>, name: &str, rows: usize, cols: usize, col_major: &[f64]) {
+fn append_double_matrix(
+    out: &mut Vec<u8>,
+    name: &str,
+    rows: usize,
+    cols: usize,
+    col_major: &[f64],
+) {
     debug_assert_eq!(col_major.len(), rows * cols);
     let mut body = Vec::with_capacity(64 + col_major.len() * 8);
 

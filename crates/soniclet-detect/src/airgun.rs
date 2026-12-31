@@ -1,10 +1,10 @@
 use crate::types::DetectionEvent;
+use serde::{Deserialize, Serialize};
 use soniclet_core::{CalibrationMode, SampleRepresentation, SonicResult};
 use soniclet_dsp::{
     compute_welch_psd, design_butterworth_sos, sosfiltfilt, FilterBand, SpectrogramConfig,
     WindowKind,
 };
-use serde::{Deserialize, Serialize};
 
 /// Scripps Triton `Airgun-Detector` config: low-frequency broadband pulses + regular IPI cadence check.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,7 +61,10 @@ pub fn run_airgun_detector(
     let lo = cfg.low_freq_hz.clamp(1.0, hi * 0.8);
 
     let sos = design_butterworth_sos(
-        FilterBand::Bandpass { low_hz: lo, high_hz: hi },
+        FilterBand::Bandpass {
+            low_hz: lo,
+            high_hz: hi,
+        },
         sample_rate,
         4,
     )?;
@@ -164,7 +167,10 @@ pub fn run_airgun_detector(
 
             if sharpness >= 3.5 && excess_kurt >= 4.0 {
                 let t = center_samp as f64 / sample_rate;
-                let snr_db = 20.0 * (best_v / (local_med[best_i] + local_mad[best_i])).max(1.0).log10();
+                let snr_db = 20.0
+                    * (best_v / (local_med[best_i] + local_mad[best_i]))
+                        .max(1.0)
+                        .log10();
                 peaks.push((t, snr_db, center_samp));
             }
             i = best_i + min_sep_frames;
@@ -308,7 +314,8 @@ mod tests {
                 if c + d < n {
                     let dt = d as f64 / sr;
                     let env = (-dt / 0.035).exp();
-                    sig[c + d] += 0.8 * env * ((TAU * 60.0 * dt).sin() + 0.5 * (TAU * 140.0 * dt).sin());
+                    sig[c + d] +=
+                        0.8 * env * ((TAU * 60.0 * dt).sin() + 0.5 * (TAU * 140.0 * dt).sin());
                 }
             }
         }
@@ -329,6 +336,10 @@ mod tests {
             }
         }
         let fp = run_airgun_detector(&swells, sr, &AirgunConfig::default()).unwrap();
-        assert!(fp.is_empty(), "Broad ocean swells must yield 0 airgun FPs, got {}", fp.len());
+        assert!(
+            fp.is_empty(),
+            "Broad ocean swells must yield 0 airgun FPs, got {}",
+            fp.len()
+        );
     }
 }

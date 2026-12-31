@@ -1,3 +1,4 @@
+use byteorder::{LittleEndian, WriteBytesExt};
 use soniclet_ai::{
     export_spec_cnn_to_onnx, extract_builtin_acoustic_embedding, extract_mel_patch_2d,
     run_live_gold_standard_self_test, train_agile_classifier, train_spec_cnn, AgileTrainConfig,
@@ -5,8 +6,9 @@ use soniclet_ai::{
 };
 use soniclet_cache::{ActiveFilterSpec, PagedAudioEngine};
 use soniclet_core::{
-    load_gold_standard_provenance, AcousticMedium, SonicError, CalibrationMode, DiagnosticLog,
+    load_gold_standard_provenance, AcousticMedium, CalibrationMode, DiagnosticLog,
     DiagnosticSeverity, SampleRepresentation, SelfTestCertificate, SensorCalibrationChain,
+    SonicError,
 };
 use soniclet_detect::{run_bled, BledConfig};
 use soniclet_dsp::{
@@ -23,7 +25,6 @@ use soniclet_store::{
     format_references_ris, import_raven_tsv, render_verification_certificate_pdf_bytes,
     AnalysisReportBundle, ProjectDatabase, ReproPackInput, ReviewStatus, SelectionRecord,
 };
-use byteorder::{LittleEndian, WriteBytesExt};
 use std::f64::consts::PI;
 use std::fs::File;
 use std::io::Write;
@@ -42,7 +43,11 @@ fn torture_1_unicode_symbols_and_wrong_extension_always_open() {
     let src = UniversalAudioSource::open(&path, &log).unwrap();
     assert_eq!(src.meta.container, ContainerKind::Wav);
     assert_eq!(src.meta.total_frames, 16_000);
-    assert_eq!(log.counts().0, 0, "Arbitrary filename must produce 0 errors");
+    assert_eq!(
+        log.counts().0,
+        0,
+        "Arbitrary filename must produce 0 errors"
+    );
 
     let _ = std::fs::remove_file(&path);
 }
@@ -73,7 +78,10 @@ fn torture_2_truncated_wav_recovers_cleanly_with_explicit_console_warning() {
 
     let log = DiagnosticLog::new();
     let src = UniversalAudioSource::open(&path, &log).unwrap();
-    assert_eq!(src.meta.total_frames, 2_000, "Must recover all 2,000 complete frames");
+    assert_eq!(
+        src.meta.total_frames, 2_000,
+        "Must recover all 2,000 complete frames"
+    );
 
     let warnings: Vec<_> = log
         .snapshot()
@@ -237,9 +245,14 @@ fn torture_5_stereo_24bit_pcm_and_float32_iso18405_exact_parity() {
     let src32 = UniversalAudioSource::open(&path_f32, &log).unwrap();
     assert_eq!(
         src24.meta.sample_repr,
-        SampleRepresentation::RawAdcCounts { bits_per_sample: 24 }
+        SampleRepresentation::RawAdcCounts {
+            bits_per_sample: 24
+        }
     );
-    assert_eq!(src32.meta.sample_repr, SampleRepresentation::NormalizedFullScale);
+    assert_eq!(
+        src32.meta.sample_repr,
+        SampleRepresentation::NormalizedFullScale
+    );
 
     let ch0_24 = src24.read_channel_page(0, 0, n).unwrap();
     let ch1_24 = src24.read_channel_page(1, 0, n).unwrap();
@@ -252,9 +265,12 @@ fn torture_5_stereo_24bit_pcm_and_float32_iso18405_exact_parity() {
         adc_v_peak: 2.5,
     });
     let cfg = SpectrogramConfig::default();
-    let m0_24 = compute_selection_metrics(&ch0_24, sr as f64, &cfg, &cal, src24.meta.sample_repr).unwrap();
-    let m1_24 = compute_selection_metrics(&ch1_24, sr as f64, &cfg, &cal, src24.meta.sample_repr).unwrap();
-    let m0_32 = compute_selection_metrics(&ch0_32, sr as f64, &cfg, &cal, src32.meta.sample_repr).unwrap();
+    let m0_24 =
+        compute_selection_metrics(&ch0_24, sr as f64, &cfg, &cal, src24.meta.sample_repr).unwrap();
+    let m1_24 =
+        compute_selection_metrics(&ch1_24, sr as f64, &cfg, &cal, src24.meta.sample_repr).unwrap();
+    let m0_32 =
+        compute_selection_metrics(&ch0_32, sr as f64, &cfg, &cal, src32.meta.sample_repr).unwrap();
 
     assert!((m0_24.spl_rms_db - m0_32.spl_rms_db).abs() < 1e-4);
     assert!((m0_24.peak_freq_hz - 500.0).abs() < 20.0);
@@ -355,7 +371,8 @@ fn torture_6_full_10_crate_end_to_end_scientific_and_ai_pipeline() {
         .iter()
         .chain(high_hits.iter())
         .map(|ev| {
-            let mut r = SelectionRecord::from_detection("E2E_SITE", wav_path.display().to_string(), 1, ev);
+            let mut r =
+                SelectionRecord::from_detection("E2E_SITE", wav_path.display().to_string(), 1, ev);
             r.review_status = ReviewStatus::Confirmed;
             r
         })
@@ -419,11 +436,12 @@ fn torture_6_full_10_crate_end_to_end_scientific_and_ai_pipeline() {
     let probs = sess.run_f32(&[1, x[0].len()], &x[0]).unwrap();
     assert!(probs[y[0]] > 0.8);
 
-    for p in [wav_path, db_path, raven_path, xlsx_path, pdf_path, onnx_path] {
+    for p in [
+        wav_path, db_path, raven_path, xlsx_path, pdf_path, onnx_path,
+    ] {
         let _ = std::fs::remove_file(p);
     }
 }
-
 
 #[test]
 fn regression_from_bytes_matches_disk_reader_and_emits_lossy_warning() {
@@ -449,7 +467,11 @@ fn regression_from_bytes_matches_disk_reader_and_emits_lossy_warning() {
         .zip(b.iter())
         .map(|(x, y)| (x - y).abs())
         .fold(0.0f64, f64::max);
-    assert!(max_diff < 1e-6, "from_bytes PCM differed from disk reader by {}", max_diff);
+    assert!(
+        max_diff < 1e-6,
+        "from_bytes PCM differed from disk reader by {}",
+        max_diff
+    );
     let _ = std::fs::remove_file(&path);
 }
 
@@ -490,7 +512,11 @@ fn gold_standard_provenance_registry_is_complete_and_valid() {
         prov.references.len()
     );
 
-    let categories: HashSet<&str> = prov.references.iter().map(|r| r.category.as_str()).collect();
+    let categories: HashSet<&str> = prov
+        .references
+        .iter()
+        .map(|r| r.category.as_str())
+        .collect();
     for expected in [
         "Soniclet",
         "Standards",
@@ -529,7 +555,11 @@ fn gold_standard_provenance_registry_is_complete_and_valid() {
         "## Datasets",
         "## Software & Crates",
     ] {
-        assert!(md.contains(heading), "Missing Markdown section '{}'", heading);
+        assert!(
+            md.contains(heading),
+            "Missing Markdown section '{}'",
+            heading
+        );
     }
 }
 
@@ -542,7 +572,10 @@ fn gold_standard_live_self_test_all_10_checks_pass_and_certificate_pdf_valid() {
     assert_eq!(cert.zenodo_doi, "10.5281/zenodo.25562296");
     assert_eq!(cert.total_count, 14);
     assert_eq!(cert.passed_count, 14);
-    assert!(cert.all_passed, "All 14 live Gold-Standard checks must pass");
+    assert!(
+        cert.all_passed,
+        "All 14 live Gold-Standard checks must pass"
+    );
     for c in &cert.checks {
         assert!(
             c.passed,
@@ -712,9 +745,7 @@ fn regression_minibatch_agile_cnn_and_heldout_similarity_parity() {
     export_spec_cnn_to_onnx(&cnn_out.model, &cnn_onnx).unwrap();
     let cnn_sess = OnnxSession::load(&cnn_onnx, Some(&[1, 1, 16, 16])).unwrap();
     let cnn_native = cnn_out.model.predict_probs(&val_patches[0]);
-    let cnn_tract = cnn_sess
-        .run_f32(&[1, 1, 16, 16], &val_patches[0])
-        .unwrap();
+    let cnn_tract = cnn_sess.run_f32(&[1, 1, 16, 16], &val_patches[0]).unwrap();
     for (a, b) in cnn_native.iter().zip(cnn_tract.iter()) {
         assert!((a - b).abs() < 1e-4, "CNN ONNX diff: {} vs {}", a, b);
     }
@@ -738,7 +769,11 @@ fn regression_minibatch_agile_cnn_and_heldout_similarity_parity() {
     let top1_acc = top1_ok as f64 / val_embs.len() as f64;
     let mean_cos = cos_sum / val_embs.len() as f64;
     assert!(top1_acc >= 0.95, "Held-out Top-1 acc too low: {}", top1_acc);
-    assert!(mean_cos < 1.0, "Mean held-out cos must be < 1.0: {}", mean_cos);
+    assert!(
+        mean_cos < 1.0,
+        "Mean held-out cos must be < 1.0: {}",
+        mean_cos
+    );
 
     let _ = std::fs::remove_file(&agile_onnx);
     let _ = std::fs::remove_file(&cnn_onnx);
@@ -797,7 +832,11 @@ fn regression_reproducibility_pack_zip_valid_headers_and_all_seven_files() {
         "REFERENCES.bib",
         "README_REPRODUCIBILITY.txt",
     ] {
-        assert!(text.contains(fname), "ZIP missing required file '{}'", fname);
+        assert!(
+            text.contains(fname),
+            "ZIP missing required file '{}'",
+            fname
+        );
     }
 
     let zip_path = std::env::temp_dir().join("soniclet_test_repro_pack.zip");
@@ -808,7 +847,7 @@ fn regression_reproducibility_pack_zip_valid_headers_and_all_seven_files() {
 
 #[test]
 fn regression_soundtrap_12digit_filename_utc_parsing() {
-    let path = std::env::temp_dir().join("9775.260410180001.wav");
+    let path = std::env::temp_dir().join("1234.260410180001.wav");
     let sr = 48_000u32;
     let samples: Vec<i16> = (0..4_800).map(|i| (i % 128) as i16).collect();
     write_xwav_i16(&path, sr, 1, &samples, None).unwrap();
@@ -944,14 +983,21 @@ fn regression_cavitation_lf_anchor_preserves_nbhf_and_reef_ecology() {
     }
 
     let res = detect_and_mask_impulses(&sig, fs, &VetoConfig::default());
-    assert!(res.impulses_blanked >= 14, "blanked={}", res.impulses_blanked);
+    assert!(
+        res.impulses_blanked >= 14,
+        "blanked={}",
+        res.impulses_blanked
+    );
     assert!(res.precursor_doublets_detected >= 12);
     assert!(res.excess_kurtosis_2_20khz > 5.0);
 
     let preserved = nbhf_centers
         .iter()
         .filter(|&&c| {
-            let p0 = sig[c - 40..=c + 40].iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+            let p0 = sig[c - 40..=c + 40]
+                .iter()
+                .map(|v| v.abs())
+                .fold(0.0_f64, f64::max);
             let p1 = res.cleaned_samples[c - 40..=c + 40]
                 .iter()
                 .map(|v| v.abs())
@@ -1021,7 +1067,9 @@ fn milestone3_four_way_surface_parity_cli_matches_core_engine() {
     // 2. Run direct Rust core on the exact same quantized WAV samples
     let log = DiagnosticLog::new();
     let src = UniversalAudioSource::open(&wav_path, &log).unwrap();
-    let samples = src.read_channel_page(0, 0, src.meta.total_frames as usize).unwrap();
+    let samples = src
+        .read_channel_page(0, 0, src.meta.total_frames as usize)
+        .unwrap();
     let spec = compute_spectrogram(
         &samples,
         src.meta.sample_rate as f64,
@@ -1063,8 +1111,16 @@ fn milestone3_four_way_surface_parity_cli_matches_core_engine() {
             .as_f64()
             .or_else(|| cd["end_time_sec"].as_f64())
             .unwrap();
-        assert!((cs - rd.start_sec).abs() <= 0.15, "CLI vs Core start mismatch: {cs} vs {}", rd.start_sec);
-        assert!((ce - rd.end_sec).abs() <= 0.15, "CLI vs Core end mismatch: {ce} vs {}", rd.end_sec);
+        assert!(
+            (cs - rd.start_sec).abs() <= 0.15,
+            "CLI vs Core start mismatch: {cs} vs {}",
+            rd.start_sec
+        );
+        assert!(
+            (ce - rd.end_sec).abs() <= 0.15,
+            "CLI vs Core end mismatch: {ce} vs {}",
+            rd.end_sec
+        );
     }
 
     let _ = std::fs::remove_file(&wav_path);
@@ -1072,7 +1128,9 @@ fn milestone3_four_way_surface_parity_cli_matches_core_engine() {
 
 #[test]
 fn milestone3_export_reimport_roundtrip_all_five_formats() {
-    use soniclet_io::pgdf::{parse_pgdf_bytes, write_pgdf_click_fixture, write_pgdf_whistle_fixture};
+    use soniclet_io::pgdf::{
+        parse_pgdf_bytes, write_pgdf_click_fixture, write_pgdf_whistle_fixture,
+    };
     use soniclet_store::{
         encode_tpws_mat_bytes, export_tethys_xml_chunked, load_workspace, lookup_itis_tsn,
         save_workspace, SonicletWorkspace, TpwsPayload, DEFAULT_TETHYS_CHUNK_LIMIT,
@@ -1184,7 +1242,11 @@ fn milestone3_export_reimport_roundtrip_all_five_formats() {
         DEFAULT_TETHYS_CHUNK_LIMIT,
     )
     .unwrap();
-    assert_eq!(parts.len(), 2, "105,000 detections must split into 2 Tethys XML parts");
+    assert_eq!(
+        parts.len(),
+        2,
+        "105,000 detections must split into 2 Tethys XML parts"
+    );
     for p in &parts {
         let xml = std::fs::read_to_string(p).unwrap();
         assert!(xml.contains("<ty:Detections"));

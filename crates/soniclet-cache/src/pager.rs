@@ -1,11 +1,11 @@
 use crate::lru::{ByteBoundedLru, CacheStats};
-use soniclet_core::{SonicError, SonicResult, CalibrationMode};
+use serde::{Deserialize, Serialize};
+use soniclet_core::{CalibrationMode, SonicError, SonicResult};
 use soniclet_dsp::{
     compute_spectrogram, design_butterworth_sos, design_fir_windowed_sinc,
     filtfilt_fir_paged_with_halo, sosfiltfilt, FilterBand, SpectrogramConfig, SpectrogramResult,
 };
 use soniclet_io::UniversalAudioSource;
-use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 /// Non-destructive real-time display/playback filter applied cleanly in Paged Mode.
@@ -74,7 +74,7 @@ impl PagedAudioEngine {
         self.audio_pages.set_max_bytes(cfg.audio_cache_bytes());
         self.spec_tiles.set_max_bytes(cfg.spec_cache_bytes());
     }
-    
+
     /// Read raw samples for `[start_frame .. start_frame + frame_count)` through the bounded page cache.
     pub fn read_cached_window(
         &self,
@@ -434,8 +434,14 @@ mod tests {
             .unwrap();
 
         let (a_before, s_before) = pager.stats();
-        assert!(a_before.bytes_used > 0, "expected audio cache to be populated");
-        assert!(s_before.bytes_used > 0, "expected spec cache to be populated");
+        assert!(
+            a_before.bytes_used > 0,
+            "expected audio cache to be populated"
+        );
+        assert!(
+            s_before.bytes_used > 0,
+            "expected spec cache to be populated"
+        );
 
         let (freed_audio, freed_spec) = pager.clear_all_caches();
         assert_eq!(freed_audio, a_before.bytes_used);

@@ -3,6 +3,7 @@
 //! recordings in `validation_data/` and emits `validation_data/soniclet_validation_results.json`
 //! for independent cross-validation against SciPy, Triton MATLAB equations, scikit-maad & onnxruntime.
 
+use serde_json::{json, Value};
 use soniclet_ai::{
     export_agile_mlp_to_onnx, export_pytorch_training_bundle, export_spec_cnn_to_onnx,
     extract_builtin_acoustic_embedding, extract_mel_patch_2d, run_live_gold_standard_self_test,
@@ -31,16 +32,13 @@ use soniclet_dsp::{
 };
 use soniclet_io::ltsa::Ltsa64Header;
 use soniclet_io::xwav::{write_xwav_i16, HarpHeader, HarpRawFileEntry};
-use soniclet_io::{
-    Ltsa64File, LtsaDirectoryEntry, LtsaFile, LtsaHeader, UniversalAudioSource,
-};
+use soniclet_io::{Ltsa64File, LtsaDirectoryEntry, LtsaFile, LtsaHeader, UniversalAudioSource};
 use soniclet_store::{
     export_audacity_labels, export_csv, export_excel_xlsx, export_json, export_pdf_report,
     export_raven_tsv, export_reproducibility_pack_zip, export_spectrogram_png, export_tethys_xml,
     import_raven_tsv, AnalysisReportBundle, ImageSetColormap, ProjectDatabase, ReproPackInput,
     SelectionRecord,
 };
-use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -170,8 +168,7 @@ fn main() {
         tf: tf_646.clone(),
         medium: AcousticMedium::Water,
     };
-    let welch_tf =
-        compute_welch_psd(&samples13, sr13, &spec_cfg_triton, &cal_tf, repr13).unwrap();
+    let welch_tf = compute_welch_psd(&samples13, sr13, &spec_cfg_triton, &cal_tf, repr13).unwrap();
     let welch_hann = compute_welch_psd(
         &samples13,
         sr13,
@@ -219,18 +216,16 @@ fn main() {
 
     // Zero-phase filters (FIR filtfilt + Butterworth sosfiltfilt) on real audio
     let fir_coeffs = design_fir_windowed_sinc(
-        FilterBand::Bandpass { low_hz: 80.0, high_hz: 400.0 },
+        FilterBand::Bandpass {
+            low_hz: 80.0,
+            high_hz: 400.0,
+        },
         sr13,
         65,
     )
     .unwrap();
     let fir_out = filtfilt_fir(&fir_coeffs, &samples13[..4096]);
-    let sos = design_butterworth_sos(
-        FilterBand::Lowpass { cutoff_hz: 400.0 },
-        sr13,
-        4,
-    )
-    .unwrap();
+    let sos = design_butterworth_sos(FilterBand::Lowpass { cutoff_hz: 400.0 }, sr13, 4).unwrap();
     let sos_out = sosfiltfilt(&sos, &samples13[..4096]);
     let (decimated, _dec_sr) = decimate_signal(&samples13[..8192], sr13, 2).unwrap();
 
@@ -448,8 +443,12 @@ fn main() {
     let t0 = Instant::now();
     let mut classified_basic =
         classify_clicks_pamguard(&samps_bn, sr_bn, &clicks_bn, PamGuardClickPreset::Delphinid);
-    let classified_beaked =
-        classify_clicks_pamguard(&samps_bn, sr_bn, &clicks_bn, PamGuardClickPreset::BeakedWhaleSweep);
+    let classified_beaked = classify_clicks_pamguard(
+        &samps_bn,
+        sr_bn,
+        &clicks_bn,
+        PamGuardClickPreset::BeakedWhaleSweep,
+    );
     let trains_bn = identify_click_trains(&mut classified_basic, 500.0, 0.4, 5);
     let clusters_bn = chinese_whispers_cluster_clicks(&mut classified_basic, 0.75, 10);
     let pg_click_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -565,14 +564,47 @@ fn main() {
     //    and Strictly Held-Out Similarity Search (Index = train_embs ONLY, Query = unseen val_embs)
     // =========================================================================
     let class_sources = [
-        ("Bottlenose_Dolphin", "dclde2011/bottlenose_palmyra_192k.wav", 2_400_000usize, 1024usize),
-        ("MelonHeaded_Whale", "dclde2011/melonheaded_palmyra_192k.wav", 2_400_000usize, 1024usize),
-        ("Spinner_Dolphin", "dclde2011/spinner_palmyra_192k.wav", 2_400_000usize, 1024usize),
-        ("RightWhale_SBNMS", "dclde2013/NOPP6_EST_20090328_000000_CH10.wav", 480_000usize, 256usize),
-        ("BirdNET_Soundscape", "terrestrial/birdnet_soundscape.wav", 2_880_000usize, 1024usize),
-        ("ColdForest_Daylight", "terrestrial/cold_forest_daylight.wav", 2_646_000usize, 1024usize),
+        (
+            "Bottlenose_Dolphin",
+            "dclde2011/bottlenose_palmyra_192k.wav",
+            2_400_000usize,
+            1024usize,
+        ),
+        (
+            "MelonHeaded_Whale",
+            "dclde2011/melonheaded_palmyra_192k.wav",
+            2_400_000usize,
+            1024usize,
+        ),
+        (
+            "Spinner_Dolphin",
+            "dclde2011/spinner_palmyra_192k.wav",
+            2_400_000usize,
+            1024usize,
+        ),
+        (
+            "RightWhale_SBNMS",
+            "dclde2013/NOPP6_EST_20090328_000000_CH10.wav",
+            480_000usize,
+            256usize,
+        ),
+        (
+            "BirdNET_Soundscape",
+            "terrestrial/birdnet_soundscape.wav",
+            2_880_000usize,
+            1024usize,
+        ),
+        (
+            "ColdForest_Daylight",
+            "terrestrial/cold_forest_daylight.wav",
+            2_646_000usize,
+            1024usize,
+        ),
     ];
-    let labels: Vec<String> = class_sources.iter().map(|(l, _, _, _)| (*l).to_string()).collect();
+    let labels: Vec<String> = class_sources
+        .iter()
+        .map(|(l, _, _, _)| (*l).to_string())
+        .collect();
 
     let mut train_embs = Vec::new();
     let mut train_y = Vec::new();
@@ -627,8 +659,8 @@ fn main() {
         }
 
         // Last 30%: Strictly unseen Validation windows (NEVER added to sim_index!)
-        let val_stride = (val_region.len().saturating_sub(win_len))
-            / n_val_per_class.saturating_sub(1).max(1);
+        let val_stride =
+            (val_region.len().saturating_sub(win_len)) / n_val_per_class.saturating_sub(1).max(1);
         for w in 0..n_val_per_class {
             let start = w * val_stride;
             let end = (start + win_len).min(val_region.len());
@@ -780,9 +812,19 @@ fn main() {
     let pytorch_dir = exports_dir.join("pytorch_recipe");
     export_pytorch_training_bundle(&pytorch_dir, &records, &labels, 16_000).unwrap();
 
-    let agile_macro_auc = agile_out.val_report.per_class.iter().map(|c| c.roc_auc).sum::<f32>()
+    let agile_macro_auc = agile_out
+        .val_report
+        .per_class
+        .iter()
+        .map(|c| c.roc_auc)
+        .sum::<f32>()
         / agile_out.val_report.per_class.len().max(1) as f32;
-    let cnn_macro_auc = cnn_out.val_report.per_class.iter().map(|c| c.roc_auc).sum::<f32>()
+    let cnn_macro_auc = cnn_out
+        .val_report
+        .per_class
+        .iter()
+        .map(|c| c.roc_auc)
+        .sum::<f32>()
         / cnn_out.val_report.per_class.len().max(1) as f32;
 
     report.insert(

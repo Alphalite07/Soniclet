@@ -229,10 +229,7 @@ pub fn estimate_sperm_whale_ipi(clicks: &[Vec<f64>], sr: f64) -> Option<SpermIpi
         score[rel] = base_val * (0.25 + 0.75 * cons) + 0.20 * harm_2q * cons;
     }
 
-    let (rel_best, _) = score
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))?;
+    let (rel_best, _) = score.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?;
     let best_q = q_min + rel_best;
     let peak_val = avg_cep[best_q];
     let consistency_score = consistency[rel_best];
@@ -270,9 +267,8 @@ pub fn estimate_sperm_whale_ipi(clicks: &[Vec<f64>], sr: f64) -> Option<SpermIpi
         return None;
     }
 
-    let cepstrum_quefrency_ms: Vec<f64> = (q_min..=q_max)
-        .map(|q| (q as f64 / sr) * 1000.0)
-        .collect();
+    let cepstrum_quefrency_ms: Vec<f64> =
+        (q_min..=q_max).map(|q| (q as f64 / sr) * 1000.0).collect();
 
     Some(SpermIpiResult {
         ipi_ms,
@@ -416,7 +412,8 @@ mod tests {
                 for d in 0..80 {
                     if p_start + d < click_len {
                         let t = d as f64 / sr;
-                        w[p_start + d] += amp * (-t / 0.00022).exp() * (2.0 * PI * 7500.0 * t).sin();
+                        w[p_start + d] +=
+                            amp * (-t / 0.00022).exp() * (2.0 * PI * 7500.0 * t).sin();
                     }
                 }
             }

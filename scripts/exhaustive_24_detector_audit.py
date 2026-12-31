@@ -3,7 +3,7 @@
 Soniclet v1.0.0 — Exhaustive 24-Detector & Interactive Playwright UI Audit.
 
 Runs 4 mandatory CLI test suites across ALL 24 UI detectors:
-  - Test A: Full-file 345 MB / 30-min streaming coverage (recording/9775.260410180001.wav)
+  - Test A: Full-file 345 MB / 30-min streaming coverage (local 96 kHz coastal reef WAV in recording/)
   - Test B: Real + calibrated physical ground-truth positive target validation (24/24 > 0)
   - Test C: Negative-control specificity & zero-detection diagnostic_note check (24/24)
   - Test D: Bit-for-bit repeatability (count, scan bounds, exact timestamps) (24/24)
@@ -43,7 +43,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CLI_EXE = REPO_ROOT / "target" / "release" / (
     "soniclet-cli.exe" if os.name == "nt" else "soniclet-cli"
 )
-RECORDING_345MB = REPO_ROOT / "recording" / "9775.260410180001.wav"
+RECORDING_345MB = next(
+    iter(sorted((REPO_ROOT / "recording").glob("*.wav"))),
+    REPO_ROOT / "recording" / "local_reef_sample.wav",
+)
 UI_DIST = REPO_ROOT / "ui" / "dist"
 REPORT_OUT = REPO_ROOT / "validation_data" / "exhaustive_24_detector_audit.json"
 

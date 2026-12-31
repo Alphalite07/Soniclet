@@ -50,9 +50,13 @@ fn load_wav_window(rel_path: &str, max_sec: Option<f64>) -> (Vec<f64>, f64, Samp
 fn lcg_noise(n: usize, amp: f64, mut seed: u64) -> Vec<f64> {
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let u1 = ((seed >> 33) as f64 / (u32::MAX as f64)).clamp(1e-7, 1.0 - 1e-7);
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let u2 = (seed >> 33) as f64 / (u32::MAX as f64);
         let z = (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos();
         out.push(z * amp);
@@ -104,8 +108,14 @@ fn make_contour(f_start: f64, f_end: f64, dur: f64, n_pts: usize, label: &str) -
         let f = f_start + (f_end - f_start) * frac + 250.0 * (PI * frac).sin();
         points_time_freq.push((t, f));
     }
-    let min_freq_hz = points_time_freq.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
-    let max_freq_hz = points_time_freq.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+    let min_freq_hz = points_time_freq
+        .iter()
+        .map(|p| p.1)
+        .fold(f64::INFINITY, f64::min);
+    let max_freq_hz = points_time_freq
+        .iter()
+        .map(|p| p.1)
+        .fold(f64::NEG_INFINITY, f64::max);
     WhistleContour {
         points_time_freq,
         start_freq_hz: f_start,
@@ -135,10 +145,14 @@ fn main() {
 
     // 1. BLED + Energy VAD (Real DCLDE 2013 NARW + Real BirdNET Soundscape)
     {
-        let (narw, fs_narw, repr_narw) =
-            load_wav_window("validation_data/dclde2013/NOPP6_EST_20090328_000000_CH10.wav", Some(300.0));
-        let (bird, fs_bird, _) =
-            load_wav_window("validation_data/terrestrial/birdnet_soundscape.wav", Some(30.0));
+        let (narw, fs_narw, repr_narw) = load_wav_window(
+            "validation_data/dclde2013/NOPP6_EST_20090328_000000_CH10.wav",
+            Some(300.0),
+        );
+        let (bird, fs_bird, _) = load_wav_window(
+            "validation_data/terrestrial/birdnet_soundscape.wav",
+            Some(30.0),
+        );
         let t0 = Instant::now();
         let spec = compute_spectrogram(
             &narw,
@@ -188,7 +202,8 @@ fn main() {
 
     // 2. SPICE Click Detector (Real DCLDE 2011 Bottlenose Dolphin 192 kHz)
     {
-        let (dolph, fs, _) = load_wav_window("validation_data/dclde2011/bottlenose_Qx_Tt_SC03.wav", None);
+        let (dolph, fs, _) =
+            load_wav_window("validation_data/dclde2011/bottlenose_Qx_Tt_SC03.wav", None);
         let t0 = Instant::now();
         let clicks = run_spice_click_detector(
             &dolph,
@@ -223,7 +238,14 @@ fn main() {
         let fs = 288_000.0;
         let mut sig = lcg_noise((fs * 0.6) as usize, 0.005, 101);
         for i in 0..8 {
-            add_gabor_click(&mut sig, fs, 0.05 + i as f64 * 0.06, 130_000.0, 0.00005, 0.85);
+            add_gabor_click(
+                &mut sig,
+                fs,
+                0.05 + i as f64 * 0.06,
+                130_000.0,
+                0.00005,
+                0.85,
+            );
         }
         let t0 = Instant::now();
         let clicks = run_spice_click_detector(
@@ -237,7 +259,8 @@ fn main() {
             },
         )
         .unwrap();
-        let classified = classify_clicks_pamguard(&sig, fs, &clicks, PamGuardClickPreset::NbhfPorpoiseKogia);
+        let classified =
+            classify_clicks_pamguard(&sig, fs, &clicks, PamGuardClickPreset::NbhfPorpoiseKogia);
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let nbhf_hits = classified
             .iter()
@@ -246,7 +269,11 @@ fn main() {
         let mean_tc = if classified.is_empty() {
             0.0
         } else {
-            classified.iter().map(|c| c.test_control_ratio_db).sum::<f64>() / classified.len() as f64
+            classified
+                .iter()
+                .map(|c| c.test_control_ratio_db)
+                .sum::<f64>()
+                / classified.len() as f64
         };
         results.push(serde_json::json!({
             "id": "det-03-nbhf",
@@ -265,7 +292,15 @@ fn main() {
         let fs = 192_000.0;
         let mut sig = lcg_noise((fs * 0.6) as usize, 0.005, 202);
         for i in 0..6 {
-            add_fm_sweep_click(&mut sig, fs, 0.06 + i as f64 * 0.08, 30_000.0, 52_000.0, 0.00035, 0.85);
+            add_fm_sweep_click(
+                &mut sig,
+                fs,
+                0.06 + i as f64 * 0.08,
+                30_000.0,
+                52_000.0,
+                0.00035,
+                0.85,
+            );
         }
         let t0 = Instant::now();
         let clicks = run_spice_click_detector(
@@ -279,7 +314,8 @@ fn main() {
             },
         )
         .unwrap();
-        let classified = classify_clicks_pamguard(&sig, fs, &clicks, PamGuardClickPreset::BeakedWhaleSweep);
+        let classified =
+            classify_clicks_pamguard(&sig, fs, &clicks, PamGuardClickPreset::BeakedWhaleSweep);
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let sweep_hits = classified
             .iter()
@@ -288,7 +324,11 @@ fn main() {
         let mean_sweep = if classified.is_empty() {
             0.0
         } else {
-            classified.iter().map(|c| c.sweep_rate_khz_per_ms).sum::<f64>() / classified.len() as f64
+            classified
+                .iter()
+                .map(|c| c.sweep_rate_khz_per_ms)
+                .sum::<f64>()
+                / classified.len() as f64
         };
         results.push(serde_json::json!({
             "id": "det-04-beaked",
@@ -334,7 +374,14 @@ fn main() {
         let fs = 192_000.0;
         let mut sig = lcg_noise((fs * 0.8) as usize, 0.005, 404);
         for i in 0..12 {
-            add_gabor_click(&mut sig, fs, 0.10 + i as f64 * 0.040, 42_000.0, 0.00006, 0.9);
+            add_gabor_click(
+                &mut sig,
+                fs,
+                0.10 + i as f64 * 0.040,
+                42_000.0,
+                0.00006,
+                0.9,
+            );
         }
         let t0 = Instant::now();
         let clicks = run_spice_click_detector(
@@ -348,7 +395,8 @@ fn main() {
             },
         )
         .unwrap();
-        let mut classified = classify_clicks_pamguard(&sig, fs, &clicks, PamGuardClickPreset::Delphinid);
+        let mut classified =
+            classify_clicks_pamguard(&sig, fs, &clicks, PamGuardClickPreset::Delphinid);
         let n_trains = identify_click_trains(&mut classified, 150.0, 0.30, 3);
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let train_clicks: Vec<f64> = classified
@@ -381,8 +429,22 @@ fn main() {
         let fs = 288_000.0;
         let mut sig = lcg_noise((fs * 1.0) as usize, 0.004, 505);
         for i in 0..8 {
-            add_gabor_click(&mut sig, fs, 0.05 + i as f64 * 0.05, 35_000.0, 0.00007, 0.85);
-            add_gabor_click(&mut sig, fs, 0.50 + i as f64 * 0.05, 125_000.0, 0.00005, 0.85);
+            add_gabor_click(
+                &mut sig,
+                fs,
+                0.05 + i as f64 * 0.05,
+                35_000.0,
+                0.00007,
+                0.85,
+            );
+            add_gabor_click(
+                &mut sig,
+                fs,
+                0.50 + i as f64 * 0.05,
+                125_000.0,
+                0.00005,
+                0.85,
+            );
         }
         let t0 = Instant::now();
         let clicks = run_spice_click_detector(
@@ -396,7 +458,8 @@ fn main() {
             },
         )
         .unwrap();
-        let mut classified = classify_clicks_pamguard(&sig, fs, &clicks, PamGuardClickPreset::Delphinid);
+        let mut classified =
+            classify_clicks_pamguard(&sig, fs, &clicks, PamGuardClickPreset::Delphinid);
         let n_clusters = chinese_whispers_cluster_clicks(&mut classified, 0.75, 12);
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let low_cids: Vec<usize> = classified
@@ -426,7 +489,8 @@ fn main() {
 
     // 8. PAMGuard Whistle & Moan Contour Tracker (Real DCLDE 2011 Spinner Dolphin 192 kHz)
     {
-        let (spin, fs, repr) = load_wav_window("validation_data/dclde2011/spinner_palmyra_1.wav", Some(4.0));
+        let (spin, fs, repr) =
+            load_wav_window("validation_data/dclde2011/spinner_palmyra_1.wav", Some(4.0));
         let t0 = Instant::now();
         let spec = compute_spectrogram(
             &spin,
@@ -452,7 +516,11 @@ fn main() {
             },
         );
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let max_pts = contours.iter().map(|c| c.points_time_freq.len()).max().unwrap_or(0);
+        let max_pts = contours
+            .iter()
+            .map(|c| c.points_time_freq.len())
+            .max()
+            .unwrap_or(0);
         results.push(serde_json::json!({
             "id": "det-08-whistle-moan",
             "index": 8,
@@ -495,7 +563,12 @@ fn main() {
         let all_50_finite = train_feats
             .iter()
             .all(|f| f.values.len() == 50 && f.values.iter().all(|v| v.is_finite()));
-        let rf = train_rocca_rf(&train_feats, &train_labels, class_names, &RoccaRfConfig::default());
+        let rf = train_rocca_rf(
+            &train_feats,
+            &train_labels,
+            class_names,
+            &RoccaRfConfig::default(),
+        );
         let test_tt = vec![
             make_contour(7000.0, 15000.0, 0.80, 24, "test"),
             make_contour(6200.0, 13800.0, 0.72, 24, "test"),
@@ -526,8 +599,10 @@ fn main() {
 
     // 10. PAMGuard GPL Whale Detector (Real DCLDE 2013 NARW 2 kHz)
     {
-        let (narw, fs_narw, repr_narw) =
-            load_wav_window("validation_data/dclde2013/NOPP6_EST_20090328_000000_CH10.wav", Some(300.0));
+        let (narw, fs_narw, repr_narw) = load_wav_window(
+            "validation_data/dclde2013/NOPP6_EST_20090328_000000_CH10.wav",
+            Some(300.0),
+        );
         let t0 = Instant::now();
         let spec = compute_spectrogram(
             &narw,
@@ -666,7 +741,8 @@ fn main() {
         // Simple low-pass moving average to concentrate vessel energy in 40-250 Hz
         let i0 = (60.0 * fs) as usize;
         for i in 4..ship_noise.len() {
-            let v = 0.25 * (ship_noise[i] + ship_noise[i - 1] + ship_noise[i - 2] + ship_noise[i - 3]);
+            let v =
+                0.25 * (ship_noise[i] + ship_noise[i - 1] + ship_noise[i - 2] + ship_noise[i - 3]);
             sig[i0 + i] += v;
         }
         let t0 = Instant::now();
@@ -815,8 +891,22 @@ fn main() {
             let mut sn = lcg_noise(1024, 0.005, 1111 + k);
             // p0 at 2.0 ms, p1 at 6.5 ms (+4.5 ms), p2 at 11.0 ms (+9.0 ms)
             add_gabor_click(&mut sn, fs, 0.0020, 4500.0, 0.00025, 1.00);
-            add_gabor_click(&mut sn, fs, 0.0020 + true_ipi_ms / 1000.0, 4500.0, 0.00025, 0.65);
-            add_gabor_click(&mut sn, fs, 0.0020 + 2.0 * true_ipi_ms / 1000.0, 4500.0, 0.00025, 0.35);
+            add_gabor_click(
+                &mut sn,
+                fs,
+                0.0020 + true_ipi_ms / 1000.0,
+                4500.0,
+                0.00025,
+                0.65,
+            );
+            add_gabor_click(
+                &mut sn,
+                fs,
+                0.0020 + 2.0 * true_ipi_ms / 1000.0,
+                4500.0,
+                0.00025,
+                0.35,
+            );
             snippets.push(sn);
         }
         let t0 = Instant::now();
@@ -842,8 +932,10 @@ fn main() {
 
     // 17. PAMGuard Right Whale Upsweep Edge Detector (Real DCLDE 2013 NARW 2 kHz)
     {
-        let (narw, fs_narw, _) =
-            load_wav_window("validation_data/dclde2013/NOPP6_EST_20090328_000000_CH10.wav", Some(300.0));
+        let (narw, fs_narw, _) = load_wav_window(
+            "validation_data/dclde2013/NOPP6_EST_20090328_000000_CH10.wav",
+            Some(300.0),
+        );
         let t0 = Instant::now();
         let evs = run_right_whale_upsweep_detector(&narw, fs_narw, 0.45);
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -862,7 +954,8 @@ fn main() {
         let (reef, fs_reef, _) = load_wav_window("validation_data/qa_soundtrap_96k_10s.wav", None);
         let t0 = Instant::now();
         let veto = detect_and_mask_impulses(&reef, fs_reef, &VetoConfig::default());
-        let eco = compute_reef_snap_ecology(&reef, fs_reef, Some(18.0), 2.0, &VetoConfig::default());
+        let eco =
+            compute_reef_snap_ecology(&reef, fs_reef, Some(18.0), 2.0, &VetoConfig::default());
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         results.push(serde_json::json!({
             "id": "det-18-shrimp-veto-reef",

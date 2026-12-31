@@ -6,9 +6,7 @@
 
 use crate::spice::{compute_au_click_metrics, AuClickMetrics};
 use serde::{Deserialize, Serialize};
-use soniclet_core::{
-    detect_clipping, CalibrationMode, ClippingReport, SampleRepresentation,
-};
+use soniclet_core::{detect_clipping, CalibrationMode, ClippingReport, SampleRepresentation};
 use soniclet_dsp::{
     compute_spwvd, compute_welch_psd, design_butterworth_sos, sosfiltfilt, FilterBand,
     SpectrogramConfig, SpwvdConfig, WindowKind,
@@ -459,7 +457,8 @@ pub fn compute_detector_sanity_report(
     let peak_rate_per_sec = (peak_bin / bin_dur).max(detections_per_sec);
 
     let nominal_ceiling_hz = if is_click_detector { 200.0 } else { 10.0 };
-    let lockout_saturation_pct = ((detections_per_sec / nominal_ceiling_hz) * 100.0).clamp(0.0, 100.0);
+    let lockout_saturation_pct =
+        ((detections_per_sec / nominal_ceiling_hz) * 100.0).clamp(0.0, 100.0);
 
     let clipping_pct = clipping_report
         .map(|c| (c.clipped_fraction * 100.0).clamp(0.0, 100.0))
@@ -840,10 +839,19 @@ pub fn compute_detection_microscope(
         },
         PhysicsMetricEntry {
             name: "ADC Clipping Check".into(),
-            value: format!("{} samples ({:.2}%)", clip.clipped_samples, clip.clipped_fraction * 100.0),
+            value: format!(
+                "{} samples ({:.2}%)",
+                clip.clipped_samples,
+                clip.clipped_fraction * 100.0
+            ),
             unit: String::new(),
             threshold: "0 clipped".into(),
-            status: if clip.clipped_samples == 0 { "pass" } else { "fail" }.into(),
+            status: if clip.clipped_samples == 0 {
+                "pass"
+            } else {
+                "fail"
+            }
+            .into(),
         },
         PhysicsMetricEntry {
             name: "Shrimp Precursor Doublet".into(),
@@ -853,7 +861,12 @@ pub fn compute_detection_microscope(
             },
             unit: String::new(),
             threshold: "150-400 us lead".into(),
-            status: if precursor_ms.is_some() { "warn" } else { "pass" }.into(),
+            status: if precursor_ms.is_some() {
+                "warn"
+            } else {
+                "pass"
+            }
+            .into(),
         },
     ];
 

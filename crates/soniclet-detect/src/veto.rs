@@ -142,19 +142,15 @@ fn bandpass_biquad(samples: &[f64], sample_rate: f64, low_hz: f64, high_hz: f64)
             return sosfiltfilt(&sos, &detrended);
         }
     } else if use_hp {
-        if let Ok(sos) = design_butterworth_sos(
-            FilterBand::Highpass { cutoff_hz: low_hz },
-            sample_rate,
-            4,
-        ) {
+        if let Ok(sos) =
+            design_butterworth_sos(FilterBand::Highpass { cutoff_hz: low_hz }, sample_rate, 4)
+        {
             return sosfiltfilt(&sos, &detrended);
         }
     } else if use_lp {
-        if let Ok(sos) = design_butterworth_sos(
-            FilterBand::Lowpass { cutoff_hz: lp_cut },
-            sample_rate,
-            4,
-        ) {
+        if let Ok(sos) =
+            design_butterworth_sos(FilterBand::Lowpass { cutoff_hz: lp_cut }, sample_rate, 4)
+        {
             return sosfiltfilt(&sos, &detrended);
         }
     }
@@ -171,11 +167,7 @@ fn highpass_biquad(samples: &[f64], sample_rate: f64, cutoff_hz: f64) -> Vec<f64
     if cutoff_hz >= 0.45 * sample_rate {
         return detrended;
     }
-    if let Ok(sos) = design_butterworth_sos(
-        FilterBand::Highpass { cutoff_hz },
-        sample_rate,
-        4,
-    ) {
+    if let Ok(sos) = design_butterworth_sos(FilterBand::Highpass { cutoff_hz }, sample_rate, 4) {
         return sosfiltfilt(&sos, &detrended);
     }
     detrended
@@ -212,11 +204,7 @@ fn excess_kurtosis(x: &[f64]) -> f64 {
 /// crest/kurtosis/MAD energy spikes, `2–10 kHz` cavitation LF anchor (preserving NBHF odontocete
 /// clicks), and `150–400 µs` claw-closure precursor doublet detection, smoothly blanking confirmed
 /// snaps with raised-cosine tapers.
-pub fn detect_and_mask_impulses(
-    samples: &[f64],
-    sample_rate: f64,
-    cfg: &VetoConfig,
-) -> VetoResult {
+pub fn detect_and_mask_impulses(samples: &[f64], sample_rate: f64, cfg: &VetoConfig) -> VetoResult {
     let clean_in: Vec<f64> = samples
         .iter()
         .map(|&v| if v.is_finite() { v } else { 0.0 })
@@ -330,7 +318,8 @@ pub fn detect_and_mask_impulses(
     let med = sorted_hf[sorted_hf.len() / 2];
     let sigma_lo = ((q25 - q05) / 0.9704).max(1e-12);
     let center_lo = q25 + 0.6745 * sigma_lo;
-    let hf_thresh = (center_lo + (cfg.mad_multiplier * 0.65).max(1.0) * sigma_lo).max(center_lo * 1.50);
+    let hf_thresh =
+        (center_lo + (cfg.mad_multiplier * 0.65).max(1.0) * sigma_lo).max(center_lo * 1.50);
 
     let mut sorted_rms = block_rms.clone();
     sorted_rms.sort_by(|a, b| a.total_cmp(b));
@@ -343,8 +332,7 @@ pub fn detect_and_mask_impulses(
         for b in 0..n_blocks {
             let s0 = b * win;
             let s1 = (s0 + win).min(n);
-            let ms = hp_2k[s0..s1].iter().map(|v| v * v).sum::<f64>()
-                / (s1 - s0).max(1) as f64;
+            let ms = hp_2k[s0..s1].iter().map(|v| v * v).sum::<f64>() / (s1 - s0).max(1) as f64;
             hf_blk_rms.push(ms.sqrt().max(1e-12));
         }
         hf_blk_rms.sort_by(|a, b| a.total_cmp(b));
@@ -373,10 +361,10 @@ pub fn detect_and_mask_impulses(
             if !flagged[b] && flagged[b - 1] && flagged[b + 1] {
                 let s0 = b * win;
                 let s1 = (s0 + win).min(n);
-                let lf_ms = lf_band[s0..s1].iter().map(|v| v * v).sum::<f64>()
-                    / (s1 - s0).max(1) as f64;
-                let hf_ms = hp_2k[s0..s1].iter().map(|v| v * v).sum::<f64>()
-                    / (s1 - s0).max(1) as f64;
+                let lf_ms =
+                    lf_band[s0..s1].iter().map(|v| v * v).sum::<f64>() / (s1 - s0).max(1) as f64;
+                let hf_ms =
+                    hp_2k[s0..s1].iter().map(|v| v * v).sum::<f64>() / (s1 - s0).max(1) as f64;
                 let lf_ratio = lf_ms.sqrt() / hf_ms.sqrt().max(1e-18);
                 if lf_ratio >= cfg.lf_anchor_min_ratio * 0.5 {
                     to_bridge.push(b);
@@ -429,33 +417,34 @@ pub fn detect_and_mask_impulses(
             }
 
             // Check for 150–400 µs claw-closure precursor doublet before the main collapse peak
-            let has_precursor = if cfg.check_precursor_doublet && !hp_2k.is_empty() && pre_max_off > pre_min_off {
-                if peak_idx >= pre_max_off && main_peak > 1e-12 {
-                    let p0 = peak_idx - pre_max_off;
-                    let p1 = peak_idx - pre_min_off;
-                    let pre_peak = hp_2k[p0..p1]
-                        .iter()
-                        .map(|v| v.abs())
-                        .fold(0.0_f64, f64::max);
-                    // Estimate quiet local baseline prior to precursor window
-                    let baseline_rms = if peak_idx >= base_off_hi {
-                        let q0 = peak_idx - base_off_hi;
-                        let q1 = peak_idx - base_off_lo;
-                        let ms = hp_2k[q0..q1].iter().map(|v| v * v).sum::<f64>()
-                            / (q1 - q0).max(1) as f64;
-                        ms.sqrt().max(1e-12)
+            let has_precursor =
+                if cfg.check_precursor_doublet && !hp_2k.is_empty() && pre_max_off > pre_min_off {
+                    if peak_idx >= pre_max_off && main_peak > 1e-12 {
+                        let p0 = peak_idx - pre_max_off;
+                        let p1 = peak_idx - pre_min_off;
+                        let pre_peak = hp_2k[p0..p1]
+                            .iter()
+                            .map(|v| v.abs())
+                            .fold(0.0_f64, f64::max);
+                        // Estimate quiet local baseline prior to precursor window
+                        let baseline_rms = if peak_idx >= base_off_hi {
+                            let q0 = peak_idx - base_off_hi;
+                            let q1 = peak_idx - base_off_lo;
+                            let ms = hp_2k[q0..q1].iter().map(|v| v * v).sum::<f64>()
+                                / (q1 - q0).max(1) as f64;
+                            ms.sqrt().max(1e-12)
+                        } else {
+                            (med * 0.5).max(1e-12)
+                        };
+                        pre_peak >= 0.08 * main_peak
+                            && pre_peak <= 0.75 * main_peak
+                            && pre_peak > 3.0 * baseline_rms
                     } else {
-                        (med * 0.5).max(1e-12)
-                    };
-                    pre_peak >= 0.08 * main_peak
-                        && pre_peak <= 0.75 * main_peak
-                        && pre_peak > 3.0 * baseline_rms
+                        false
+                    }
                 } else {
                     false
-                }
-            } else {
-                false
-            };
+                };
 
             // Verify 2–10 kHz low-frequency cavitation anchor on the ±100 µs peak core
             // (clamped to [0..n] so boundary peaks still capture a clean 2–10 kHz cycle without
@@ -464,10 +453,10 @@ pub fn detect_and_mask_impulses(
                 let core_half = ((100e-6) * sample_rate).round().max(4.0) as usize;
                 let c0 = peak_idx.saturating_sub(core_half);
                 let c1 = (peak_idx + core_half + 1).min(n).max(c0 + 1);
-                let lf_ms = lf_band[c0..c1].iter().map(|v| v * v).sum::<f64>()
-                    / (c1 - c0).max(1) as f64;
-                let hf_ms = hp_2k[c0..c1].iter().map(|v| v * v).sum::<f64>()
-                    / (c1 - c0).max(1) as f64;
+                let lf_ms =
+                    lf_band[c0..c1].iter().map(|v| v * v).sum::<f64>() / (c1 - c0).max(1) as f64;
+                let hf_ms =
+                    hp_2k[c0..c1].iter().map(|v| v * v).sum::<f64>() / (c1 - c0).max(1) as f64;
                 let lf_ratio = (lf_ms.sqrt()) / (hf_ms.sqrt().max(1e-18));
                 let effective_min = if has_precursor {
                     cfg.lf_anchor_min_ratio.max(0.22)

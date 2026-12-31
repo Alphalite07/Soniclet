@@ -232,9 +232,7 @@ fn read_header(r: &mut BeReader<'_>) -> SonicResult<PgdfHeader> {
     let pamguard_branch = r
         .read_java_utf()
         .ok_or_else(|| pgdf_err("truncated pamguardBranch"))?;
-    let data_date_ms = r
-        .read_i64()
-        .ok_or_else(|| pgdf_err("truncated dataDate"))?;
+    let data_date_ms = r.read_i64().ok_or_else(|| pgdf_err("truncated dataDate"))?;
     let analysis_date_ms = r
         .read_i64()
         .ok_or_else(|| pgdf_err("truncated analysisDate"))?;
@@ -386,10 +384,7 @@ fn parse_whistle_payload(
     }
     let n_slices = n_slices as usize;
 
-    let mut amp_db = base
-        .signal_db
-        .map(|v| v as f64)
-        .unwrap_or(0.0);
+    let mut amp_db = base.signal_db.map(|v| v as f64).unwrap_or(0.0);
     if module_version >= 1 {
         amp_db = (pr.read_i16()? as f64) / 100.0;
     }
@@ -797,7 +792,8 @@ pub fn parse_pgdf_bytes(bytes: &[u8], fallback_sr: Option<u32>) -> SonicResult<P
                         low_freq_hz: lo,
                         high_freq_hz: hi,
                         peak_freq_hz: Some(0.5 * (lo + hi)),
-                        amplitude_db: base.signal_db.or(base.signal_excess_db).unwrap_or(0.0) as f64,
+                        amplitude_db: base.signal_db.or(base.signal_excess_db).unwrap_or(0.0)
+                            as f64,
                         channel_map: base.sequence_map.unwrap_or(base.channel_map),
                         detector: "PAMGuard_ClickTrain".into(),
                         label: format!("ClickTrain_{}", base.uid),
@@ -831,7 +827,8 @@ pub fn parse_pgdf_bytes(bytes: &[u8], fallback_sr: Option<u32>) -> SonicResult<P
                         low_freq_hz: lo,
                         high_freq_hz: hi,
                         peak_freq_hz: Some(0.5 * (lo + hi)),
-                        amplitude_db: base.signal_excess_db.or(base.signal_db).unwrap_or(0.0) as f64,
+                        amplitude_db: base.signal_excess_db.or(base.signal_db).unwrap_or(0.0)
+                            as f64,
                         channel_map: base.sequence_map.unwrap_or(base.channel_map),
                         detector: "PAMGuard_GPL".into(),
                         label: "GPL_Detection".into(),
@@ -858,7 +855,8 @@ pub fn parse_pgdf_bytes(bytes: &[u8], fallback_sr: Option<u32>) -> SonicResult<P
                         .unwrap_or((0.0, (sr_f64 * 0.5).max(1.0)));
                     // Optional leading f32 probability in DL payload if >= 4 bytes and finite in [0, 1]
                     let prob_note = if payload.len() >= 4 {
-                        let p = f32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                        let p =
+                            f32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
                         if p.is_finite() && (0.0..=1.0).contains(&p) {
                             format!(" | p={:.3}", p)
                         } else {
@@ -876,7 +874,8 @@ pub fn parse_pgdf_bytes(bytes: &[u8], fallback_sr: Option<u32>) -> SonicResult<P
                         low_freq_hz: lo,
                         high_freq_hz: hi,
                         peak_freq_hz: Some(0.5 * (lo + hi)),
-                        amplitude_db: base.signal_db.or(base.signal_excess_db).unwrap_or(0.0) as f64,
+                        amplitude_db: base.signal_db.or(base.signal_excess_db).unwrap_or(0.0)
+                            as f64,
                         channel_map: base.sequence_map.unwrap_or(base.channel_map),
                         detector: "PAMGuard_DeepLearning".into(),
                         label: if header.stream_name.is_empty() {
@@ -925,10 +924,8 @@ pub fn parse_pgdf_bytes(bytes: &[u8], fallback_sr: Option<u32>) -> SonicResult<P
                         low_freq_hz: lo,
                         high_freq_hz: hi,
                         peak_freq_hz: None,
-                        amplitude_db: base
-                            .signal_db
-                            .or(base.signal_excess_db)
-                            .unwrap_or(0.0) as f64,
+                        amplitude_db: base.signal_db.or(base.signal_excess_db).unwrap_or(0.0)
+                            as f64,
                         channel_map: base.sequence_map.unwrap_or(base.channel_map),
                         detector: format!("PAMGuard_{}", header.module_type),
                         label: header.stream_name.clone(),
@@ -1240,7 +1237,12 @@ mod tests {
 
     #[test]
     fn roundtrip_click_train_gpl_and_deep_learning_pgdf_records() {
-        let build_generic_pgdf = |mod_type: &str, mod_name: &str, stream: &str, obj_type: i32, payload: &[u8]| -> Vec<u8> {
+        let build_generic_pgdf = |mod_type: &str,
+                                  mod_name: &str,
+                                  stream: &str,
+                                  obj_type: i32,
+                                  payload: &[u8]|
+         -> Vec<u8> {
             let mut b = Vec::new();
             let mut hdr = Vec::new();
             hdr.extend_from_slice(&6i32.to_be_bytes());
@@ -1264,7 +1266,8 @@ mod tests {
             // One data unit with UID, StartSample, FreqLimits, MillisDuration
             let mut du = Vec::new();
             du.extend_from_slice(&1_700_000_002_000i64.to_be_bytes()); // +2.0 s
-            let s1: u16 = S1_CHANNELMAP | S1_UID | S1_STARTSAMPLE | S1_FREQUENCYLIMITS | S1_MILLISDURATION;
+            let s1: u16 =
+                S1_CHANNELMAP | S1_UID | S1_STARTSAMPLE | S1_FREQUENCYLIMITS | S1_MILLISDURATION;
             du.extend_from_slice(&s1.to_be_bytes());
             du.extend_from_slice(&1i32.to_be_bytes()); // channel map
             du.extend_from_slice(&777i64.to_be_bytes()); // uid
@@ -1281,7 +1284,13 @@ mod tests {
         };
 
         let ct = parse_pgdf_bytes(
-            &build_generic_pgdf("Click Train Detector", "CTD", "Click Trains", CLICK_TRAIN_DETECTION, &[1, 2, 3, 4]),
+            &build_generic_pgdf(
+                "Click Train Detector",
+                "CTD",
+                "Click Trains",
+                CLICK_TRAIN_DETECTION,
+                &[1, 2, 3, 4],
+            ),
             Some(96_000),
         )
         .unwrap();
@@ -1290,7 +1299,13 @@ mod tests {
         assert!((ct.detections[0].start_sec - 2.0).abs() < 1e-6);
 
         let gpl = parse_pgdf_bytes(
-            &build_generic_pgdf("GPL Detector", "GPL", "GPL Detections", GPL_DETECTION, &[0, 0, 0, 0]),
+            &build_generic_pgdf(
+                "GPL Detector",
+                "GPL",
+                "GPL Detections",
+                GPL_DETECTION,
+                &[0, 0, 0, 0],
+            ),
             Some(96_000),
         )
         .unwrap();
@@ -1298,7 +1313,13 @@ mod tests {
         assert_eq!(gpl.detections[0].detector, "PAMGuard_GPL");
 
         let dl = parse_pgdf_bytes(
-            &build_generic_pgdf("Deep Learning Classifier", "DL", "Delphinid_DL", DL_CLASSIFICATION_DETECTION, &0.91f32.to_be_bytes()),
+            &build_generic_pgdf(
+                "Deep Learning Classifier",
+                "DL",
+                "Delphinid_DL",
+                DL_CLASSIFICATION_DETECTION,
+                &0.91f32.to_be_bytes(),
+            ),
             Some(96_000),
         )
         .unwrap();

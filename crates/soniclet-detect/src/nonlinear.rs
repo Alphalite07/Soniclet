@@ -14,10 +14,8 @@
 
 use crate::types::DetectionEvent;
 use serde::{Deserialize, Serialize};
-use soniclet_dsp::{
-    compute_pitch_contour, compute_spectrogram, SpectrogramConfig, WindowKind,
-};
 use soniclet_core::{CalibrationMode, SampleRepresentation};
+use soniclet_dsp::{compute_pitch_contour, compute_spectrogram, SpectrogramConfig, WindowKind};
 
 /// Category of detected Non-Linear Acoustic Phenomenon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,7 +239,9 @@ pub fn run_nonlinear_detector(samples: &[f64], sr: f64, cfg: &NlpConfig) -> NlpA
 
     let nyq = sr * 0.5;
     let lo_hz = cfg.low_freq_hz.clamp(40.0, (nyq * 0.85).max(50.0));
-    let hi_hz = cfg.high_freq_hz.clamp(lo_hz + 50.0, (nyq * 0.96).max(lo_hz + 50.0));
+    let hi_hz = cfg
+        .high_freq_hz
+        .clamp(lo_hz + 50.0, (nyq * 0.96).max(lo_hz + 50.0));
     let min_dur_sec = (cfg.min_dur_ms * 0.001).clamp(0.015, 5.0);
 
     // Choose STFT size giving ~15-30 Hz resolution and <= 32 ms window
@@ -349,11 +349,17 @@ pub fn run_nonlinear_detector(samples: &[f64], sr: f64, cfg: &NlpConfig) -> NlpA
         frame_snr_db[t] = snr;
         // Scale-invariant active check: non-silent AND either SNR >= cfg.snr_db above median floor
         // OR clearly tonal (peak-to-median >= 14 dB, handling continuous full-window vocalizations).
-        active_frame[t] = frame_rms[t] >= 1e-11 && (snr >= cfg.snr_db || frame_peak_ratio_db[t] >= 14.0);
+        active_frame[t] =
+            frame_rms[t] >= 1e-11 && (snr >= cfg.snr_db || frame_peak_ratio_db[t] >= 14.0);
     }
 
     // YIN pitch + HNR aligned to STFT frames
-    let pitch = compute_pitch_contour(samples, sr, lo_hz.max(80.0), (hi_hz * 0.5).clamp(400.0, 6000.0));
+    let pitch = compute_pitch_contour(
+        samples,
+        sr,
+        lo_hz.max(80.0),
+        (hi_hz * 0.5).clamp(400.0, 6000.0),
+    );
     let mut frame_f0 = vec![0.0_f64; ntime];
     let mut frame_hnr = vec![-20.0_f64; ntime];
     let mut frame_voiced = vec![false; ntime];
@@ -396,9 +402,8 @@ pub fn run_nonlinear_detector(samples: &[f64], sr: f64, cfg: &NlpConfig) -> NlpA
         }
         let f0 = frame_f0[t];
         // Require stably voiced pitch with neighbors within 10%
-        let stable_prev = t == 0
-            || !frame_voiced[t - 1]
-            || ((frame_f0[t - 1] - f0).abs() / f0.max(1.0) < 0.12);
+        let stable_prev =
+            t == 0 || !frame_voiced[t - 1] || ((frame_f0[t - 1] - f0).abs() / f0.max(1.0) < 0.12);
         let stable_next = t + 1 >= ntime
             || !frame_voiced[t + 1]
             || ((frame_f0[t + 1] - f0).abs() / f0.max(1.0) < 0.12);
@@ -529,7 +534,12 @@ pub fn run_nonlinear_detector(samples: &[f64], sr: f64, cfg: &NlpConfig) -> NlpA
         if let Some((g0, _)) = found_g0 {
             let (fa, fb) = if f1 < g0 { (f1, g0) } else { (g0, f1) };
             // Check for at least one intermodulation sideband >= 12 dB above its local spectral floor
-            let sidebands = [fa + fb, (fb - fa).abs(), (2.0 * fa - fb).abs(), (2.0 * fb - fa).abs()];
+            let sidebands = [
+                fa + fb,
+                (fb - fa).abs(),
+                (2.0 * fa - fb).abs(),
+                (2.0 * fb - fa).abs(),
+            ];
             let has_sideband = sidebands.iter().any(|&sb| {
                 if sb <= lo_hz
                     || sb >= hi_hz
@@ -558,8 +568,14 @@ pub fn run_nonlinear_detector(samples: &[f64], sr: f64, cfg: &NlpConfig) -> NlpA
         if i1 - i0 + 1 < 4 {
             return;
         }
-        let f0_slice: Vec<f64> = (i0..=i1).filter(|&k| biph_flags[k]).map(|k| biph_f0[k]).collect();
-        let g0_slice: Vec<f64> = (i0..=i1).filter(|&k| biph_flags[k]).map(|k| biph_g0[k]).collect();
+        let f0_slice: Vec<f64> = (i0..=i1)
+            .filter(|&k| biph_flags[k])
+            .map(|k| biph_f0[k])
+            .collect();
+        let g0_slice: Vec<f64> = (i0..=i1)
+            .filter(|&k| biph_flags[k])
+            .map(|k| biph_g0[k])
+            .collect();
         if f0_slice.len() < 4 {
             return;
         }
@@ -573,8 +589,18 @@ pub fn run_nonlinear_detector(samples: &[f64], sr: f64, cfg: &NlpConfig) -> NlpA
             return;
         }
         // Require coherent sustained f0 & g0 tracks (not hopping random noise peaks)
-        let f0_mad = median_f64(&f0_slice.iter().map(|&v| (v - f0_m).abs()).collect::<Vec<_>>());
-        let g0_mad = median_f64(&g0_slice.iter().map(|&v| (v - g0_m).abs()).collect::<Vec<_>>());
+        let f0_mad = median_f64(
+            &f0_slice
+                .iter()
+                .map(|&v| (v - f0_m).abs())
+                .collect::<Vec<_>>(),
+        );
+        let g0_mad = median_f64(
+            &g0_slice
+                .iter()
+                .map(|&v| (v - g0_m).abs())
+                .collect::<Vec<_>>(),
+        );
         if f0_mad / f0_m.max(1.0) > 0.12 || g0_mad / g0_m.max(1.0) > 0.12 {
             return;
         }
@@ -619,11 +645,7 @@ pub fn run_nonlinear_detector(samples: &[f64], sr: f64, cfg: &NlpConfig) -> NlpA
     // =========================================================================
     let mut last_jump_t = -1.0_f64;
     for t in 2..ntime.saturating_sub(2) {
-        if !(frame_voiced[t - 2]
-            && frame_voiced[t - 1]
-            && frame_voiced[t]
-            && frame_voiced[t + 1])
-        {
+        if !(frame_voiced[t - 2] && frame_voiced[t - 1] && frame_voiced[t] && frame_voiced[t + 1]) {
             continue;
         }
         let pre = 0.5 * (frame_f0[t - 2] + frame_f0[t - 1]);
@@ -722,7 +744,15 @@ pub fn run_nonlinear_detector(samples: &[f64], sr: f64, cfg: &NlpConfig) -> NlpA
     // =========================================================================
     // 5. SOCIAL BURST-PULSES (ICI in [1.0 ms, 6.67 ms], >= 8 pulses, CV(ICI) <= 0.18, dur >= min_dur)
     // =========================================================================
-    detect_burst_pulses(samples, sr, lo_hz, hi_hz, cfg.snr_db, min_dur_sec, &mut events);
+    detect_burst_pulses(
+        samples,
+        sr,
+        lo_hz,
+        hi_hz,
+        cfg.snr_db,
+        min_dur_sec,
+        &mut events,
+    );
 
     events.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
     let detections: Vec<DetectionEvent> = events.iter().map(NlpEvent::to_detection_event).collect();
@@ -801,7 +831,11 @@ fn detect_burst_pulses(
     let mut env = vec![0.0_f64; n];
     let mut run_sq = 0.0_f64;
     for i in 0..n {
-        let v = if samples[i].is_finite() { samples[i] } else { 0.0 };
+        let v = if samples[i].is_finite() {
+            samples[i]
+        } else {
+            0.0
+        };
         run_sq += v * v;
         if i >= win_samps {
             let old = if samples[i - win_samps].is_finite() {
@@ -876,10 +910,7 @@ fn detect_burst_pulses(
                 .map(|k| peak_times[k + 1].0 - peak_times[k].0)
                 .collect();
             let mean_ici = icis.iter().sum::<f64>() / icis.len() as f64;
-            let std_ici = (icis
-                .iter()
-                .map(|&v| (v - mean_ici).powi(2))
-                .sum::<f64>()
+            let std_ici = (icis.iter().map(|&v| (v - mean_ici).powi(2)).sum::<f64>()
                 / icis.len() as f64)
                 .sqrt();
             let cv = if mean_ici > 1e-9 {
@@ -892,10 +923,7 @@ fn detect_burst_pulses(
                 .map(|p| p.1)
                 .collect();
             let mean_amp = amps.iter().sum::<f64>() / amps.len() as f64;
-            let std_amp = (amps
-                .iter()
-                .map(|&a| (a - mean_amp).powi(2))
-                .sum::<f64>()
+            let std_amp = (amps.iter().map(|&a| (a - mean_amp).powi(2)).sum::<f64>()
                 / amps.len() as f64)
                 .sqrt();
             let amp_cv = if mean_amp > 1e-12 {
@@ -965,7 +993,9 @@ mod tests {
     fn pseudo_gaussian(seed: &mut u64) -> f64 {
         // Deterministic Box-Muller via LCG
         let mut next_u01 = || {
-            *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let bits = (*seed >> 11) as f64 / ((1u64 << 53) as f64);
             bits.clamp(1e-12, 1.0 - 1e-12)
         };
@@ -1023,7 +1053,9 @@ mod tests {
             .collect();
         let res = run_nonlinear_detector(&sig, sr, &NlpConfig::default());
         assert!(
-            res.events.iter().any(|e| e.kind == NlpKind::Subharmonics && e.shr_db >= -6.0),
+            res.events
+                .iter()
+                .any(|e| e.kind == NlpKind::Subharmonics && e.shr_db >= -6.0),
             "Expected Subharmonics detection, got {:?}",
             res.events
         );
@@ -1098,7 +1130,9 @@ mod tests {
             .collect();
         let res = run_nonlinear_detector(&sig, sr, &NlpConfig::default());
         assert!(
-            res.events.iter().any(|e| e.kind == NlpKind::DeterministicChaos),
+            res.events
+                .iter()
+                .any(|e| e.kind == NlpKind::DeterministicChaos),
             "Expected DeterministicChaos detection, got {:?}",
             res.events
         );

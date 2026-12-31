@@ -471,11 +471,7 @@ fn compute_local_rms_blocks(energy: &[f64], sample_rate: f64) -> (Vec<f64>, usiz
     let g_p90 = g_samp[(g_samp.len() * 9) / 10].max(1e-24);
     let mute_floor = g_p90 * 1e-6;
 
-    let mut g_active: Vec<f64> = g_samp
-        .iter()
-        .copied()
-        .filter(|&e| e > mute_floor)
-        .collect();
+    let mut g_active: Vec<f64> = g_samp.iter().copied().filter(|&e| e > mute_floor).collect();
     if g_active.len() < 16 {
         g_active = g_samp;
     }
@@ -508,7 +504,11 @@ fn compute_local_rms_blocks(energy: &[f64], sample_rate: f64) -> (Vec<f64>, usiz
     for b in 0..n_blocks {
         let cur = raw_sig[b];
         let prev = if b > 0 { raw_sig[b - 1] } else { cur };
-        let next = if b + 1 < n_blocks { raw_sig[b + 1] } else { cur };
+        let next = if b + 1 < n_blocks {
+            raw_sig[b + 1]
+        } else {
+            cur
+        };
         let s = cur
             .max(0.85 * prev.max(next))
             .max(0.45 * global_sigma)
@@ -609,7 +609,9 @@ pub fn run_spice_batch_detector(
         .max(k_lo + 1)
         .min(half_bins.saturating_sub(1).max(k_lo));
 
-    let f_khz: Vec<f64> = (k_lo..=k_hi).map(|k| (k as f64 * bin_hz) / 1000.0).collect();
+    let f_khz: Vec<f64> = (k_lo..=k_hi)
+        .map(|k| (k as f64 * bin_hz) / 1000.0)
+        .collect();
     // Compute per-bin transfer function offset (dB re 1 uPa/count) matching `sp_fn_interp_tf.m`
     let tf_offsets_db: Vec<f64> = (k_lo..=k_hi)
         .map(|k| {
@@ -626,21 +628,22 @@ pub fn run_spice_batch_detector(
         .collect();
     let mut sorted_tf = tf_offsets_db.clone();
     sorted_tf.sort_by(|a, b| a.total_cmp(b));
-    let median_tf_db = sorted_tf
-        .get(sorted_tf.len() / 2)
-        .copied()
-        .unwrap_or(0.0);
+    let median_tf_db = sorted_tf.get(sorted_tf.len() / 2).copied().unwrap_or(0.0);
 
     // Exact local blockwise adaptive noise floor (~100 ms blocks) immune to both non-stationary
     // vessel cavitation swells AND muted/blanked gaps from snapping-shrimp vetoing.
     let energy: Vec<f64> = filtered.iter().map(|&v| v * v).collect();
     let min_dur_samps = ((cfg.min_dur_us * 1e-6 * sample_rate).ceil() as usize).max(2);
-    let max_dur_samps = ((cfg.max_dur_us * 1e-6 * sample_rate).ceil() as usize).max(min_dur_samps + 1);
+    let max_dur_samps =
+        ((cfg.max_dur_us * 1e-6 * sample_rate).ceil() as usize).max(min_dur_samps + 1);
 
     let use_snr_mode = cfg.threshold_mode == SpiceThresholdMode::SnrDb
-        || matches!(calibration, CalibrationMode::Uncalibrated) && cfg.db_pp_threshold > 100.0 && median_tf_db == 0.0;
+        || matches!(calibration, CalibrationMode::Uncalibrated)
+            && cfg.db_pp_threshold > 100.0
+            && median_tf_db == 0.0;
 
-    let (sigma_blocks, block_len, _global_unmuted_sigma) = compute_local_rms_blocks(&energy, sample_rate);
+    let (sigma_blocks, block_len, _global_unmuted_sigma) =
+        compute_local_rms_blocks(&energy, sample_rate);
     // Sample-rate & length-aware Gaussian Bonferroni tail guard: eliminates false-positive
     // noise leakage across 48..384 kHz while preserving >=10-12 dB odontocete clicks.
     let bonferroni_sigma = (2.0 * (n.max(1024) as f64 / 0.005).ln())
@@ -738,9 +741,7 @@ pub fn run_spice_batch_detector(
         let rightmost = seg_len.saturating_sub(lookback + 1);
         for (cs, ce) in raw_cands {
             let max_e = seg_e[cs..=ce].iter().copied().fold(0.0f64, f64::max);
-            let midx = (cs..=ce)
-                .find(|&k| seg_e[k] > 0.5 * max_e)
-                .unwrap_or(cs);
+            let midx = (cs..=ce).find(|&k| seg_e[k] > 0.5 * max_e).unwrap_or(cs);
             let mut left_idx = midx.saturating_sub(1).max(leftmost);
             while left_idx > leftmost
                 && seg_smooth[left_idx.saturating_sub(lookback)..=left_idx]
@@ -840,7 +841,8 @@ pub fn run_spice_batch_detector(
             .iter()
             .enumerate()
             .map(|(i, &v)| {
-                let win = 0.5 * (1.0 - (2.0 * PI * i as f64 / (wlen.saturating_sub(1).max(1)) as f64).cos());
+                let win = 0.5
+                    * (1.0 - (2.0 * PI * i as f64 / (wlen.saturating_sub(1).max(1)) as f64).cos());
                 v * win
             })
             .collect();
@@ -877,7 +879,9 @@ pub fn run_spice_batch_detector(
         let win_len = click_buff.len().min(fft_size);
         let windowed: Vec<f64> = (0..win_len)
             .map(|i| {
-                let w = 0.5 * (1.0 - (2.0 * PI * i as f64 / (win_len.saturating_sub(1).max(1)) as f64).cos());
+                let w = 0.5
+                    * (1.0
+                        - (2.0 * PI * i as f64 / (win_len.saturating_sub(1).max(1)) as f64).cos());
                 click_buff[i] * w
             })
             .collect();
@@ -1077,10 +1081,14 @@ pub fn run_spice_batch_detector(
                 let prev_ok = (0..i)
                     .rev()
                     .find(|&j| keep[j])
-                    .map(|j| valid_clicks[i].start_sec - valid_clicks[j].start_sec <= cfg.max_neighbor_sec)
+                    .map(|j| {
+                        valid_clicks[i].start_sec - valid_clicks[j].start_sec
+                            <= cfg.max_neighbor_sec
+                    })
                     .unwrap_or(false);
                 let next2_ok = i + 2 < m
-                    && (valid_clicks[i + 2].start_sec - valid_clicks[i].start_sec) <= cfg.max_neighbor_sec;
+                    && (valid_clicks[i + 2].start_sec - valid_clicks[i].start_sec)
+                        <= cfg.max_neighbor_sec;
                 if i == 0 {
                     if !next2_ok {
                         keep[i] = false;
@@ -1145,7 +1153,8 @@ pub fn run_spice_batch_detector(
 
     // Populate ICI ms on surviving clicks
     for i in 1..final_clicks.len() {
-        final_clicks[i].ici_ms = Some((final_clicks[i].peak_time_sec - final_clicks[i - 1].peak_time_sec) * 1000.0);
+        final_clicks[i].ici_ms =
+            Some((final_clicks[i].peak_time_sec - final_clicks[i - 1].peak_time_sec) * 1000.0);
     }
 
     Ok(SpiceBatchOutput {
@@ -1280,7 +1289,8 @@ pub fn run_spice_click_detector(
     // Local ~100 ms blockwise unbiased Gaussian RMS floor (immune to muted/vetoed blocks and
     // non-stationary vessel cavitation swells, and strictly exact for non-negative sqrt(|TKEO|)).
     let energy_filt: Vec<f64> = filtered.iter().map(|&v| v * v).collect();
-    let (sigma_blocks, block_len, global_sigma) = compute_local_rms_blocks(&energy_filt, sample_rate);
+    let (sigma_blocks, block_len, global_sigma) =
+        compute_local_rms_blocks(&energy_filt, sample_rate);
     let bonferroni_sigma = (2.0 * (n.max(1024) as f64 / 0.005).ln())
         .sqrt()
         .clamp(5.8, 6.8);
@@ -1309,7 +1319,9 @@ pub fn run_spice_click_detector(
     let mut i = inner_start;
     while i < inner_end {
         let sig_i = sigma_blocks[(i / block_len).min(sigma_blocks.len() - 1)].max(ring_guard_sigma);
-        let thresh_i = (sig_i * mult_eff).powi(2).max((global_sigma * 1e-6).powi(2));
+        let thresh_i = (sig_i * mult_eff)
+            .powi(2)
+            .max((global_sigma * 1e-6).powi(2));
         if tkeo[i] >= thresh_i {
             // Find local maximum within the click envelope (not across the whole ICI!)
             let search_end = i.saturating_add(peak_search_win).min(inner_end);
@@ -1321,8 +1333,8 @@ pub fn run_spice_click_detector(
                     best_i = j;
                 }
             }
-            let sig_pk =
-                sigma_blocks[(best_i / block_len).min(sigma_blocks.len() - 1)].max(ring_guard_sigma);
+            let sig_pk = sigma_blocks[(best_i / block_len).min(sigma_blocks.len() - 1)]
+                .max(ring_guard_sigma);
             let peak_amp = filtered[best_i.saturating_sub(2)..=(best_i + 2).min(n - 1)]
                 .iter()
                 .map(|v| v.abs())
@@ -1472,7 +1484,11 @@ mod spice_batch_tests {
             out.clicks.len()
         );
         for ck in &out.clicks {
-            assert!((ck.peak_freq_khz - 40.0).abs() < 4.0, "peak_freq={}", ck.peak_freq_khz);
+            assert!(
+                (ck.peak_freq_khz - 40.0).abs() < 4.0,
+                "peak_freq={}",
+                ck.peak_freq_khz
+            );
             assert_eq!(ck.msn_waveform.len(), 200);
             assert_eq!(ck.msp_spectrum_db.len(), out.f_khz.len());
         }
@@ -1518,7 +1534,12 @@ mod spice_batch_tests {
             &cfg,
         )
         .expect("spice snr_db");
-        assert_eq!(out.clicks.len(), 4, "Expected 4 clicks at 12 dB amplitude SNR, got {}", out.clicks.len());
+        assert_eq!(
+            out.clicks.len(),
+            4,
+            "Expected 4 clicks at 12 dB amplitude SNR, got {}",
+            out.clicks.len()
+        );
     }
 
     #[test]

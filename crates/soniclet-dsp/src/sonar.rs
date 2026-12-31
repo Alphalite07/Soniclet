@@ -120,9 +120,7 @@ pub fn mackenzie_sound_speed_mps(temp_c: f64, salinity_psu: f64, depth_m: f64) -
     let t = sanitize(temp_c).clamp(-2.0, 40.0);
     let s = sanitize(salinity_psu).clamp(0.0, 45.0);
     let d = sanitize(depth_m).max(0.0);
-    let c = 1448.96
-        + 4.591 * t
-        - 5.304e-2 * t * t
+    let c = 1448.96 + 4.591 * t - 5.304e-2 * t * t
         + 2.374e-4 * t * t * t
         + 1.340 * (s - 35.0)
         + 1.630e-2 * d
@@ -196,9 +194,7 @@ pub fn compute_sonar_range(req: &SonarRangeRequest) -> SonarRangeResult {
 
     let k_raw = sanitize(req.spreading_k).max(0.1);
     let spread_coeff = if k_raw > 4.0 { k_raw } else { k_raw * 10.0 };
-    let r_trans = req
-        .transition_range_m
-        .filter(|v| v.is_finite() && *v > 1.0);
+    let r_trans = req.transition_range_m.filter(|v| v.is_finite() && *v > 1.0);
 
     let tl_at_m = |r_m: f64| -> f64 {
         let r = r_m.max(1.0);
@@ -403,8 +399,14 @@ mod tests {
         let (a10, c) = francois_garrison_absorption(10.0, 10.0, 35.0, 8.0, 0.0);
         let (a100, _) = francois_garrison_absorption(100.0, 10.0, 35.0, 8.0, 0.0);
         assert!((c - 1485.75).abs() < 2.0, "Unexpected sound speed {c}");
-        assert!(a10 > 0.6 && a10 < 1.3, "Expected ~0.85 dB/km at 10 kHz, got {a10}");
-        assert!(a100 > 25.0 && a100 < 42.0, "Expected ~33 dB/km at 100 kHz, got {a100}");
+        assert!(
+            a10 > 0.6 && a10 < 1.3,
+            "Expected ~0.85 dB/km at 10 kHz, got {a10}"
+        );
+        assert!(
+            a100 > 25.0 && a100 < 42.0,
+            "Expected ~33 dB/km at 100 kHz, got {a100}"
+        );
     }
 
     #[test]

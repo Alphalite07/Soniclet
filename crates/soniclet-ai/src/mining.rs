@@ -276,7 +276,9 @@ mod tests {
         }
         // All 3 top hard negatives must come from the loudest [20..24] distractor zone!
         assert!(
-            mined.iter().all(|&(w0, w1)| 0.5 * (w0 + w1) >= 19.9 && 0.5 * (w0 + w1) <= 24.1),
+            mined
+                .iter()
+                .all(|&(w0, w1)| 0.5 * (w0 + w1) >= 19.9 && 0.5 * (w0 + w1) <= 24.1),
             "Expected hard negatives from loud [20..24] zone, got {:?}",
             mined
         );

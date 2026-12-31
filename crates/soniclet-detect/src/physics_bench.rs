@@ -493,7 +493,7 @@ pub fn scene_sperm_whale_ipi_and_echoes(snr_db: f64) -> SyntheticProofScene {
     let mut gt = Vec::new();
     for k in 0..7usize {
         let t0 = 0.35 + k as f64 * 0.50; // 500 ms ICI regular clicks
-        // Drifting surface echo lag: 6.0 ms -> 7.8 ms across the 7 clicks (non-constant!)
+                                         // Drifting surface echo lag: 6.0 ms -> 7.8 ms across the 7 clicks (non-constant!)
         let surf_lag = 0.0060 + k as f64 * 0.0003;
         for (p_idx, &amp_scale) in [1.0, 0.65, 0.35].iter().enumerate() {
             let t_p = t0 + p_idx as f64 * ipi_sec;
@@ -502,7 +502,8 @@ pub fn scene_sperm_whale_ipi_and_echoes(snr_db: f64) -> SyntheticProofScene {
                 let idx = c + d;
                 if idx >= 0 && (idx as usize) < n {
                     let dt = d as f64 / sr;
-                    let pulse = peak_amp * amp_scale * (-dt / 0.00022).exp() * (TAU * 7_500.0 * dt).sin();
+                    let pulse =
+                        peak_amp * amp_scale * (-dt / 0.00022).exp() * (TAU * 7_500.0 * dt).sin();
                     sig[idx as usize] += pulse;
                 }
             }
@@ -577,8 +578,8 @@ pub fn scene_coastal_reef_shrimp_and_dolphin(snr_db: f64, sr: f64) -> SyntheticP
             if idx >= 0 && (idx as usize) < n {
                 let dt = d as f64 / sr;
                 let env = (-0.5 * (dt / 28e-6).powi(2)).exp();
-                let mut val = 0.85 * (TAU * 4_800.0 * dt).cos()
-                    + 0.55 * (TAU * 12_000.0 * dt).cos();
+                let mut val =
+                    0.85 * (TAU * 4_800.0 * dt).cos() + 0.55 * (TAU * 12_000.0 * dt).cos();
                 if sr >= 96_000.0 {
                     val += 0.45 * (TAU * 32_000.0 * dt).cos();
                 }
@@ -861,8 +862,7 @@ fn bench_spectral_physics() -> SpectralPhysicsMetrics {
     )
     .unwrap();
     let median_welch_dc_bias_db = wmed_400.psd_db[0] - wm_400.psd_db[0];
-    let median_welch_nyq_bias_db =
-        wmed_400.psd_db[nfft / 2] - wm_400.psd_db[nfft / 2];
+    let median_welch_nyq_bias_db = wmed_400.psd_db[nfft / 2] - wm_400.psd_db[nfft / 2];
 
     // Finite-M=1 & M=3 bias averaged across 100 independent trials over interior bins
     let mut m1_err_sum = 0.0_f64;
@@ -971,10 +971,7 @@ fn bench_spectral_physics() -> SpectralPhysicsMetrics {
         .iter()
         .map(|b| b.low_hz)
         .fold(f64::INFINITY, f64::min);
-    let seam_hi = seam_bins
-        .iter()
-        .map(|b| b.high_hz)
-        .fold(0.0_f64, f64::max);
+    let seam_hi = seam_bins.iter().map(|b| b.high_hz).fold(0.0_f64, f64::max);
     let expected_seam_power = (seam_hi - seam_lo).max(1e-9);
     let hms_435hz_seam_excess_db = 10.0 * (seam_sum_power / expected_seam_power).log10();
 
@@ -1077,7 +1074,11 @@ fn bench_clicks_and_veto() -> ClickAndVetoMetrics {
 
     // Snapping-shrimp veto vs delphinid (48 kHz) & NBHF (300 kHz) preservation
     let scene_48 = scene_coastal_reef_shrimp_and_dolphin(16.0, 48_000.0);
-    let veto_48 = detect_and_mask_impulses(&scene_48.samples_channels[0], 48_000.0, &VetoConfig::default());
+    let veto_48 = detect_and_mask_impulses(
+        &scene_48.samples_channels[0],
+        48_000.0,
+        &VetoConfig::default(),
+    );
     let mut delph_preserved = 0usize;
     for g in &scene_48.ground_truth {
         let c = (g.onset_sec.unwrap() * 48_000.0).round() as usize;
@@ -1201,16 +1202,14 @@ fn bench_sperm_ipi() -> SpermIpiBenchMetrics {
     };
 
     let c_adult = make_clicks(4.5, false);
-    let adult_4_5ms_err_ms =
-        estimate_sperm_whale_ipi(&c_adult, sr).map(|r| (r.ipi_ms - 4.5).abs());
+    let adult_4_5ms_err_ms = estimate_sperm_whale_ipi(&c_adult, sr).map(|r| (r.ipi_ms - 4.5).abs());
 
     let c_echo = make_clicks(4.5, true);
     let adult_with_drifting_echo_err_ms =
         estimate_sperm_whale_ipi(&c_echo, sr).map(|r| (r.ipi_ms - 4.5).abs());
 
     let c_calf = make_clicks(1.8, false);
-    let calf_1_8ms_err_ms =
-        estimate_sperm_whale_ipi(&c_calf, sr).map(|r| (r.ipi_ms - 1.8).abs());
+    let calf_1_8ms_err_ms = estimate_sperm_whale_ipi(&c_calf, sr).map(|r| (r.ipi_ms - 1.8).abs());
 
     SpermIpiBenchMetrics {
         adult_4_5ms_err_ms,
@@ -1417,9 +1416,13 @@ fn bench_localization_physics() -> LocalizationBenchMetrics {
     let hyds_2d = [[0.0, 0.0], [100.0, 0.0], [50.0, 86.60254]];
     let src_2d = [142.5_f64, 95.0];
     let d2 = |h: [f64; 2]| ((src_2d[0] - h[0]).powi(2) + (src_2d[1] - h[1]).powi(2)).sqrt();
-    let tdoas_2d = [(d2(hyds_2d[1]) - d2(hyds_2d[0])) / c, (d2(hyds_2d[2]) - d2(hyds_2d[0])) / c];
+    let tdoas_2d = [
+        (d2(hyds_2d[1]) - d2(hyds_2d[0])) / c,
+        (d2(hyds_2d[2]) - d2(hyds_2d[0])) / c,
+    ];
     let sol_2d = localize_2d_tdoa(&hyds_2d, &tdoas_2d, c).unwrap();
-    let tdoa_2d_err_m = ((sol_2d.x_m - src_2d[0]).powi(2) + (sol_2d.y_m - src_2d[1]).powi(2)).sqrt();
+    let tdoa_2d_err_m =
+        ((sol_2d.x_m - src_2d[0]).powi(2) + (sol_2d.y_m - src_2d[1]).powi(2)).sqrt();
 
     // 5. Delay-and-Sum Beamformer HF attenuation at half-sample fractional delay (f = fs/3)
     let sr_bf = 48_000.0;
@@ -1451,9 +1454,8 @@ fn bench_localization_physics() -> LocalizationBenchMetrics {
         1.5,
         c,
     );
-    let stereo_bearing_in_ship_noise_err_deg = brg
-        .map(|b| (b.bearing_deg - 60.0).abs())
-        .unwrap_or(90.0);
+    let stereo_bearing_in_ship_noise_err_deg =
+        brg.map(|b| (b.bearing_deg - 60.0).abs()).unwrap_or(90.0);
 
     // 7. Moving-boat TMA with 1.5 deg realistic bearing noise
     let true_tx = 300.0_f64;
@@ -1538,9 +1540,18 @@ pub fn format_benchmark_markdown(r: &PhysicsBenchmarkReport) -> String {
     out.push_str("### Click Detection & Snapping-Shrimp Cavitation Veto\n");
     out.push_str("| Metric | TP / FP / FN | Precision | Recall | F1 | Timing RMSE |\n|---|---|---|---|---|---|\n");
     for (name, m) in [
-        ("SPICE Batch @ 48 kHz (120 us clicks)", &r.clicks_and_veto.spice_48khz),
-        ("SPICE Batch @ 96 kHz (120 us clicks)", &r.clicks_and_veto.spice_96khz),
-        ("SPICE Batch @ 192 kHz (120 us clicks)", &r.clicks_and_veto.spice_192khz),
+        (
+            "SPICE Batch @ 48 kHz (120 us clicks)",
+            &r.clicks_and_veto.spice_48khz,
+        ),
+        (
+            "SPICE Batch @ 96 kHz (120 us clicks)",
+            &r.clicks_and_veto.spice_96khz,
+        ),
+        (
+            "SPICE Batch @ 192 kHz (120 us clicks)",
+            &r.clicks_and_veto.spice_192khz,
+        ),
     ] {
         out.push_str(&format!(
             "| {} | `{}/{}/{}` | `{:.3}` | `{:.3}` | `{:.3}` | `{:.4} ms` |\n",

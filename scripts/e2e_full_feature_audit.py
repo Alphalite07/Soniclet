@@ -10,8 +10,8 @@ Tests BOTH:
      - All 9 views + Proof Hub Tab 5 ('All 19 Detectors Validated') + Live Detector Smoke Test
      - Obsidian & Daylight themes at 1280x720, 1366x768, and 1600x960
      - Strictly ZERO console errors, ZERO page errors, ZERO HTTP 404s, ZERO ErrorBoundary reloads
-  2. Native compiled `target/release/soniclet-cli.exe` on real 345 MB / 96 kHz SoundTrap file
-     (`recording/9775.260410180001.wav` when present locally).
+  2. Native compiled `target/release/soniclet-cli.exe` on local 96 kHz coastal reef WAV
+     in `recording/` (when present locally).
 """
 
 from __future__ import annotations
@@ -34,7 +34,10 @@ from playwright.sync_api import sync_playwright
 REPO_ROOT = Path(__file__).resolve().parent.parent
 UI_DIST = REPO_ROOT / "ui" / "dist"
 CLI_EXE = REPO_ROOT / "target" / "release" / "soniclet-cli.exe"
-SOUNDTRAP_345MB = REPO_ROOT / "recording" / "9775.260410180001.wav"
+SOUNDTRAP_345MB = next(
+    iter(sorted((REPO_ROOT / "recording").glob("*.wav"))),
+    REPO_ROOT / "recording" / "local_reef_sample.wav",
+)
 
 
 class QuietHandler(http.server.SimpleHTTPRequestHandler):

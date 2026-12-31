@@ -1,7 +1,7 @@
-use soniclet_core::{SonicError, SonicResult, DiagnosticLog, Subsystem};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
+use soniclet_core::{DiagnosticLog, SonicError, SonicResult, Subsystem};
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -140,7 +140,8 @@ fn parse_harp_body_channels(
             body.len()
         )));
     }
-    let read_err = |e: std::io::Error| header_err(format!("HARP chunk truncated or unreadable: {e}"));
+    let read_err =
+        |e: std::io::Error| header_err(format!("HARP chunk truncated or unreadable: {e}"));
     let mut cur = Cursor::new(body);
     let raw_ver = cur.read_u8().map_err(read_err)?;
     // Triton rdxwavhd.m normalises ASCII '0'..='2' (48..=50) only; some
@@ -199,7 +200,11 @@ fn parse_harp_body_channels(
         .ok_or_else(|| header_err("HARP entry size overflow".into()))?;
     let expected_len = 56usize
         .checked_add(chan_bytes)
-        .and_then(|v| num_raw_files.checked_mul(entry_len).and_then(|m| v.checked_add(m)))
+        .and_then(|v| {
+            num_raw_files
+                .checked_mul(entry_len)
+                .and_then(|m| v.checked_add(m))
+        })
         .ok_or_else(|| header_err("HARP expected chunk size overflow".into()))?;
     if body.len() < expected_len {
         return Err(header_err(format!(
@@ -277,6 +282,7 @@ pub fn parse_xflac_harp(path: &Path) -> SonicResult<Option<HarpHeader>> {
         path: path.to_path_buf(),
         source,
     })?;
+    let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let mut magic = [0u8; 4];
     f.read_exact(&mut magic).map_err(|source| SonicError::Io {
         path: path.to_path_buf(),
@@ -295,8 +301,19 @@ pub fn parse_xflac_harp(path: &Path) -> SonicResult<Option<HarpHeader>> {
         let is_last = (hdr[0] & 0x80) != 0;
         let block_type = hdr[0] & 0x7F;
         let len = ((hdr[1] as u64) << 16) | ((hdr[2] as u64) << 8) | (hdr[3] as u64);
+        let payload_start = pos.saturating_add(4);
 
         if block_type == 2 && len >= 12 {
+            if len > 16 * 1024 * 1024 || payload_start.saturating_add(len) > file_len {
+                return Err(SonicError::HeaderParse {
+                    path: path.to_path_buf(),
+                    offset: pos,
+                    reason: format!(
+                        "XFLAC metadata block length {} exceeds file size {}",
+                        len, file_len
+                    ),
+                });
+            }
             let mut body = vec![0u8; len as usize];
             f.read_exact(&mut body).map_err(|source| SonicError::Io {
                 path: path.to_path_buf(),
@@ -355,11 +372,12 @@ pub fn parse_wav_or_xwav_from_reader<R: Read + Seek>(
     log: &DiagnosticLog,
 ) -> SonicResult<XwavHeader> {
     let mut top = [0u8; 12];
-    f.read_exact(&mut top).map_err(|_| SonicError::HeaderParse {
-        path: path.to_path_buf(),
-        offset: 0,
-        reason: "File smaller than 12-byte RIFF/RF64 header".into(),
-    })?;
+    f.read_exact(&mut top)
+        .map_err(|_| SonicError::HeaderParse {
+            path: path.to_path_buf(),
+            offset: 0,
+            reason: "File smaller than 12-byte RIFF/RF64 header".into(),
+        })?;
 
     let is_rf64 = &top[0..4] == b"RF64";
     if (!is_rf64 && &top[0..4] != b"RIFF") || &top[8..12] != b"WAVE" {
@@ -799,5 +817,63 @@ mod rf64_64bit_tests {
             .expect("64-bit frame offset must not overflow");
         assert_eq!(byte_off, data_offset + frame_past_4_5gb * 2);
         assert!(byte_off > u32::MAX as u64);
+    }
+
+    #[test]
+    fn corrupt_xflac_huge_metadata_len_returns_header_error_without_oom() {
+        let tmp = std::env::temp_dir().join(format!(
+            "soniclet_corrupt_xflac_{}.flac",
+            std::process::id()
+        ));
+        // "fLaC" + APPLICATION block (type=2, is_last=1 -> 0x82) declaring 15,728,640 bytes in a 16-byte file
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"fLaC");
+        bytes.push(0x82);
+        bytes.extend_from_slice(&[0xF0, 0x00, 0x00]); // 15,728,640 bytes
+        bytes.extend_from_slice(b"riffharp");
+        std::fs::write(&tmp, &bytes).expect("write temp corrupt xflac");
+        let res = parse_xflac_harp(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        match res {
+            Err(SonicError::HeaderParse { reason, .. }) => {
+                assert!(
+                    reason.contains("exceeds file size"),
+                    "Expected bounds error, got: {reason}"
+                );
+            }
+            other => panic!("Expected Err(HeaderParse), got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn corrupt_wav_huge_data_size_clamps_total_frames_to_file_len() {
+        // 44-byte header + 32 bytes payload (16 frames of 16-bit mono), but bogus data_size = 0xFFFF_FFFF
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&68u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&16_000u32.to_le_bytes());
+        wav.extend_from_slice(&32_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        wav.extend_from_slice(&[0u8; 32]);
+
+        let file_len = wav.len() as u64;
+        let mut cur = Cursor::new(wav.as_slice());
+        let log = DiagnosticLog::new();
+        let parsed = parse_wav_or_xwav_from_reader(
+            &mut cur,
+            Path::new("corrupt_huge_data.wav"),
+            file_len,
+            &log,
+        )
+        .expect("truncated/bogus data_size WAV should recover safely");
+        assert_eq!(parsed.wav.total_frames, 16);
     }
 }

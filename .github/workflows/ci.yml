@@ -41,11 +41,15 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
           targets: wasm32-unknown-unknown
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+
+      - name: Check Rust formatting (cargo fmt)
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
 
       - name: Run full workspace test suite (all 11 crates)
         run: cargo test --workspace --verbose
@@ -67,3 +71,7 @@ jobs:
       - name: Verify Gold-Standard Provenance Registry (zero drift)
         if: runner.os == 'Linux'
         run: python3 scripts/sync_provenance_registry.py --check
+
+      - name: Verify Cross-Layer Repo Gates
+        if: runner.os == 'Linux'
+        run: python3 scripts/verify_repo_gates.py

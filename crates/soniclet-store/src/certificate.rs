@@ -286,7 +286,10 @@ pub fn format_references_ris(refs: &[ReferenceEntry]) -> String {
             }
         }
         out.push_str(&format!("UR  - {}\n", r.doi_or_url));
-        out.push_str(&format!("N1  - Category: {} | License: {}\n", r.category, r.license));
+        out.push_str(&format!(
+            "N1  - Category: {} | License: {}\n",
+            r.category, r.license
+        ));
         out.push_str("ER  - \n\n");
     }
     out

@@ -66,9 +66,10 @@ pub use spice::{
     SpiceThresholdMode,
 };
 pub use telemetry::{
-    compute_detection_microscope, compute_detector_sanity_report, compute_detector_telemetry_curves,
-    DetectionMicroscopeBundle, DetectorSanityReport, DetectorTelemetryBundle, PhysicsMetricEntry,
-    SanitySeverity, SanityWarning, TrackedContourOverlay, VetoReason, VetoedCandidate,
+    compute_detection_microscope, compute_detector_sanity_report,
+    compute_detector_telemetry_curves, DetectionMicroscopeBundle, DetectorSanityReport,
+    DetectorTelemetryBundle, PhysicsMetricEntry, SanitySeverity, SanityWarning,
+    TrackedContourOverlay, VetoReason, VetoedCandidate,
 };
 pub use types::DetectionEvent;
 pub use vad::{run_vad_segmenter, VadConfig};

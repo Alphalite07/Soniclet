@@ -2,6 +2,7 @@ use crate::birdnet::{scan_audio_with_onnx, BirdNetScanConfig};
 use crate::error::{AiError, AiResult};
 use crate::manifest::ModelManifest;
 use crate::onnx_runtime::OnnxSession;
+use serde::{Deserialize, Serialize};
 use soniclet_core::{CalibrationMode, SampleRepresentation};
 use soniclet_detect::{
     classify_clicks_pamguard, delay_and_sum_beamform, detect_and_mask_impulses,
@@ -19,7 +20,6 @@ use soniclet_dsp::{
     spectral_gate_wiener, DenoiseConfig, FilterBand, LtsaConfig, LtsaResult, PcenConfig,
     SpectrogramConfig, SpectrogramResult, WindowKind,
 };
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use web_time::Instant;
@@ -28,30 +28,106 @@ use web_time::Instant;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FlowNodeKind {
     AudioInput,
-    Decimator { factor: usize },
-    BandpassFilter { low_hz: f64, high_hz: f64, order: usize },
-    Spectrogram { nfft: usize, overlap_pct: f64 },
-    LtsaBuilder { tave_sec: f64, nfft: usize },
-    BledDetector { low_hz: f64, high_hz: f64, snr_db: f64, label: String },
-    SpiceClick { low_hz: f64, high_hz: f64, mad_mult: f64 },
-    PamGuardClickClassifier { preset: PamGuardClickPreset, run_cti: bool },
-    WhistleMoan { low_hz: f64, high_hz: f64, snr_db: f64 },
-    GplDetector { low_hz: f64, high_hz: f64, nu: f64, thresh_mult: f64 },
-    AirgunDetector { low_hz: f64, high_hz: f64, mad_mult: f64 },
-    FinWhaleIndex { threshold_db: f64 },
-    ShipDetector { snr_db: f64, min_dur_sec: f64 },
-    OnnxModel { min_confidence: f32 },
-    TdoaBearing { hydrophone_spacing_m: f64, sound_speed_mps: f64 },
-    ShrimpVeto { mad_multiplier: f64, attenuation_db: f64 },
-    SpectralDenoise { nfft: usize, oversubtraction: f64 },
+    Decimator {
+        factor: usize,
+    },
+    BandpassFilter {
+        low_hz: f64,
+        high_hz: f64,
+        order: usize,
+    },
+    Spectrogram {
+        nfft: usize,
+        overlap_pct: f64,
+    },
+    LtsaBuilder {
+        tave_sec: f64,
+        nfft: usize,
+    },
+    BledDetector {
+        low_hz: f64,
+        high_hz: f64,
+        snr_db: f64,
+        label: String,
+    },
+    SpiceClick {
+        low_hz: f64,
+        high_hz: f64,
+        mad_mult: f64,
+    },
+    PamGuardClickClassifier {
+        preset: PamGuardClickPreset,
+        run_cti: bool,
+    },
+    WhistleMoan {
+        low_hz: f64,
+        high_hz: f64,
+        snr_db: f64,
+    },
+    GplDetector {
+        low_hz: f64,
+        high_hz: f64,
+        nu: f64,
+        thresh_mult: f64,
+    },
+    AirgunDetector {
+        low_hz: f64,
+        high_hz: f64,
+        mad_mult: f64,
+    },
+    FinWhaleIndex {
+        threshold_db: f64,
+    },
+    ShipDetector {
+        snr_db: f64,
+        min_dur_sec: f64,
+    },
+    OnnxModel {
+        min_confidence: f32,
+    },
+    TdoaBearing {
+        hydrophone_spacing_m: f64,
+        sound_speed_mps: f64,
+    },
+    ShrimpVeto {
+        mad_multiplier: f64,
+        attenuation_db: f64,
+    },
+    SpectralDenoise {
+        nfft: usize,
+        oversubtraction: f64,
+    },
     RoccaClassifier,
-    FishChorus { low_hz: f64, high_hz: f64, snr_db: f64 },
+    FishChorus {
+        low_hz: f64,
+        high_hz: f64,
+        snr_db: f64,
+    },
     SpermIpi,
-    RightWhaleUpsweep { min_score: f64 },
-    NonlinearNlp { low_hz: f64, high_hz: f64, snr_db: f64 },
-    Beamformer2D { hydrophone_spacing_m: f64, sound_speed_mps: f64, steering_deg: f64 },
-    MelSpectrogram { n_mels: usize, f_min_hz: f64, f_max_hz: f64, use_pcen: bool },
-    ZeroPhaseFftFilter { low_hz: f64, high_hz: f64, stopband_db: f64 },
+    RightWhaleUpsweep {
+        min_score: f64,
+    },
+    NonlinearNlp {
+        low_hz: f64,
+        high_hz: f64,
+        snr_db: f64,
+    },
+    Beamformer2D {
+        hydrophone_spacing_m: f64,
+        sound_speed_mps: f64,
+        steering_deg: f64,
+    },
+    MelSpectrogram {
+        n_mels: usize,
+        f_min_hz: f64,
+        f_max_hz: f64,
+        use_pcen: bool,
+    },
+    ZeroPhaseFftFilter {
+        low_hz: f64,
+        high_hz: f64,
+        stopband_db: f64,
+    },
     SelectionSink,
 }
 
@@ -157,7 +233,12 @@ impl FlowGraph {
         }
     }
 
-    pub fn add_node(&mut self, title: impl Into<String>, kind: FlowNodeKind, pos: [f32; 2]) -> usize {
+    pub fn add_node(
+        &mut self,
+        title: impl Into<String>,
+        kind: FlowNodeKind,
+        pos: [f32; 2],
+    ) -> usize {
         let id = self.next_id;
         self.next_id += 1;
         self.nodes.push(FlowNode {
@@ -187,27 +268,47 @@ impl FlowGraph {
         let n_in = g.add_node("Audio Input", FlowNodeKind::AudioInput, [40.0, 170.0]);
         let n_filt = g.add_node(
             "Bandpass 50-8000 Hz",
-            FlowNodeKind::BandpassFilter { low_hz: 50.0, high_hz: 8000.0, order: 4 },
+            FlowNodeKind::BandpassFilter {
+                low_hz: 50.0,
+                high_hz: 8000.0,
+                order: 4,
+            },
             [240.0, 90.0],
         );
         let n_spec = g.add_node(
             "STFT (1024)",
-            FlowNodeKind::Spectrogram { nfft: 1024, overlap_pct: 50.0 },
+            FlowNodeKind::Spectrogram {
+                nfft: 1024,
+                overlap_pct: 50.0,
+            },
             [450.0, 90.0],
         );
         let n_wm = g.add_node(
             "PAMGuard Whistle & Moan",
-            FlowNodeKind::WhistleMoan { low_hz: 1500.0, high_hz: 8000.0, snr_db: 8.0 },
+            FlowNodeKind::WhistleMoan {
+                low_hz: 1500.0,
+                high_hz: 8000.0,
+                snr_db: 8.0,
+            },
             [670.0, 40.0],
         );
         let n_gpl = g.add_node(
             "PAMGuard GPL Whale",
-            FlowNodeKind::GplDetector { low_hz: 20.0, high_hz: 500.0, nu: 2.0, thresh_mult: 6.0 },
+            FlowNodeKind::GplDetector {
+                low_hz: 20.0,
+                high_hz: 500.0,
+                nu: 2.0,
+                thresh_mult: 6.0,
+            },
             [670.0, 145.0],
         );
         let n_click = g.add_node(
             "SPICE Clicks",
-            FlowNodeKind::SpiceClick { low_hz: 10_000.0, high_hz: 90_000.0, mad_mult: 12.0 },
+            FlowNodeKind::SpiceClick {
+                low_hz: 10_000.0,
+                high_hz: 90_000.0,
+                mad_mult: 12.0,
+            },
             [350.0, 255.0],
         );
         let n_cls = g.add_node(
@@ -218,7 +319,11 @@ impl FlowGraph {
             },
             [600.0, 255.0],
         );
-        let n_sink = g.add_node("Selection Table Sink", FlowNodeKind::SelectionSink, [910.0, 150.0]);
+        let n_sink = g.add_node(
+            "Selection Table Sink",
+            FlowNodeKind::SelectionSink,
+            [910.0, 150.0],
+        );
 
         g.connect(n_in, n_filt);
         g.connect(n_filt, n_spec);
@@ -235,10 +340,18 @@ impl FlowGraph {
     /// Preset 2: Beaked Whale Click + Sweep Classifier + Stereo Bearing Localizer.
     pub fn preset_beaked_whale_bearing() -> Self {
         let mut g = Self::new("Beaked Whale Sweep Classifier + Bearing");
-        let n_in = g.add_node("Stereo Audio Input", FlowNodeKind::AudioInput, [40.0, 150.0]);
+        let n_in = g.add_node(
+            "Stereo Audio Input",
+            FlowNodeKind::AudioInput,
+            [40.0, 150.0],
+        );
         let n_sp = g.add_node(
             "SPICE 20-60 kHz",
-            FlowNodeKind::SpiceClick { low_hz: 20_000.0, high_hz: 60_000.0, mad_mult: 12.0 },
+            FlowNodeKind::SpiceClick {
+                low_hz: 20_000.0,
+                high_hz: 60_000.0,
+                mad_mult: 12.0,
+            },
             [250.0, 150.0],
         );
         let n_cls = g.add_node(
@@ -251,10 +364,17 @@ impl FlowGraph {
         );
         let n_brg = g.add_node(
             "TDOA Bearing (1.5 m)",
-            FlowNodeKind::TdoaBearing { hydrophone_spacing_m: 1.5, sound_speed_mps: 1500.0 },
+            FlowNodeKind::TdoaBearing {
+                hydrophone_spacing_m: 1.5,
+                sound_speed_mps: 1500.0,
+            },
             [700.0, 150.0],
         );
-        let n_sink = g.add_node("Selection Table Sink", FlowNodeKind::SelectionSink, [920.0, 150.0]);
+        let n_sink = g.add_node(
+            "Selection Table Sink",
+            FlowNodeKind::SelectionSink,
+            [920.0, 150.0],
+        );
 
         g.connect(n_in, n_sp);
         g.connect(n_sp, n_cls);
@@ -269,7 +389,10 @@ impl FlowGraph {
         let n_in = g.add_node("Audio Input", FlowNodeKind::AudioInput, [40.0, 150.0]);
         let n_spec = g.add_node(
             "STFT (1024)",
-            FlowNodeKind::Spectrogram { nfft: 1024, overlap_pct: 50.0 },
+            FlowNodeKind::Spectrogram {
+                nfft: 1024,
+                overlap_pct: 50.0,
+            },
             [270.0, 90.0],
         );
         let n_bled = g.add_node(
@@ -284,10 +407,16 @@ impl FlowGraph {
         );
         let n_ai = g.add_node(
             "Loaded ONNX / BirdNET",
-            FlowNodeKind::OnnxModel { min_confidence: 0.25 },
+            FlowNodeKind::OnnxModel {
+                min_confidence: 0.25,
+            },
             [400.0, 220.0],
         );
-        let n_sink = g.add_node("Selection Table Sink", FlowNodeKind::SelectionSink, [780.0, 150.0]);
+        let n_sink = g.add_node(
+            "Selection Table Sink",
+            FlowNodeKind::SelectionSink,
+            [780.0, 150.0],
+        );
 
         g.connect(n_in, n_spec);
         g.connect(n_spec, n_bled);
@@ -300,7 +429,11 @@ impl FlowGraph {
     /// Preset 4: Arabian Sea Coastal PAM (Audio -> Shrimp Veto -> Whistle & Moan + ROCCA + SPICE/NBHF -> Sink).
     pub fn preset_arabian_sea_coastal_pam() -> Self {
         let mut g = Self::new("Arabian Sea Coastal PAM (Shrimp Veto + ROCCA + NBHF)");
-        let n_in = g.add_node("Coastal Audio Input", FlowNodeKind::AudioInput, [30.0, 160.0]);
+        let n_in = g.add_node(
+            "Coastal Audio Input",
+            FlowNodeKind::AudioInput,
+            [30.0, 160.0],
+        );
         let n_veto = g.add_node(
             "Snapping-Shrimp Veto",
             FlowNodeKind::ShrimpVeto {
@@ -326,7 +459,11 @@ impl FlowGraph {
             },
             [590.0, 80.0],
         );
-        let n_rocca = g.add_node("ROCCA 50-Feature Classifier", FlowNodeKind::RoccaClassifier, [790.0, 80.0]);
+        let n_rocca = g.add_node(
+            "ROCCA 50-Feature Classifier",
+            FlowNodeKind::RoccaClassifier,
+            [790.0, 80.0],
+        );
         let n_spice = g.add_node(
             "SPICE NBHF (110-145 kHz)",
             FlowNodeKind::SpiceClick {
@@ -344,7 +481,11 @@ impl FlowGraph {
             },
             [680.0, 240.0],
         );
-        let n_sink = g.add_node("Selection Table Sink", FlowNodeKind::SelectionSink, [980.0, 160.0]);
+        let n_sink = g.add_node(
+            "Selection Table Sink",
+            FlowNodeKind::SelectionSink,
+            [980.0, 160.0],
+        );
 
         g.connect(n_in, n_veto);
         g.connect(n_veto, n_spec);
@@ -360,7 +501,8 @@ impl FlowGraph {
     /// Kahn's algorithm topological sort — guarantees DAG integrity and catches cycles with clear errors!
     pub fn topological_order(&self) -> AiResult<Vec<usize>> {
         let mut in_deg: HashMap<usize, usize> = self.nodes.iter().map(|n| (n.id, 0)).collect();
-        let mut adj: HashMap<usize, Vec<usize>> = self.nodes.iter().map(|n| (n.id, Vec::new())).collect();
+        let mut adj: HashMap<usize, Vec<usize>> =
+            self.nodes.iter().map(|n| (n.id, Vec::new())).collect();
 
         for e in &self.edges {
             if in_deg.contains_key(&e.from_node) && in_deg.contains_key(&e.to_node) {
@@ -417,7 +559,8 @@ impl FlowGraph {
         let mut audio_out: HashMap<usize, (Vec<f64>, f64)> = HashMap::new();
         let mut spec_out: HashMap<usize, SpectrogramResult> = HashMap::new();
         let mut ltsa_out: HashMap<usize, LtsaResult> = HashMap::new();
-        let mut raw_clicks_out: HashMap<usize, Vec<soniclet_detect::ClickDetection>> = HashMap::new();
+        let mut raw_clicks_out: HashMap<usize, Vec<soniclet_detect::ClickDetection>> =
+            HashMap::new();
         let mut cls_clicks_out: HashMap<usize, Vec<ClassifiedClick>> = HashMap::new();
         let mut contours_out: HashMap<usize, Vec<WhistleContour>> = HashMap::new();
         let mut events_out: HashMap<usize, Vec<DetectionEvent>> = HashMap::new();
@@ -462,7 +605,10 @@ impl FlowGraph {
             let (items, status) = match &node.kind {
                 FlowNodeKind::AudioInput => {
                     audio_out.insert(nid, (ch0.to_vec(), sample_rate));
-                    (ch0.len(), format!("{} frames @ {:.0} Hz", ch0.len(), sample_rate))
+                    (
+                        ch0.len(),
+                        format!("{} frames @ {:.0} Hz", ch0.len(), sample_rate),
+                    )
                 }
                 FlowNodeKind::Decimator { factor } => {
                     let (sig, sr) = get_audio();
@@ -472,7 +618,11 @@ impl FlowGraph {
                     audio_out.insert(nid, (dec, new_sr));
                     (len, format!("Decimated {}x -> {:.0} Hz", factor, new_sr))
                 }
-                FlowNodeKind::BandpassFilter { low_hz, high_hz, order } => {
+                FlowNodeKind::BandpassFilter {
+                    low_hz,
+                    high_hz,
+                    order,
+                } => {
                     let (sig, sr) = get_audio();
                     let nyq = sr * 0.5;
                     if *low_hz >= nyq * 0.96 {
@@ -489,7 +639,10 @@ impl FlowGraph {
                         let hi = high_hz.min(nyq * 0.96);
                         let lo = low_hz.clamp(1.0, hi * 0.85);
                         let sos = design_butterworth_sos(
-                            FilterBand::Bandpass { low_hz: lo, high_hz: hi },
+                            FilterBand::Bandpass {
+                                low_hz: lo,
+                                high_hz: hi,
+                            },
                             sr,
                             (*order).clamp(2, 8),
                         )
@@ -511,7 +664,9 @@ impl FlowGraph {
                     let repr = if peak_abs <= 2.0 {
                         SampleRepresentation::NormalizedFullScale
                     } else {
-                        SampleRepresentation::RawAdcCounts { bits_per_sample: 16 }
+                        SampleRepresentation::RawAdcCounts {
+                            bits_per_sample: 16,
+                        }
                     };
                     let sp = compute_spectrogram(
                         &sig,
@@ -543,14 +698,21 @@ impl FlowGraph {
                             detrend_mean: true,
                         },
                         &CalibrationMode::Uncalibrated,
-                        SampleRepresentation::RawAdcCounts { bits_per_sample: 16 },
+                        SampleRepresentation::RawAdcCounts {
+                            bits_per_sample: 16,
+                        },
                     )
                     .map_err(|e| AiError::InvalidInput(e.to_string()))?;
                     let cols = ltsa.ntime;
                     ltsa_out.insert(nid, ltsa);
                     (cols, format!("{} LTSA cols", cols))
                 }
-                FlowNodeKind::BledDetector { low_hz, high_hz, snr_db, label } => {
+                FlowNodeKind::BledDetector {
+                    low_hz,
+                    high_hz,
+                    snr_db,
+                    label,
+                } => {
                     let mut evs = Vec::new();
                     for &p in &parents {
                         if let Some(sp) = spec_out.get(&p) {
@@ -570,7 +732,11 @@ impl FlowGraph {
                     events_out.insert(nid, evs);
                     (n, format!("{} BLED hits", n))
                 }
-                FlowNodeKind::SpiceClick { low_hz, high_hz, mad_mult } => {
+                FlowNodeKind::SpiceClick {
+                    low_hz,
+                    high_hz,
+                    mad_mult,
+                } => {
                     let (sig, sr) = get_audio();
                     let nyq = sr * 0.5;
                     if *low_hz >= nyq * 0.98 {
@@ -627,7 +793,9 @@ impl FlowGraph {
                                 "ratio={:.1} dB, sweep={:.1} kHz/ms{}",
                                 c.test_control_ratio_db,
                                 c.sweep_rate_khz_per_ms,
-                                c.train_id.map(|t| format!(", train#{}", t)).unwrap_or_default()
+                                c.train_id
+                                    .map(|t| format!(", train#{}", t))
+                                    .unwrap_or_default()
                             );
                             e
                         })
@@ -637,7 +805,11 @@ impl FlowGraph {
                     cls_clicks_out.insert(nid, cls);
                     (n, format!("{} classified ({} trains)", n, trains))
                 }
-                FlowNodeKind::WhistleMoan { low_hz, high_hz, snr_db } => {
+                FlowNodeKind::WhistleMoan {
+                    low_hz,
+                    high_hz,
+                    snr_db,
+                } => {
                     let mut evs = Vec::new();
                     let mut all_contours = Vec::new();
                     for &p in &parents {
@@ -660,7 +832,12 @@ impl FlowGraph {
                     events_out.insert(nid, evs);
                     (n, format!("{} contours", n))
                 }
-                FlowNodeKind::GplDetector { low_hz, high_hz, nu, thresh_mult } => {
+                FlowNodeKind::GplDetector {
+                    low_hz,
+                    high_hz,
+                    nu,
+                    thresh_mult,
+                } => {
                     let mut evs = Vec::new();
                     for &p in &parents {
                         if let Some(sp) = spec_out.get(&p) {
@@ -680,7 +857,11 @@ impl FlowGraph {
                     events_out.insert(nid, evs);
                     (n, format!("{} GPL calls", n))
                 }
-                FlowNodeKind::AirgunDetector { low_hz, high_hz, mad_mult } => {
+                FlowNodeKind::AirgunDetector {
+                    low_hz,
+                    high_hz,
+                    mad_mult,
+                } => {
                     let (sig, sr) = get_audio();
                     let evs = run_airgun_detector(
                         &sig,
@@ -717,7 +898,10 @@ impl FlowGraph {
                     events_out.insert(nid, evs);
                     (n, format!("{} Fin Whale bouts", n))
                 }
-                FlowNodeKind::ShipDetector { snr_db, min_dur_sec } => {
+                FlowNodeKind::ShipDetector {
+                    snr_db,
+                    min_dur_sec,
+                } => {
                     let mut evs = Vec::new();
                     for &p in &parents {
                         if let Some(l) = ltsa_out.get(&p) {
@@ -756,7 +940,10 @@ impl FlowGraph {
                         (0, "Skipped (no ONNX model loaded)".into())
                     }
                 }
-                FlowNodeKind::TdoaBearing { hydrophone_spacing_m, sound_speed_mps } => {
+                FlowNodeKind::TdoaBearing {
+                    hydrophone_spacing_m,
+                    sound_speed_mps,
+                } => {
                     let mut evs = Vec::new();
                     let mut clicks = Vec::new();
                     for &p in &parents {
@@ -770,7 +957,8 @@ impl FlowGraph {
                     if let Some(c1) = ch1 {
                         for e in &mut evs {
                             let s0 = (e.start_sec * sample_rate).round() as usize;
-                            let s1 = (e.end_sec * sample_rate).round().max(s0 as f64 + 64.0) as usize;
+                            let s1 =
+                                (e.end_sec * sample_rate).round().max(s0 as f64 + 64.0) as usize;
                             let s1 = s1.min(ch0.len().min(c1.len()));
                             if s0 < s1 {
                                 if let Some(b) = estimate_tdoa_bearing(
@@ -780,14 +968,22 @@ impl FlowGraph {
                                     *hydrophone_spacing_m,
                                     *sound_speed_mps,
                                 ) {
-                                    e.notes.push_str(&format!(" | Bearing={:.1} deg", b.bearing_deg));
-                                    all_bearings.push((e.start_sec, b.bearing_deg, e.label.clone()));
+                                    e.notes
+                                        .push_str(&format!(" | Bearing={:.1} deg", b.bearing_deg));
+                                    all_bearings.push((
+                                        e.start_sec,
+                                        b.bearing_deg,
+                                        e.label.clone(),
+                                    ));
                                 }
                             }
                         }
                         for c in &mut clicks {
                             let s0 = (c.click.event.start_sec * sample_rate).round() as usize;
-                            let s1 = (c.click.event.end_sec * sample_rate).round().max(s0 as f64 + 64.0) as usize;
+                            let s1 = (c.click.event.end_sec * sample_rate)
+                                .round()
+                                .max(s0 as f64 + 64.0)
+                                as usize;
                             let s1 = s1.min(ch0.len().min(c1.len()));
                             if s0 < s1 {
                                 if let Some(b) = estimate_tdoa_bearing(
@@ -828,7 +1024,10 @@ impl FlowGraph {
                     let blanked = res.impulses_blanked;
                     let rate = res.impulse_rate_hz;
                     audio_out.insert(nid, (res.cleaned_samples, sr));
-                    (blanked, format!("{} impulses blanked ({:.1} Hz)", blanked, rate))
+                    (
+                        blanked,
+                        format!("{} impulses blanked ({:.1} Hz)", blanked, rate),
+                    )
                 }
                 FlowNodeKind::SpectralDenoise {
                     nfft,
@@ -1013,8 +1212,14 @@ impl FlowGraph {
                             .iter()
                             .map(|&db| 10.0_f64.powf(db as f64 / 10.0))
                             .collect();
-                        let _pcen =
-                            compute_pcen_matrix(&mel_lin, n_cols, nm, sr, nfft / 2, &PcenConfig::default());
+                        let _pcen = compute_pcen_matrix(
+                            &mel_lin,
+                            n_cols,
+                            nm,
+                            sr,
+                            nfft / 2,
+                            &PcenConfig::default(),
+                        );
                     }
                     spec_out.insert(nid, spec);
                     (
@@ -1076,7 +1281,10 @@ impl FlowGraph {
                             sink_clicks.extend_from_slice(c);
                         }
                     }
-                    (sink_detections.len(), format!("Collected {} detections", sink_detections.len()))
+                    (
+                        sink_detections.len(),
+                        format!("Collected {} detections", sink_detections.len()),
+                    )
                 }
             };
 
@@ -1124,7 +1332,15 @@ mod flowchart_tests {
         // 1. Cycle detection guardrail
         let mut cyc = FlowGraph::new("Cycle Test");
         let a = cyc.add_node("A", FlowNodeKind::AudioInput, [0.0, 0.0]);
-        let b = cyc.add_node("B", FlowNodeKind::BandpassFilter { low_hz: 100.0, high_hz: 2000.0, order: 4 }, [100.0, 0.0]);
+        let b = cyc.add_node(
+            "B",
+            FlowNodeKind::BandpassFilter {
+                low_hz: 100.0,
+                high_hz: 2000.0,
+                order: 4,
+            },
+            [100.0, 0.0],
+        );
         cyc.connect(a, b);
         cyc.connect(b, a);
         assert!(cyc.topological_order().is_err());

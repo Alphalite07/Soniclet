@@ -120,26 +120,48 @@ pub fn export_tethys_xml(
     writeln!(w, "  <Algorithm>").map_err(io_err)?;
     writeln!(w, "    <Software>Soniclet</Software>").map_err(io_err)?;
     writeln!(w, "    <Version>1.0.0</Version>").map_err(io_err)?;
-    writeln!(w, "    <Reference>https://doi.org/10.5281/zenodo.25562296</Reference>").map_err(io_err)?;
+    writeln!(
+        w,
+        "    <Reference>https://doi.org/10.5281/zenodo.25562296</Reference>"
+    )
+    .map_err(io_err)?;
     writeln!(w, "  </Algorithm>").map_err(io_err)?;
     writeln!(w, "  <OnEffort>").map_err(io_err)?;
 
     for r in records {
         let (tsn, sci) = lookup_itis_tsn(&r.label);
-        let t_start = base_utc + Duration::microseconds((r.begin_time_sec * 1_000_000.0).round() as i64);
-        let t_end = base_utc + Duration::microseconds((r.end_time_sec * 1_000_000.0).round() as i64);
+        let t_start =
+            base_utc + Duration::microseconds((r.begin_time_sec * 1_000_000.0).round() as i64);
+        let t_end =
+            base_utc + Duration::microseconds((r.end_time_sec * 1_000_000.0).round() as i64);
         writeln!(w, "    <Detection>").map_err(io_err)?;
         writeln!(w, "      <Start>{}</Start>", t_start.to_rfc3339()).map_err(io_err)?;
         writeln!(w, "      <End>{}</End>", t_end.to_rfc3339()).map_err(io_err)?;
         writeln!(w, "      <Channel>{}</Channel>", r.channel).map_err(io_err)?;
-        writeln!(w, "      <SpeciesId Group=\"{}\">{}</SpeciesId>", xml_esc(sci), tsn).map_err(io_err)?;
+        writeln!(
+            w,
+            "      <SpeciesId Group=\"{}\">{}</SpeciesId>",
+            xml_esc(sci),
+            tsn
+        )
+        .map_err(io_err)?;
         writeln!(w, "      <Call>{}</Call>", xml_esc(&r.label)).map_err(io_err)?;
         writeln!(w, "      <Parameters>").map_err(io_err)?;
         writeln!(w, "        <LowFreqHz>{:.2}</LowFreqHz>", r.low_freq_hz).map_err(io_err)?;
         writeln!(w, "        <HighFreqHz>{:.2}</HighFreqHz>", r.high_freq_hz).map_err(io_err)?;
         writeln!(w, "        <Confidence>{:.4}</Confidence>", r.confidence).map_err(io_err)?;
-        writeln!(w, "        <Detector>{}</Detector>", xml_esc(&r.detector_source)).map_err(io_err)?;
-        writeln!(w, "        <ReviewStatus>{}</ReviewStatus>", r.review_status.as_str()).map_err(io_err)?;
+        writeln!(
+            w,
+            "        <Detector>{}</Detector>",
+            xml_esc(&r.detector_source)
+        )
+        .map_err(io_err)?;
+        writeln!(
+            w,
+            "        <ReviewStatus>{}</ReviewStatus>",
+            r.review_status.as_str()
+        )
+        .map_err(io_err)?;
         writeln!(w, "      </Parameters>").map_err(io_err)?;
         writeln!(w, "    </Detection>").map_err(io_err)?;
     }
@@ -194,7 +216,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let base = dir.join("deploy.xml");
         let parts = export_tethys_xml_chunked(&recs, "ARABIAN_01", None, &base, 5).unwrap();
-        assert_eq!(parts.len(), 3, "12 records with limit=5 must yield 3 XML parts");
+        assert_eq!(
+            parts.len(),
+            3,
+            "12 records with limit=5 must yield 3 XML parts"
+        );
         for p in &parts {
             let txt = std::fs::read_to_string(p).unwrap();
             assert!(txt.contains("<ty:Detections"));

@@ -36,7 +36,10 @@ CLI_EXE = REPO_ROOT / "target" / "release" / (
     "soniclet-cli.exe" if os.name == "nt" else "soniclet-cli"
 )
 MATLAB_REF_PATH = REPO_ROOT / "validation_data" / "matlab_all_remoras_ref.json"
-RECORDING_REEF = REPO_ROOT / "recording" / "9775.260410180001.wav"
+RECORDING_REEF = next(
+    iter(sorted((REPO_ROOT / "recording").glob("*.wav"))),
+    REPO_ROOT / "recording" / "local_reef_sample.wav",
+)
 DCLDE2011_WAV = REPO_ROOT / "validation_data" / "dclde2011" / "bottlenose_Qx_Tt_SC03.wav"
 DCLDE2013_WAV = REPO_ROOT / "validation_data" / "dclde2013" / "NOPP6_EST_20090328_000000_CH10.wav"
 UI_DIST = REPO_ROOT / "ui" / "dist"
@@ -1111,7 +1114,7 @@ def run_trap1_noise(mode: str, fx: dict[str, Any]) -> dict[str, Any]:
 def run_trap2_reef_shrimp(mode: str) -> dict[str, Any]:
     """Trap 2: Real Heavy 96 kHz Coastal Reef Snapping Shrimp (0..10 s window)."""
     if not RECORDING_REEF.exists():
-        return {"skipped": True, "reason": "recording/9775.260410180001.wav not present locally"}
+        return {"skipped": True, "reason": "local 96 kHz coastal reef WAV in recording/ not present locally"}
     rc, js, err, ms = run_cli_detect(
         RECORDING_REEF,
         mode,

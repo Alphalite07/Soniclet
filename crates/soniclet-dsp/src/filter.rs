@@ -1,6 +1,6 @@
 use realfft::RealFftPlanner;
-use soniclet_core::{SonicError, SonicResult};
 use serde::{Deserialize, Serialize};
+use soniclet_core::{SonicError, SonicResult};
 use std::f64::consts::PI;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -266,73 +266,74 @@ pub fn design_butterworth_sos(
     let nyq = sample_rate * 0.5;
     let ord = order;
 
-    let design_lp_or_hp = |cutoff_hz: f64, highpass: bool| -> SonicResult<Vec<SecondOrderSection>> {
-        if cutoff_hz <= 0.0 || cutoff_hz >= nyq {
-            return Err(SonicError::InvalidDspParam {
-                param: "cutoff_hz".into(),
-                reason: format!("Cutoff {} Hz must lie within (0, {} Hz)", cutoff_hz, nyq),
-            });
-        }
-        let k = (PI * cutoff_hz / sample_rate).tan();
-        let k2 = k * k;
-        let num_pairs = ord / 2;
-        let has_real = ord % 2 == 1;
-        let mut sections = Vec::with_capacity(num_pairs + usize::from(has_real));
-
-        if has_real {
-            // Exact first-order real pole section at p = -1
-            let norm = 1.0 + k;
-            let a1 = (k - 1.0) / norm;
-            if !highpass {
-                let b0 = k / norm;
-                sections.push(SecondOrderSection {
-                    b0,
-                    b1: b0,
-                    b2: 0.0,
-                    a1,
-                    a2: 0.0,
-                });
-            } else {
-                let b0 = 1.0 / norm;
-                sections.push(SecondOrderSection {
-                    b0,
-                    b1: -b0,
-                    b2: 0.0,
-                    a1,
-                    a2: 0.0,
+    let design_lp_or_hp =
+        |cutoff_hz: f64, highpass: bool| -> SonicResult<Vec<SecondOrderSection>> {
+            if cutoff_hz <= 0.0 || cutoff_hz >= nyq {
+                return Err(SonicError::InvalidDspParam {
+                    param: "cutoff_hz".into(),
+                    reason: format!("Cutoff {} Hz must lie within (0, {} Hz)", cutoff_hz, nyq),
                 });
             }
-        }
+            let k = (PI * cutoff_hz / sample_rate).tan();
+            let k2 = k * k;
+            let num_pairs = ord / 2;
+            let has_real = ord % 2 == 1;
+            let mut sections = Vec::with_capacity(num_pairs + usize::from(has_real));
 
-        for s in 0..num_pairs {
-            let theta = PI * (2.0 * s as f64 + 1.0) / (2.0 * ord as f64);
-            let two_cos = 2.0 * theta.sin(); // -2*Re(p_k) for Butterworth prototype
-            let norm = 1.0 + two_cos * k + k2;
-            let a1 = 2.0 * (k2 - 1.0) / norm;
-            let a2 = (1.0 - two_cos * k + k2) / norm;
-
-            if !highpass {
-                let b0 = k2 / norm;
-                sections.push(SecondOrderSection {
-                    b0,
-                    b1: 2.0 * b0,
-                    b2: b0,
-                    a1,
-                    a2,
-                });
-            } else {
-                let b0 = 1.0 / norm;
-                sections.push(SecondOrderSection {
-                    b0,
-                    b1: -2.0 * b0,
-                    b2: b0,
-                    a1,
-                    a2,
-                });
+            if has_real {
+                // Exact first-order real pole section at p = -1
+                let norm = 1.0 + k;
+                let a1 = (k - 1.0) / norm;
+                if !highpass {
+                    let b0 = k / norm;
+                    sections.push(SecondOrderSection {
+                        b0,
+                        b1: b0,
+                        b2: 0.0,
+                        a1,
+                        a2: 0.0,
+                    });
+                } else {
+                    let b0 = 1.0 / norm;
+                    sections.push(SecondOrderSection {
+                        b0,
+                        b1: -b0,
+                        b2: 0.0,
+                        a1,
+                        a2: 0.0,
+                    });
+                }
             }
-        }
-        Ok(sections)
-    };
+
+            for s in 0..num_pairs {
+                let theta = PI * (2.0 * s as f64 + 1.0) / (2.0 * ord as f64);
+                let two_cos = 2.0 * theta.sin(); // -2*Re(p_k) for Butterworth prototype
+                let norm = 1.0 + two_cos * k + k2;
+                let a1 = 2.0 * (k2 - 1.0) / norm;
+                let a2 = (1.0 - two_cos * k + k2) / norm;
+
+                if !highpass {
+                    let b0 = k2 / norm;
+                    sections.push(SecondOrderSection {
+                        b0,
+                        b1: 2.0 * b0,
+                        b2: b0,
+                        a1,
+                        a2,
+                    });
+                } else {
+                    let b0 = 1.0 / norm;
+                    sections.push(SecondOrderSection {
+                        b0,
+                        b1: -2.0 * b0,
+                        b2: b0,
+                        a1,
+                        a2,
+                    });
+                }
+            }
+            Ok(sections)
+        };
 
     match band {
         FilterBand::Lowpass { cutoff_hz } => design_lp_or_hp(cutoff_hz, false),
@@ -689,7 +690,11 @@ mod butter_order_tests {
         // 5th-order LP at 150 Hz (Triton Airgun butter(5, 150/(fs/2), 'low')) = 1 first-order + 2 biquads
         let lp5 = design_butterworth_sos(FilterBand::Lowpass { cutoff_hz: 150.0 }, 2_000.0, 5)
             .expect("lp5");
-        assert_eq!(lp5.len(), 3, "5th-order LP must have 1 first-order + 2 biquads");
+        assert_eq!(
+            lp5.len(),
+            3,
+            "5th-order LP must have 1 first-order + 2 biquads"
+        );
         let dc_db = 20.0 * sos_magnitude_at(&lp5, 0.0).log10();
         let fc_db = 20.0 * sos_magnitude_at(&lp5, 2.0 * PI * 150.0 / 2_000.0).log10();
         assert!(dc_db.abs() < 1e-12, "LP5 DC gain must be 0 dB, got {dc_db}");
@@ -708,7 +713,11 @@ mod butter_order_tests {
             5,
         )
         .expect("bp5");
-        assert_eq!(bp5.len(), 5, "5th-order BP must have exactly 5 biquads (10 poles)");
+        assert_eq!(
+            bp5.len(),
+            5,
+            "5th-order BP must have exactly 5 biquads (10 poles)"
+        );
         let lo_db = 20.0 * sos_magnitude_at(&bp5, 2.0 * PI * 5_000.0 / fs).log10();
         let hi_db = 20.0 * sos_magnitude_at(&bp5, 2.0 * PI * 90_000.0 / fs).log10();
         assert!(
@@ -734,17 +743,34 @@ mod butter_order_tests {
         let bs_dc = 20.0 * sos_magnitude_at(&bs4, 0.0).log10();
         let bs_lo = 20.0 * sos_magnitude_at(&bs4, 2.0 * PI * 1_000.0 / 16_000.0).log10();
         let bs_hi = 20.0 * sos_magnitude_at(&bs4, 2.0 * PI * 3_000.0 / 16_000.0).log10();
-        let bs_mid = 20.0 * sos_magnitude_at(&bs4, 2.0 * PI * (1000.0_f64 * 3000.0).sqrt() / 16_000.0).log10();
+        let bs_mid = 20.0
+            * sos_magnitude_at(&bs4, 2.0 * PI * (1000.0_f64 * 3000.0).sqrt() / 16_000.0).log10();
         assert!(bs_dc.abs() < 1e-9, "BS4 DC gain must be 0 dB, got {bs_dc}");
-        assert!((bs_lo - (-3.0102999566)).abs() < 1e-5, "BS4 low -3dB mismatch: {bs_lo}");
-        assert!((bs_hi - (-3.0102999566)).abs() < 1e-5, "BS4 high -3dB mismatch: {bs_hi}");
-        assert!(bs_mid < -80.0, "BS4 center notch must attenuate > 80 dB, got {bs_mid}");
+        assert!(
+            (bs_lo - (-3.0102999566)).abs() < 1e-5,
+            "BS4 low -3dB mismatch: {bs_lo}"
+        );
+        assert!(
+            (bs_hi - (-3.0102999566)).abs() < 1e-5,
+            "BS4 high -3dB mismatch: {bs_hi}"
+        );
+        assert!(
+            bs_mid < -80.0,
+            "BS4 center notch must attenuate > 80 dB, got {bs_mid}"
+        );
 
         // Zero-phase arbitrary FFT filter: exact 0-sample group delay & > 40 dB stopband rejection
         let n_fft_t = 4096usize;
         let mut imp = vec![0.0_f64; n_fft_t];
         imp[2048] = 1.0;
-        let knots = [(0.0, 0.0), (900.0, 0.0), (1100.0, 1.0), (3000.0, 1.0), (3200.0, 0.0), (8000.0, 0.0)];
+        let knots = [
+            (0.0, 0.0),
+            (900.0, 0.0),
+            (1100.0, 1.0),
+            (3000.0, 1.0),
+            (3200.0, 0.0),
+            (8000.0, 0.0),
+        ];
         let y_imp = fft_filter_zero_phase(&imp, 16_000.0, &knots).unwrap();
         let pk_idx = y_imp
             .iter()
@@ -752,7 +778,10 @@ mod butter_order_tests {
             .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
             .unwrap()
             .0;
-        assert_eq!(pk_idx, 2048, "Zero-phase FFT filter must preserve exact 0-sample peak delay");
+        assert_eq!(
+            pk_idx, 2048,
+            "Zero-phase FFT filter must preserve exact 0-sample peak delay"
+        );
 
         let tone_mix: Vec<f64> = (0..n_fft_t)
             .map(|i| {
@@ -771,6 +800,9 @@ mod butter_order_tests {
             .sum::<f64>()
             / 3072.0)
             .sqrt();
-        assert!(err_rms < 0.02, "FFT filter stopband/passband residual too high: {err_rms}");
+        assert!(
+            err_rms < 0.02,
+            "FFT filter stopband/passband residual too high: {err_rms}"
+        );
     }
 }

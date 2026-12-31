@@ -1,6 +1,6 @@
 use crate::error::{AiError, AiResult};
-use soniclet_store::SelectionRecord;
 use serde::{Deserialize, Serialize};
+use soniclet_store::SelectionRecord;
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,10 +37,7 @@ pub struct ClassificationReport {
 /// Compute exact step-wise Average Precision (`PR-AUC`) matching
 /// `sklearn.metrics.average_precision_score` (descending score sort with exact tie grouping)
 /// and return `(ap, pr_curve)` where `pr_curve` contains `[recall, precision]` points.
-pub fn compute_binary_average_precision(
-    y_true: &[bool],
-    scores: &[f32],
-) -> (f32, Vec<[f32; 2]>) {
+pub fn compute_binary_average_precision(y_true: &[bool], scores: &[f32]) -> (f32, Vec<[f32; 2]>) {
     let n = y_true.len().min(scores.len());
     if n == 0 {
         return (0.0, Vec::new());
@@ -752,7 +749,13 @@ pub fn apply_temperature_softmax(logits: &[f32], temperature: f32) -> Vec<f32> {
     let t = (temperature as f64).clamp(0.05, 50.0);
     let max_z = logits
         .iter()
-        .map(|&v| if v.is_finite() { v as f64 / t } else { f64::NEG_INFINITY })
+        .map(|&v| {
+            if v.is_finite() {
+                v as f64 / t
+            } else {
+                f64::NEG_INFINITY
+            }
+        })
         .fold(f64::NEG_INFINITY, f64::max);
     let mut exps: Vec<f64> = logits
         .iter()
@@ -986,7 +989,10 @@ mod eval_metric_tests {
             .collect();
         let ece_before = compute_ece(&labels, &raw_probs, 10);
         let t_opt = fit_temperature_scaling(&logits, &labels);
-        assert!(t_opt > 2.0, "Overconfident model should yield T > 2, got {t_opt}");
+        assert!(
+            t_opt > 2.0,
+            "Overconfident model should yield T > 2, got {t_opt}"
+        );
         let cal_probs: Vec<Vec<f32>> = logits
             .iter()
             .map(|l| apply_temperature_softmax(l, t_opt))

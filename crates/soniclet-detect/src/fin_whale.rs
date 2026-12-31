@@ -1,6 +1,6 @@
 use crate::types::{merge_spans, DetectionEvent};
-use soniclet_dsp::LtsaResult;
 use serde::{Deserialize, Serialize};
+use soniclet_dsp::LtsaResult;
 
 /// Scripps Triton `FinWhaleIndex` remora config (20 Hz call band vs. flanking noise bands).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,7 +66,11 @@ pub fn run_fin_whale_index(ltsa: &LtsaResult, cfg: &FinWhaleConfig) -> FinWhaleI
                 cnt += 1;
             }
         }
-        if cnt > 0 { sum / cnt as f64 } else { 0.0 }
+        if cnt > 0 {
+            sum / cnt as f64
+        } else {
+            0.0
+        }
     };
 
     let mut index_db = Vec::with_capacity(ltsa.ntime);
@@ -103,12 +107,20 @@ pub fn run_fin_whale_index(ltsa: &LtsaResult, cfg: &FinWhaleConfig) -> FinWhaleI
                 peak = peak.max(index_db[t]);
             }
         } else if active {
-            spans.push(((ltsa.times_sec[s0] - 0.5 * dt).max(0.0), ltsa.times_sec[t - 1] + 0.5 * dt, peak));
+            spans.push((
+                (ltsa.times_sec[s0] - 0.5 * dt).max(0.0),
+                ltsa.times_sec[t - 1] + 0.5 * dt,
+                peak,
+            ));
             active = false;
         }
     }
     if active {
-        spans.push(((ltsa.times_sec[s0] - 0.5 * dt).max(0.0), ltsa.times_sec[ltsa.ntime - 1] + 0.5 * dt, peak));
+        spans.push((
+            (ltsa.times_sec[s0] - 0.5 * dt).max(0.0),
+            ltsa.times_sec[ltsa.ntime - 1] + 0.5 * dt,
+            peak,
+        ));
     }
 
     let bouts = merge_spans(spans, cfg.min_bout_sec, 86_400.0, dt * 3.0)

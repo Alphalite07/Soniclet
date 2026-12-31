@@ -120,7 +120,11 @@ pub fn compute_pitch_contour(
     let mut cmndf = vec![0.0_f64; tau_max + 1];
 
     // Scale-relative silence floor so raw 16-bit ADC counts and quiet float32 audio behave identically
-    let global_mean = samples.iter().copied().filter(|v| v.is_finite()).sum::<f64>()
+    let global_mean = samples
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .sum::<f64>()
         / samples.len().max(1) as f64;
     let global_rms = (samples
         .iter()
@@ -270,7 +274,12 @@ pub fn compute_pitch_contour(
         }
         let raw_f0 = f0_hz.clone();
         for i in 1..(f0_hz.len() - 1) {
-            if voiced[i - 1] && voiced[i] && voiced[i + 1] && raw_f0[i - 1] > 0.0 && raw_f0[i + 1] > 0.0 {
+            if voiced[i - 1]
+                && voiced[i]
+                && voiced[i + 1]
+                && raw_f0[i - 1] > 0.0
+                && raw_f0[i + 1] > 0.0
+            {
                 let neigh_avg = 0.5 * (raw_f0[i - 1] + raw_f0[i + 1]);
                 let neigh_agree = (raw_f0[i - 1] - raw_f0[i + 1]).abs() / neigh_avg.max(1.0) < 0.15;
                 let ratio = raw_f0[i] / neigh_avg.max(1.0);
@@ -464,7 +473,9 @@ pub fn analyze_traced_contour(
             return 0.0;
         }
         let a = (q_idx * slopes.len()) / 4;
-        let b = (((q_idx + 1) * slopes.len()) / 4).max(a + 1).min(slopes.len());
+        let b = (((q_idx + 1) * slopes.len()) / 4)
+            .max(a + 1)
+            .min(slopes.len());
         slopes[a..b].iter().sum::<f64>() / (b - a).max(1) as f64
     };
 
@@ -602,12 +613,18 @@ fn classify_contour_species(
     // Literature-backed cetacean whistle/call priors (Oswald et al. 2007/2013; Sims et al. 2012)
     if f_max <= 400.0 && dur >= 0.4 {
         if slope > 20.0 && f_min >= 40.0 && f_max <= 300.0 {
-            return ("North Atlantic Right Whale (Eubalaena glacialis)".into(), 0.82);
+            return (
+                "North Atlantic Right Whale (Eubalaena glacialis)".into(),
+                0.82,
+            );
         }
         return ("Baleen Whale Low-Freq Call (Mysticeti)".into(), 0.78);
     }
     if f_mean < 2_500.0 && f_max < 5_000.0 {
-        return ("Killer Whale / Pilot Whale (Orcinus / Globicephala)".into(), 0.74);
+        return (
+            "Killer Whale / Pilot Whale (Orcinus / Globicephala)".into(),
+            0.74,
+        );
     }
     if (3_500.0..=8_500.0).contains(&f_mean) && bw <= 4_500.0 {
         return ("Indo-Pacific Humpback Dolphin (Sousa plumbea)".into(), 0.76);
@@ -619,7 +636,10 @@ fn classify_contour_species(
         return ("Common Dolphin (Delphinus delphis)".into(), 0.79);
     }
     if f_mean > 14_500.0 {
-        return ("Pantropical Spotted / Spinner Dolphin (Stenella spp.)".into(), 0.81);
+        return (
+            "Pantropical Spotted / Spinner Dolphin (Stenella spp.)".into(),
+            0.81,
+        );
     }
     ("Odontocete Whistle (Unclassified)".into(), 0.60)
 }
@@ -638,7 +658,11 @@ fn compute_region_nlp_metrics(
     }
     let i0 = ((t0 * sr).floor().max(0.0) as usize).min(samples.len());
     let i1 = ((t1 * sr).ceil().max((i0 + 64) as f64) as usize).min(samples.len());
-    let slice = if i1 > i0 + 64 { &samples[i0..i1] } else { samples };
+    let slice = if i1 > i0 + 64 {
+        &samples[i0..i1]
+    } else {
+        samples
+    };
 
     let min_f0 = (f_min * 0.4).clamp(40.0, (sr * 0.35).max(41.0));
     let max_f0 = (f_max * 1.3).clamp(min_f0 + 10.0, (sr * 0.45).max(min_f0 + 10.0));
@@ -683,7 +707,10 @@ fn compute_region_nlp_metrics(
         for i in 0..nfft {
             buf[i] = slice[pos + i] * win[i];
         }
-        if r2c.process_with_scratch(&mut buf, &mut spec, &mut scratch).is_ok() {
+        if r2c
+            .process_with_scratch(&mut buf, &mut spec, &mut scratch)
+            .is_ok()
+        {
             let power: Vec<f64> = spec.iter().map(|c| c.norm_sqr().max(1e-24)).collect();
             let n_bins = power.len();
 

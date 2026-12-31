@@ -1,7 +1,7 @@
 use crate::filter::{design_fir_windowed_sinc, filtfilt_fir, FilterBand};
 use crate::spectral::LtsaResult;
-use soniclet_core::{SonicError, SonicResult};
 use serde::{Deserialize, Serialize};
+use soniclet_core::{SonicError, SonicResult};
 use std::path::Path;
 
 /// Full Scripps Triton `Soundscape-Metrics` empirical percentiles (L5, L10, L50, L90, L95 & RMS mean)
@@ -175,7 +175,10 @@ pub fn compute_hybrid_millidecades(freqs_hz: &[f64], psd_db: &[f64]) -> Vec<Hybr
 }
 
 /// Export Hybrid Millidecade Spectra to MANTA/NCEI archival CSV format.
-pub fn export_hybrid_millidecade_csv(bins: &[HybridMillidecadeBin], path: &Path) -> SonicResult<()> {
+pub fn export_hybrid_millidecade_csv(
+    bins: &[HybridMillidecadeBin],
+    path: &Path,
+) -> SonicResult<()> {
     let mut csv = String::from("center_hz,low_hz,high_hz,level_db\n");
     for b in bins {
         csv.push_str(&format!(
@@ -232,7 +235,11 @@ pub fn export_trihyb_csv(rows: &[TriHybRow], path: &Path) -> SonicResult<()> {
 
 /// Anti-aliased zero-phase audio decimator (Scripps Triton `decimatewav.m` / `decimateX.m` parity).
 /// Applies a zero-phase lowpass filter at `0.45 * (src_sr / factor)` before downsampling by `factor`.
-pub fn decimate_signal(samples: &[f64], src_sr: f64, factor: usize) -> SonicResult<(Vec<f64>, f64)> {
+pub fn decimate_signal(
+    samples: &[f64],
+    src_sr: f64,
+    factor: usize,
+) -> SonicResult<(Vec<f64>, f64)> {
     if factor <= 1 {
         return Ok((samples.to_vec(), src_sr));
     }
@@ -274,7 +281,9 @@ mod soundscape_tests {
                 detrend_mean: true,
             },
             &CalibrationMode::Uncalibrated,
-            SampleRepresentation::RawAdcCounts { bits_per_sample: 16 },
+            SampleRepresentation::RawAdcCounts {
+                bits_per_sample: 16,
+            },
         )
         .unwrap();
 
@@ -292,12 +301,24 @@ mod soundscape_tests {
         assert_eq!(dec.len(), 5000);
         // RMS of surviving 500 Hz tone alone should be ~200/sqrt(2) = 141.4 (not 200 if 8 kHz aliased!)
         let rms = (dec[500..4500].iter().map(|&v| v * v).sum::<f64>() / 4000.0).sqrt();
-        assert!((rms - 141.42).abs() < 3.0, "Anti-aliasing check failed: rms={}", rms);
+        assert!(
+            (rms - 141.42).abs() < 3.0,
+            "Anti-aliasing check failed: rms={}",
+            rms
+        );
 
         // TriHyb batch HMS + CSV export
         let rows = compute_trihyb_hms_batch(&[
-            ("file_A.wav".into(), pct.freqs_hz.clone(), pct.l50_db.clone()),
-            ("file_B.wav".into(), pct.freqs_hz.clone(), pct.l10_db.clone()),
+            (
+                "file_A.wav".into(),
+                pct.freqs_hz.clone(),
+                pct.l50_db.clone(),
+            ),
+            (
+                "file_B.wav".into(),
+                pct.freqs_hz.clone(),
+                pct.l10_db.clone(),
+            ),
         ]);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].bins.len(), hms.len());
@@ -327,6 +348,9 @@ mod soundscape_tests {
         let p_sum: f64 = seam.iter().map(|b| 10.0_f64.powf(b.level_db / 10.0)).sum();
         let span = seam.last().unwrap().high_hz - seam.first().unwrap().low_hz;
         let err_db = (10.0 * (p_sum / span).log10()).abs();
-        assert!(err_db < 0.01, "HMS 435 Hz seam excess error too large: {err_db:.5} dB");
+        assert!(
+            err_db < 0.01,
+            "HMS 435 Hz seam excess error too large: {err_db:.5} dB"
+        );
     }
 }

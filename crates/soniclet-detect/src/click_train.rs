@@ -165,11 +165,7 @@ fn association_chi2(
                 best_k = k;
             }
         }
-        let sigma_ici = train
-            .ici_var_ms2
-            .sqrt()
-            .max(ici * 0.10)
-            .max(1.5);
+        let sigma_ici = train.ici_var_ms2.sqrt().max(ici * 0.10).max(1.5);
         let z = best_err / sigma_ici;
         let miss_pen = (best_k - 1) as f64 * 1.25;
         (z * z + miss_pen, dt_ms / best_k as f64)
@@ -361,7 +357,8 @@ pub fn run_mht_click_train_detector(
                 if let Some(prev_ici) = tr.est_ici_ms {
                     let err = eff_ici - prev_ici;
                     tr.est_ici_ms = Some(0.75 * prev_ici + 0.25 * eff_ici);
-                    tr.ici_var_ms2 = (0.75 * tr.ici_var_ms2 + 0.25 * err * err).clamp(1.0, 250_000.0);
+                    tr.ici_var_ms2 =
+                        (0.75 * tr.ici_var_ms2 + 0.25 * err * err).clamp(1.0, 250_000.0);
                 } else {
                     tr.est_ici_ms = Some(eff_ici);
                     tr.ici_var_ms2 = (eff_ici * 0.12).powi(2).max(2.0);
@@ -437,7 +434,8 @@ pub fn run_mht_click_train_detector(
         }
         let mut icis = Vec::with_capacity(tr.click_indices.len().saturating_sub(1));
         for w in tr.click_indices.windows(2) {
-            let dt_ms = (clicks[w[1]].click.peak_time_sec - clicks[w[0]].click.peak_time_sec) * 1000.0;
+            let dt_ms =
+                (clicks[w[1]].click.peak_time_sec - clicks[w[0]].click.peak_time_sec) * 1000.0;
             if dt_ms > 0.0 {
                 icis.push(dt_ms);
             }
@@ -469,8 +467,12 @@ pub fn run_mht_click_train_detector(
             Some(bearings.iter().sum::<f64>() / bearings.len() as f64)
         };
 
-        let start_sec = clicks[*tr.click_indices.first().unwrap()].click.peak_time_sec;
-        let end_sec = clicks[*tr.click_indices.last().unwrap()].click.peak_time_sec;
+        let start_sec = clicks[*tr.click_indices.first().unwrap()]
+            .click
+            .peak_time_sec;
+        let end_sec = clicks[*tr.click_indices.last().unwrap()]
+            .click
+            .peak_time_sec;
         let mean_chi2 = tr.cost_sum / tr.click_indices.len().max(1) as f64;
         let conf = (1.0 / (1.0 + 0.25 * mean_chi2 + ici_cv)).clamp(0.05, 0.99);
 
@@ -541,7 +543,10 @@ pub fn reclassify_click_trains_offline(
 
         let species = if (105.0..=155.0).contains(&fpk) {
             "NBHF_Porpoise_Kogia"
-        } else if (24.0..=60.0).contains(&fpk) && mean_sweep >= 2.5 && (120.0..=700.0).contains(&ici) {
+        } else if (24.0..=60.0).contains(&fpk)
+            && mean_sweep >= 2.5
+            && (120.0..=700.0).contains(&ici)
+        {
             "BeakedWhale_FM"
         } else if (1.5..=16.0).contains(&fpk) && (300.0..=2_500.0).contains(&ici) {
             "SpermWhale_Train"
@@ -613,11 +618,21 @@ mod tests {
         }
         // Animal B: 8 clicks @ 65 ms ICI, 58 kHz, bearing 125 deg (interleaved in time with Animal A!)
         for k in 0..8usize {
-            clicks.push(make_click(0.115 + k as f64 * 0.065, 58.0, 0.65, Some(125.0)));
+            clicks.push(make_click(
+                0.115 + k as f64 * 0.065,
+                58.0,
+                0.65,
+                Some(125.0),
+            ));
         }
         // 3 trailing multipath echoes 0.9 ms after Animal A clicks #0, #3, #6 (-8 dB quieter)
         for &k in &[0usize, 3, 6] {
-            clicks.push(make_click(0.100 + k as f64 * 0.040 + 0.0009, 35.0, 0.25, Some(42.0)));
+            clicks.push(make_click(
+                0.100 + k as f64 * 0.040 + 0.0009,
+                35.0,
+                0.25,
+                Some(42.0),
+            ));
         }
 
         let res = run_mht_click_train_detector(&mut clicks, &MhtClickTrainConfig::default());
@@ -651,7 +666,11 @@ mod tests {
         let mut pure_clicks = 0usize;
         let mut total_assigned = 0usize;
         for tr in &res.trains {
-            let target_f = if tr.mean_peak_freq_khz < 46.0 { 35.0 } else { 58.0 };
+            let target_f = if tr.mean_peak_freq_khz < 46.0 {
+                35.0
+            } else {
+                58.0
+            };
             for &ci in &tr.click_indices {
                 total_assigned += 1;
                 if (clicks[ci].click.peak_freq_hz / 1000.0 - target_f).abs() < 5.0 {

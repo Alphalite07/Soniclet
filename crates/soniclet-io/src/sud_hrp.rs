@@ -47,7 +47,10 @@ pub fn inspect_sud_bytes(bytes: &[u8]) -> SonicResult<SudHeaderInfo> {
 
     let is_sud_magic = &bytes[0..3] == b"SUD"
         || bytes.starts_with(b"<Sud")
-        || bytes.starts_with(b"<?xml") && bytes[..bytes.len().min(512)].windows(4).any(|w| w == b"Sud ");
+        || bytes.starts_with(b"<?xml")
+            && bytes[..bytes.len().min(512)]
+                .windows(4)
+                .any(|w| w == b"Sud ");
     if !is_sud_magic {
         return Err(SonicError::HeaderParse {
             path: PathBuf::from("<sud>"),
@@ -93,7 +96,8 @@ pub fn inspect_sud_bytes(bytes: &[u8]) -> SonicResult<SudHeaderInfo> {
         .unwrap_or(16);
 
     // Locate payload after binary 16-byte header or after closing `</Sud>` / `DATA` marker
-    let payload_offset = if let Some(pos) = bytes[..scan_len].windows(4).position(|w| w == b"DATA") {
+    let payload_offset = if let Some(pos) = bytes[..scan_len].windows(4).position(|w| w == b"DATA")
+    {
         (pos + 4).min(bytes.len())
     } else if let Some(pos) = header_text.find("</Sud>") {
         (pos + 6).min(bytes.len())

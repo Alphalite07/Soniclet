@@ -179,7 +179,10 @@ pub fn compute_spwvd(samples: &[f64], sr: f64, cfg: &SpwvdConfig) -> SpwvdResult
         }
     }
 
-    let times_ms: Vec<f64> = centers.iter().map(|&idx| (idx as f64 / sr) * 1000.0).collect();
+    let times_ms: Vec<f64> = centers
+        .iter()
+        .map(|&idx| (idx as f64 / sr) * 1000.0)
+        .collect();
     let freqs_khz: Vec<f64> = (0..n_freq)
         .map(|k| (k as f64 * (sr * 0.5) / n_freq as f64) / 1000.0)
         .collect();
@@ -348,8 +351,8 @@ mod tests {
 
         let unsm_ratio = unsmoothed.power_db[mid_col * 128 + k_auto]
             - unsmoothed.power_db[mid_col * 128 + k_cross];
-        let sm_ratio = smoothed.power_db[mid_col * 128 + k_auto]
-            - smoothed.power_db[mid_col * 128 + k_cross];
+        let sm_ratio =
+            smoothed.power_db[mid_col * 128 + k_auto] - smoothed.power_db[mid_col * 128 + k_cross];
         assert!(
             sm_ratio - unsm_ratio > 12.0,
             "Expected >12 dB cross-term suppression vs unsmoothed WVD: unsmoothed={unsm_ratio:.1} dB, smoothed={sm_ratio:.1} dB"

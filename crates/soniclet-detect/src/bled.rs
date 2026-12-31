@@ -1,6 +1,6 @@
 use crate::types::{merge_spans, DetectionEvent};
-use soniclet_dsp::SpectrogramResult;
 use serde::{Deserialize, Serialize};
+use soniclet_dsp::SpectrogramResult;
 
 /// Raven Pro Band-Limited Energy Detector (BLED) configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,8 +114,8 @@ pub fn run_bled(spec: &SpectrogramResult, cfg: &BledConfig) -> Vec<DetectionEven
 
     let half_win =
         (((cfg.background_window_sec / dt) * 0.5).round().max(4.0) as usize).min(spec.ntime);
-    let guard_half = (((cfg.min_duration_sec.max(0.5) / dt) * 0.5).round() as usize)
-        .min(half_win / 2);
+    let guard_half =
+        (((cfg.min_duration_sec.max(0.5) / dt) * 0.5).round() as usize).min(half_win / 2);
     let mut snr_series = Vec::with_capacity(spec.ntime);
     let mut scratch = Vec::with_capacity((2 * half_win + 1).min(spec.ntime));
 

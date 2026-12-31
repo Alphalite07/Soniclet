@@ -14,7 +14,9 @@ pub mod segmentation;
 pub mod self_test;
 pub mod similarity;
 
-pub use agile::{train_agile_classifier, AgileModel, AgileTrainConfig, AgileTrainOutput, EpochMetrics};
+pub use agile::{
+    train_agile_classifier, AgileModel, AgileTrainConfig, AgileTrainOutput, EpochMetrics,
+};
 pub use birdnet::{scan_audio_with_onnx, BirdNetScanConfig, GeoTemporalFilter};
 pub use cnn::{train_spec_cnn, SpecCnnConfig, SpecCnnModel, SpecCnnOutput};
 pub use error::{AiError, AiResult};

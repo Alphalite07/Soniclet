@@ -1,5 +1,5 @@
-use soniclet_core::{SonicError, SonicResult};
 use serde::{Deserialize, Serialize};
+use soniclet_core::{SonicError, SonicResult};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -160,10 +160,7 @@ pub fn sniff_bytes(buf: &[u8]) -> ContainerKind {
     // 11. Ocean Instruments SoundTrap `.sud`
     if &buf[0..3] == b"SUD"
         || buf.starts_with(b"<Sud")
-        || (buf.starts_with(b"<?xml")
-            && buf[..buf.len().min(512)]
-                .windows(4)
-                .any(|w| w == b"Sud "))
+        || (buf.starts_with(b"<?xml") && buf[..buf.len().min(512)].windows(4).any(|w| w == b"Sud "))
     {
         return ContainerKind::SoundTrapSud;
     }

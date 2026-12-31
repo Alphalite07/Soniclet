@@ -80,7 +80,9 @@ where
     .map_err(|e| format!("Background DSP task failed: {e}"))?
 }
 
-fn lock_engine<'a>(state: &'a State<'a, AppState>) -> Result<std::sync::MutexGuard<'a, SonicletEngine>, String> {
+fn lock_engine<'a>(
+    state: &'a State<'a, AppState>,
+) -> Result<std::sync::MutexGuard<'a, SonicletEngine>, String> {
     state
         .engine
         .lock()
@@ -142,7 +144,11 @@ async fn load_demo_clip(
         1 => "01_bottlenose_dolphin_dclde2011.wav",
         2 => "02_cape_cod_whale_stereo_dclde2027.flac",
         3 => "03_forest_bird_chorus_maad.ogg",
-        other => return Err(format!("Unknown demo clip index {other} (expected 1, 2, or 3)")),
+        other => {
+            return Err(format!(
+                "Unknown demo clip index {other} (expected 1, 2, or 3)"
+            ))
+        }
     };
 
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -156,7 +162,13 @@ async fn load_demo_clip(
         for _ in 0..5 {
             if let Some(dir) = cur {
                 candidates.push(dir.join("assets").join("demo").join(filename));
-                candidates.push(dir.join("ui").join("public").join("assets").join("demo").join(filename));
+                candidates.push(
+                    dir.join("ui")
+                        .join("public")
+                        .join("assets")
+                        .join("demo")
+                        .join(filename),
+                );
                 cur = dir.parent().map(Path::to_path_buf);
             } else {
                 break;
@@ -168,7 +180,13 @@ async fn load_demo_clip(
         for _ in 0..4 {
             if let Some(dir) = cur {
                 candidates.push(dir.join("assets").join("demo").join(filename));
-                candidates.push(dir.join("ui").join("public").join("assets").join("demo").join(filename));
+                candidates.push(
+                    dir.join("ui")
+                        .join("public")
+                        .join("assets")
+                        .join("demo")
+                        .join(filename),
+                );
                 cur = dir.parent().map(Path::to_path_buf);
             } else {
                 break;
@@ -179,7 +197,9 @@ async fn load_demo_clip(
     let found = candidates
         .into_iter()
         .find(|p| p.is_file())
-        .ok_or_else(|| format!("Bundled demo clip '{filename}' not found in resource or workspace directories"))?;
+        .ok_or_else(|| {
+            format!("Bundled demo clip '{filename}' not found in resource or workspace directories")
+        })?;
 
     let fname_owned = filename.to_string();
     run_engine_blocking_and_sync(&state, move |eng| {
@@ -481,7 +501,10 @@ async fn decimate_audio_wav_bytes(
     channel: usize,
     factor: usize,
 ) -> Result<Response, String> {
-    let bytes = run_engine_blocking(&state, move |eng| eng.decimate_audio_wav_bytes(channel, factor)).await?;
+    let bytes = run_engine_blocking(&state, move |eng| {
+        eng.decimate_audio_wav_bytes(channel, factor)
+    })
+    .await?;
     Ok(Response::new(bytes))
 }
 
@@ -933,12 +956,20 @@ fn save_user_settings_file(app: tauri::AppHandle, json: String) -> Result<String
         .map_err(|e| format!("Invalid settings JSON: {e}"))?;
     let settings_path = resolve_user_settings_path(&app);
     if let Some(parent) = settings_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create settings directory '{}': {e}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Failed to create settings directory '{}': {e}",
+                parent.display()
+            )
+        })?;
     }
     let bytes = json.len();
-    std::fs::write(&settings_path, json.as_bytes())
-        .map_err(|e| format!("Failed to write settings '{}': {e}", settings_path.display()))?;
+    std::fs::write(&settings_path, json.as_bytes()).map_err(|e| {
+        format!(
+            "Failed to write settings '{}': {e}",
+            settings_path.display()
+        )
+    })?;
     serde_json::to_string(&serde_json::json!({
         "path": settings_path.to_string_lossy().to_string(),
         "bytes": bytes,
@@ -1123,7 +1154,9 @@ fn open_bundled_pdf(app: tauri::AppHandle, filename: String) -> Result<String, S
     let found = candidates
         .into_iter()
         .find(|p| p.is_file())
-        .ok_or_else(|| format!("Bundled PDF '{clean}' not found in executable, resource, or docs directories"))?;
+        .ok_or_else(|| {
+            format!("Bundled PDF '{clean}' not found in executable, resource, or docs directories")
+        })?;
     let path_str = found.to_string_lossy().to_string();
     app.opener()
         .open_path(&path_str, None::<&str>)
@@ -1158,7 +1191,9 @@ async fn batch_process_folder(folder: String, method: String) -> Result<String, 
         if !dir.is_dir() {
             return Err(format!("Folder does not exist: '{folder}'"));
         }
-        let exts = ["wav", "xwav", "flac", "mp3", "ogg", "m4a", "aac", "aiff", "aif"];
+        let exts = [
+            "wav", "xwav", "flac", "mp3", "ogg", "m4a", "aac", "aiff", "aif",
+        ];
         let mut files: Vec<PathBuf> = Vec::new();
         let entries = std::fs::read_dir(&dir)
             .map_err(|e| format!("Failed to read directory '{folder}': {e}"))?;

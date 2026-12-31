@@ -158,7 +158,8 @@ pub fn run_disk_streaming_producer(
     // Keep ring buffer at unity gain; live volume is applied in real time inside cpal callback!
     let mut unity_settings = req.settings;
     unity_settings.volume = 1.0;
-    let mut proc = StreamingPlaybackProcessor::from_anchor(&anchor_clean, sr, target_sr, unity_settings);
+    let mut proc =
+        StreamingPlaybackProcessor::from_anchor(&anchor_clean, sr, target_sr, unity_settings);
 
     let chunk_frames = ((2.0 * sr).round() as u64).clamp(4096, 240_000);
     let mut total_pushed = 0usize;
@@ -324,10 +325,7 @@ impl AudioWorker {
                             let res = capture
                                 .start_monitoring(ring_seconds)
                                 .map(|()| {
-                                    format!(
-                                        "{} ({} Hz)",
-                                        capture.device_name, capture.sample_rate
-                                    )
+                                    format!("{} ({} Hz)", capture.device_name, capture.sample_rate)
                                 })
                                 .map_err(|e| e.to_string());
                             let _ = reply.send(res);
@@ -536,10 +534,25 @@ mod tests {
 
     #[test]
     fn continuous_disk_streaming_streams_65s_in_1mb_ring_with_zero_dropouts() {
-        let real_path = Path::new("../../recording/9775.260410180001.wav");
-        let fallback = Path::new("../../validation_data/dclde2013/NOPP6_EST_20090328_000000_CH10.wav");
-        let path = if real_path.exists() {
-            real_path
+        let local_recording = std::fs::read_dir("../../recording").ok().and_then(|rd| {
+            let mut wavs: Vec<std::path::PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+                })
+                .collect();
+            wavs.sort();
+            wavs.into_iter().next()
+        });
+        let fallback =
+            Path::new("../../validation_data/dclde2013/NOPP6_EST_20090328_000000_CH10.wav");
+        let path_owned;
+        let path = if let Some(p) = local_recording {
+            path_owned = p;
+            path_owned.as_path()
         } else if fallback.exists() {
             fallback
         } else {
@@ -567,7 +580,8 @@ mod tests {
         };
         let ring_c = ring.clone();
         let stop_c = stop.clone();
-        let handle = thread::spawn(move || run_disk_streaming_producer(req, ring_c, 48_000.0, stop_c));
+        let handle =
+            thread::spawn(move || run_disk_streaming_producer(req, ring_c, 48_000.0, stop_c));
 
         let mut drained = 0usize;
         let mut scratch = vec![0.0f32; 4096];

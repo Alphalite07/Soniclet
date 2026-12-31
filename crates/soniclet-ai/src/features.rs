@@ -42,7 +42,12 @@ pub fn resample_linear(samples: &[f64], src_sr: f64, dst_sr: f64) -> Vec<f32> {
             let (ia, ib) = (a.floor() as usize, b.ceil() as usize);
             let mut sum = 0.0;
             let mut wsum = 0.0;
-            for (j, &s) in samples.iter().enumerate().take(ib.min(samples.len())).skip(ia) {
+            for (j, &s) in samples
+                .iter()
+                .enumerate()
+                .take(ib.min(samples.len()))
+                .skip(ia)
+            {
                 let lo = (j as f64).max(a);
                 let hi = ((j + 1) as f64).min(b);
                 if hi > lo {
@@ -213,7 +218,8 @@ pub fn extract_mel_patch_2d_with_pcen(
 
     let default_cfg = PcenConfig::default();
     let cfg = pcen_cfg.unwrap_or(&default_cfg);
-    let pcen_spec = match compute_pcen_spectrogram(samples, sample_rate, effective_nfft, 50.0, cfg) {
+    let pcen_spec = match compute_pcen_spectrogram(samples, sample_rate, effective_nfft, 50.0, cfg)
+    {
         Ok(s) => s,
         Err(_) => return vec![0.0; n_mels * target_width],
     };

@@ -98,7 +98,10 @@ pub fn localize_2d_tdoa(
     for &scale in &[2.0, 6.0] {
         for k in 0..8 {
             let ang = (k as f64) * std::f64::consts::TAU / 8.0;
-            seeds.push([cx + scale * radius * ang.cos(), cy + scale * radius * ang.sin()]);
+            seeds.push([
+                cx + scale * radius * ang.cos(),
+                cy + scale * radius * ang.sin(),
+            ]);
         }
     }
 
@@ -112,12 +115,7 @@ pub fn localize_2d_tdoa(
     best
 }
 
-fn gauss_newton_2d(
-    xy: &[[f64; 2]],
-    dt_rel: &[f64],
-    c: f64,
-    init: [f64; 2],
-) -> Localization2D {
+fn gauss_newton_2d(xy: &[[f64; 2]], dt_rel: &[f64], c: f64, init: [f64; 2]) -> Localization2D {
     let m = dt_rel.len();
     let mut x = init[0];
     let mut y = init[1];
@@ -162,9 +160,7 @@ fn gauss_newton_2d(
 
         for i in 0..m {
             let hi = xy[i + 1];
-            let di = ((x - hi[0]).powi(2) + (y - hi[1]).powi(2))
-                .sqrt()
-                .max(1e-9);
+            let di = ((x - hi[0]).powi(2) + (y - hi[1]).powi(2)).sqrt().max(1e-9);
             let jx = (x - hi[0]) / (c * di) - g0x;
             let jy = (y - hi[1]) / (c * di) - g0y;
             jtj00 += jx * jx;
@@ -215,9 +211,7 @@ fn gauss_newton_2d(
     let (mut j00, mut j01, mut j11) = (0.0_f64, 0.0_f64, 0.0_f64);
     for i in 0..m {
         let hi = xy[i + 1];
-        let di = ((x - hi[0]).powi(2) + (y - hi[1]).powi(2))
-            .sqrt()
-            .max(1e-9);
+        let di = ((x - hi[0]).powi(2) + (y - hi[1]).powi(2)).sqrt().max(1e-9);
         let jx = (x - hi[0]) / (c * di) - g0x;
         let jy = (y - hi[1]) / (c * di) - g0y;
         j00 += jx * jx;
@@ -228,15 +222,24 @@ fn gauss_newton_2d(
     let det = j00 * j11 - j01 * j01;
     let (semi_maj, semi_min, ang, warn) = if det.abs() > 1e-24 {
         let var = sigma_tau * sigma_tau;
-        let (a, b, theta) = ellipse_95_from_cov2(j11 * var / det, -j01 * var / det, j00 * var / det);
+        let (a, b, theta) =
+            ellipse_95_from_cov2(j11 * var / det, -j01 * var / det, j00 * var / det);
         let w = if a > 500.0 {
-            Some(format!("Poor 2D array geometry: 95% ellipse semi-major = {:.1} m", a))
+            Some(format!(
+                "Poor 2D array geometry: 95% ellipse semi-major = {:.1} m",
+                a
+            ))
         } else {
             None
         };
         (a, b, theta, w)
     } else {
-        (9999.0, 9999.0, 0.0, Some("Singular 2D TDOA Jacobian (degenerate geometry)".into()))
+        (
+            9999.0,
+            9999.0,
+            0.0,
+            Some("Singular 2D TDOA Jacobian (degenerate geometry)".into()),
+        )
     };
 
     Localization2D {
@@ -264,10 +267,20 @@ pub fn delay_and_sum_beamform(
     sound_speed_mps: f64,
 ) -> Vec<f64> {
     let n_ch = channels.len().min(hydrophone_x_m.len());
-    if n_ch == 0 || !sr.is_finite() || sr <= 0.0 || !sound_speed_mps.is_finite() || sound_speed_mps <= 0.0 {
+    if n_ch == 0
+        || !sr.is_finite()
+        || sr <= 0.0
+        || !sound_speed_mps.is_finite()
+        || sound_speed_mps <= 0.0
+    {
         return Vec::new();
     }
-    let n_samps = channels.iter().take(n_ch).map(|c| c.len()).min().unwrap_or(0);
+    let n_samps = channels
+        .iter()
+        .take(n_ch)
+        .map(|c| c.len())
+        .min()
+        .unwrap_or(0);
     if n_samps == 0 {
         return Vec::new();
     }
@@ -602,11 +615,7 @@ pub fn localize_3d_tdoa_with_uncertainty(
         .fold(1.0_f64, f64::max);
 
     // Multi-start seeds symmetrically exploring BOTH below-array (-z) and above-array (+z)
-    let mut seeds = vec![
-        [cx, cy, cz - radius],
-        [cx, cy, cz + radius],
-        [cx, cy, cz],
-    ];
+    let mut seeds = vec![[cx, cy, cz - radius], [cx, cy, cz + radius], [cx, cy, cz]];
     for &scale in &[2.0_f64, 6.0, 15.0] {
         for &elev_deg in &[-45.0_f64, 0.0, 45.0] {
             let el = elev_deg.to_radians();
@@ -637,10 +646,9 @@ pub fn localize_3d_tdoa_with_uncertainty(
             sigma_c_mps,
         );
         if let Some(existing) = distinct_roots.iter_mut().find(|r| {
-            let dist = ((r.x_m - sol.x_m).powi(2)
-                + (r.y_m - sol.y_m).powi(2)
-                + (r.z_m - sol.z_m).powi(2))
-            .sqrt();
+            let dist =
+                ((r.x_m - sol.x_m).powi(2) + (r.y_m - sol.y_m).powi(2) + (r.z_m - sol.z_m).powi(2))
+                    .sqrt();
             dist < 1.0
         }) {
             if sol.residual_ms < existing.residual_ms {
@@ -733,11 +741,10 @@ fn lm_solve_3d(
     let mut iterations = 0usize;
 
     let eval_cost = |px: f64, py: f64, pz: f64| -> (f64, Vec<f64>) {
-        let d0 = ((px - hyds[0][0]).powi(2)
-            + (py - hyds[0][1]).powi(2)
-            + (pz - hyds[0][2]).powi(2))
-        .sqrt()
-        .max(1e-9);
+        let d0 =
+            ((px - hyds[0][0]).powi(2) + (py - hyds[0][1]).powi(2) + (pz - hyds[0][2]).powi(2))
+                .sqrt()
+                .max(1e-9);
         let mut r = Vec::with_capacity(m);
         let mut cost = 0.0;
         for i in 0..m {
@@ -756,11 +763,9 @@ fn lm_solve_3d(
 
     for iter in 1..=120 {
         iterations = iter;
-        let d0 = ((x - hyds[0][0]).powi(2)
-            + (y - hyds[0][1]).powi(2)
-            + (z - hyds[0][2]).powi(2))
-        .sqrt()
-        .max(1e-9);
+        let d0 = ((x - hyds[0][0]).powi(2) + (y - hyds[0][1]).powi(2) + (z - hyds[0][2]).powi(2))
+            .sqrt()
+            .max(1e-9);
         let g0 = [
             (x - hyds[0][0]) / (c * d0),
             (y - hyds[0][1]) / (c * d0),
@@ -821,12 +826,14 @@ fn lm_solve_3d(
     }
 
     // Compute dimensionless GDOP from unit-vector difference matrix H
-    let d0 = ((x - hyds[0][0]).powi(2)
-        + (y - hyds[0][1]).powi(2)
-        + (z - hyds[0][2]).powi(2))
-    .sqrt()
-    .max(1e-9);
-    let u0 = [(x - hyds[0][0]) / d0, (y - hyds[0][1]) / d0, (z - hyds[0][2]) / d0];
+    let d0 = ((x - hyds[0][0]).powi(2) + (y - hyds[0][1]).powi(2) + (z - hyds[0][2]).powi(2))
+        .sqrt()
+        .max(1e-9);
+    let u0 = [
+        (x - hyds[0][0]) / d0,
+        (y - hyds[0][1]) / d0,
+        (z - hyds[0][2]) / d0,
+    ];
     let mut hth = [[0.0_f64; 3]; 3];
     for hi in hyds.iter().skip(1) {
         let di = ((x - hi[0]).powi(2) + (y - hi[1]).powi(2) + (z - hi[2]).powi(2))
@@ -1007,9 +1014,7 @@ pub fn solve_tma_bearings(observations: &[TmaObservation]) -> Result<TmaResult, 
         (Some(s), None) => (s, (s.0, s.1, 180.0)),
         (None, Some(p)) => ((p.0, p.1, 180.0), p),
         (None, None) => {
-            return Err(
-                "TMA bearing rays are parallel/degenerate; cannot intersect target".into(),
-            )
+            return Err("TMA bearing rays are parallel/degenerate; cannot intersect target".into())
         }
     };
 
@@ -1021,7 +1026,8 @@ pub fn solve_tma_bearings(observations: &[TmaObservation]) -> Result<TmaResult, 
 
     let first = obs.first().unwrap();
     let last = obs.last().unwrap();
-    let range_m = ((primary.0 - last.boat_x_m).powi(2) + (primary.1 - last.boat_y_m).powi(2)).sqrt();
+    let range_m =
+        ((primary.0 - last.boat_x_m).powi(2) + (primary.1 - last.boat_y_m).powi(2)).sqrt();
 
     // Perpendicular distance from vessel track line (first -> last) to target
     let vx = last.boat_x_m - first.boat_x_m;
@@ -1071,7 +1077,12 @@ pub fn solve_tma_bearings(observations: &[TmaObservation]) -> Result<TmaResult, 
         };
         (a, b, th, w)
     } else {
-        (9999.0, 9999.0, 0.0, Some("Poor bearing-crossing geometry".into()))
+        (
+            9999.0,
+            9999.0,
+            0.0,
+            Some("Poor bearing-crossing geometry".into()),
+        )
     };
 
     Ok(TmaResult {
@@ -1245,7 +1256,9 @@ pub fn estimate_multipath_range_with_depth(
     }
 
     // 1. O(N log N) exact normalized autocorrelation magnitude |R(lag)| via zero-padded FFT
-    let acf_nfft = (n_use + max_lag + 1).next_power_of_two().clamp(256, 131_072);
+    let acf_nfft = (n_use + max_lag + 1)
+        .next_power_of_two()
+        .clamp(256, 131_072);
     let mut fft_buf = vec![(0.0_f64, 0.0_f64); acf_nfft];
     for (i, &v) in x.iter().enumerate() {
         fft_buf[i].0 = v;
@@ -1361,7 +1374,10 @@ pub fn estimate_multipath_range_with_depth(
     let range_bounds_m = if known_source_depth_m.is_some() {
         [slant_range_m, slant_range_m]
     } else {
-        [(depth_lo / sin_g).max(depth_lo), (depth_hi / sin_g).max(depth_hi)]
+        [
+            (depth_lo / sin_g).max(depth_lo),
+            (depth_hi / sin_g).max(depth_hi),
+        ]
     };
 
     let note = if known_source_depth_m.is_some() {
@@ -1384,7 +1400,10 @@ pub fn estimate_multipath_range_with_depth(
         confidence: sanitize_f64(confidence),
         note,
         grazing_angle_deg: sanitize_f64(grazing_angle_deg),
-        range_bounds_m: [sanitize_f64(range_bounds_m[0]), sanitize_f64(range_bounds_m[1])],
+        range_bounds_m: [
+            sanitize_f64(range_bounds_m[0]),
+            sanitize_f64(range_bounds_m[1]),
+        ],
     }
 }
 
@@ -1757,7 +1776,9 @@ mod tests {
         let mut rng: u64 = 1234567;
         let noise: Vec<f64> = (0..n)
             .map(|_| {
-                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 (((rng >> 33) as f64) / (u32::MAX as f64) - 0.5) * 0.05
             })
             .collect();

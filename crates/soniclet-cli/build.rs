@@ -6,10 +6,7 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("../../assets/logo.ico")
             .set("ProductName", "Soniclet")
-            .set(
-                "FileDescription",
-                "Soniclet Bioacoustics & Marine PAM CLI",
-            )
+            .set("FileDescription", "Soniclet Bioacoustics & Marine PAM CLI")
             .set("FileVersion", "1.0.0.0")
             .set("ProductVersion", "1.0.0.0")
             .set("CompanyName", "Anbu Saravanan")

@@ -1,6 +1,6 @@
-use soniclet_detect::DetectionEvent;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use soniclet_detect::DetectionEvent;
 
 /// Human-in-the-loop Active Learning verification state (Raven Intelligence paradigm).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

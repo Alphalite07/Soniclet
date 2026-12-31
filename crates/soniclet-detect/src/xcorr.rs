@@ -1,8 +1,8 @@
 use crate::types::DetectionEvent;
-use soniclet_dsp::SpectrogramResult;
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use soniclet_dsp::SpectrogramResult;
 
 /// Raven Pro / Bioacoustics-Suite 2D Spectrogram Cross-Correlation (Template Matching) config.
 #[derive(Debug, Clone, Serialize, Deserialize)]

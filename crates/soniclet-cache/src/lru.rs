@@ -158,7 +158,6 @@ where
             })
             .unwrap_or_default()
     }
-
 }
 
 /// Drop stale queue tombstones so repeated `get`s cannot grow the order

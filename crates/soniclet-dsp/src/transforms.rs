@@ -86,7 +86,10 @@ pub fn compute_morlet_scalogram(
 
     let time_indices: Vec<usize> = (0..n).step_by(stride).collect();
     let ntime = time_indices.len();
-    let times_sec: Vec<f64> = time_indices.iter().map(|&i| i as f64 / sample_rate).collect();
+    let times_sec: Vec<f64> = time_indices
+        .iter()
+        .map(|&i| i as f64 / sample_rate)
+        .collect();
 
     let mut magnitude_db_f32 = vec![0.0_f32; ntime * nfreq];
     let mut filt_spec = r2c.make_output_vec();
@@ -184,7 +187,11 @@ pub struct CepstrogramResult {
 /// Returns the first `nfft / 2 + 1` quefrency bins (in samples `0..=nfft/2`).
 pub fn compute_power_cepstrum(frame: &[f64], nfft: usize) -> Vec<f64> {
     let nfft = nfft.max(16);
-    let nfft = if nfft.is_multiple_of(2) { nfft } else { nfft + 1 };
+    let nfft = if nfft.is_multiple_of(2) {
+        nfft
+    } else {
+        nfft + 1
+    };
     let mut planner = RealFftPlanner::<f64>::new();
     let r2c = planner.plan_fft_forward(nfft);
     let c2r = planner.plan_fft_inverse(nfft);
@@ -217,7 +224,10 @@ pub fn compute_power_cepstrum(frame: &[f64], nfft: usize) -> Vec<f64> {
     let _ = c2r.process_with_scratch(&mut log_spec, &mut cep, &mut scratch_i);
 
     let inv_n = 1.0 / nfft as f64;
-    cep.into_iter().take(nfft / 2 + 1).map(|v| v * inv_n).collect()
+    cep.into_iter()
+        .take(nfft / 2 + 1)
+        .map(|v| v * inv_n)
+        .collect()
 }
 
 /// Compute a Short-Time Power Cepstrogram across sliding frames.

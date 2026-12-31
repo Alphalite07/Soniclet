@@ -44,9 +44,7 @@ impl SonicletWasmEngine {
     }
 
     pub fn close_audio(&mut self) -> Result<String, JsValue> {
-        self.inner
-            .close_audio()
-            .map_err(|e| JsValue::from_str(&e))
+        self.inner.close_audio().map_err(|e| JsValue::from_str(&e))
     }
 
     pub fn set_calibration(
@@ -340,9 +338,7 @@ impl SonicletWasmEngine {
     }
 
     pub fn clear_caches(&mut self) -> Result<String, JsValue> {
-        self.inner
-            .clear_caches()
-            .map_err(|e| JsValue::from_str(&e))
+        self.inner.clear_caches().map_err(|e| JsValue::from_str(&e))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -561,7 +557,13 @@ impl SonicletWasmEngine {
         max_f0_hz: f64,
     ) -> Result<String, JsValue> {
         self.inner
-            .compute_pitch_contour(channel.unwrap_or(0), start_sec, span_sec, min_f0_hz, max_f0_hz)
+            .compute_pitch_contour(
+                channel.unwrap_or(0),
+                start_sec,
+                span_sec,
+                min_f0_hz,
+                max_f0_hz,
+            )
             .map_err(|e| JsValue::from_str(&e))
     }
 

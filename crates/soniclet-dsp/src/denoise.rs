@@ -39,7 +39,11 @@ pub fn spectral_gate_wiener(samples: &[f64], sample_rate: f64, cfg: &DenoiseConf
         return samples.to_vec();
     }
     let nfft = cfg.nfft.clamp(64, 16_384);
-    let nfft = if nfft.is_multiple_of(2) { nfft } else { nfft + 1 };
+    let nfft = if nfft.is_multiple_of(2) {
+        nfft
+    } else {
+        nfft + 1
+    };
     if samples.len() < nfft {
         return samples.to_vec();
     }

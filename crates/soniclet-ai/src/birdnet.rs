@@ -2,8 +2,8 @@ use crate::error::{AiError, AiResult};
 use crate::features::{extract_builtin_acoustic_embedding, extract_mel_patch_2d, resample_linear};
 use crate::manifest::{ModelInputKind, ModelManifest};
 use crate::onnx_runtime::{sigmoid, OnnxSession};
-use soniclet_detect::DetectionEvent;
 use serde::{Deserialize, Serialize};
+use soniclet_detect::DetectionEvent;
 use std::collections::HashSet;
 use std::f32::consts::PI;
 

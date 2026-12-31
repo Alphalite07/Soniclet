@@ -5,7 +5,7 @@ pub mod time;
 pub mod units;
 
 pub use error::{
-    SonicError, SonicResult, DiagnosticEntry, DiagnosticLog, DiagnosticSeverity, Subsystem,
+    DiagnosticEntry, DiagnosticLog, DiagnosticSeverity, SonicError, SonicResult, Subsystem,
 };
 pub use presets::{find_preset_by_id, list_regional_presets, RegionalPresetPack, SpeciesPreset};
 pub use provenance::{

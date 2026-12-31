@@ -814,8 +814,8 @@ where
             if scratch.len() < frames {
                 scratch.resize(frames, 0.0);
             }
-            let playing = shared.playing.load(Ordering::Relaxed)
-                && !ring.stop.load(Ordering::Relaxed);
+            let playing =
+                shared.playing.load(Ordering::Relaxed) && !ring.stop.load(Ordering::Relaxed);
             let read_n = if playing {
                 ring.pop_slice(&mut scratch[..frames])
             } else {
@@ -946,8 +946,8 @@ impl AudioPlayer {
 
     pub fn playhead_sec(&self) -> f64 {
         if let Some(ref ctx) = self.ctx {
-            let elapsed = (ctx.current_time() - self.started_ctx_time)
-                .clamp(0.0, self.duration_out_sec);
+            let elapsed =
+                (ctx.current_time() - self.started_ctx_time).clamp(0.0, self.duration_out_sec);
             self.start_sec + elapsed * self.speed
         } else {
             self.start_sec
@@ -986,7 +986,9 @@ impl AudioPlayer {
         let target_sr = ctx.sample_rate() as f64;
         let buf_f32 = prepare_playback_buffer(samples, source_sr, target_sr, settings);
         if buf_f32.is_empty() {
-            return Err(AudioPlaybackError::ConfigError("Empty playback buffer".into()));
+            return Err(AudioPlaybackError::ConfigError(
+                "Empty playback buffer".into(),
+            ));
         }
         let audio_buf = ctx
             .create_buffer(1, buf_f32.len() as u32, target_sr as f32)
@@ -1253,6 +1255,9 @@ mod tests {
         }
         assert_eq!(pushed, total_samples);
         assert_eq!(popped, total_samples);
-        assert_eq!(ring.consumed_samples.load(Ordering::Relaxed) as usize, total_samples);
+        assert_eq!(
+            ring.consumed_samples.load(Ordering::Relaxed) as usize,
+            total_samples
+        );
     }
 }

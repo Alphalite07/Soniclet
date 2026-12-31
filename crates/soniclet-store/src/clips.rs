@@ -33,10 +33,7 @@ pub fn export_detection_clips(
     let mut written = Vec::with_capacity(detections.len());
 
     // Detect if samples are normalized [-1, 1] or already raw ADC counts
-    let global_peak = samples
-        .iter()
-        .map(|v| v.abs())
-        .fold(0.0_f64, f64::max);
+    let global_peak = samples.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
     let scale = if global_peak <= 1.5 && global_peak > 0.0 {
         32767.0
     } else if global_peak > 32767.0 {
@@ -74,7 +71,12 @@ pub fn export_detection_clips(
         } else {
             &safe_label
         };
-        let fname = format!("clip_{:04}_{}_{:.2}s.wav", idx + 1, label_part, det.start_sec);
+        let fname = format!(
+            "clip_{:04}_{}_{:.2}s.wav",
+            idx + 1,
+            label_part,
+            det.start_sec
+        );
         let path = out_dir.join(fname);
 
         let slice = &samples[s0..s1];

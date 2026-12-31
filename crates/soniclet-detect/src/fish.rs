@@ -207,19 +207,30 @@ pub fn run_fish_chorus_detector(
 
     for (start_sec, end_sec, pk_snr) in merged {
         let f0 = times_sec.partition_point(|&t| t < start_sec);
-        let f1 = times_sec.partition_point(|&t| t <= end_sec).max(f0 + 1).min(n_frames);
+        let f1 = times_sec
+            .partition_point(|&t| t <= end_sec)
+            .max(f0 + 1)
+            .min(n_frames);
         let seg_env = &env_lin[f0..f1];
-        let mean_snr = (f0..f1)
-            .map(|k| env_db[k] - bg_series[k])
-            .sum::<f64>()
-            / (f1 - f0).max(1) as f64;
-        let pr = estimate_pulse_rate_hz(seg_env, env_sr, cfg.min_pulse_rate_hz, cfg.max_pulse_rate_hz);
+        let mean_snr =
+            (f0..f1).map(|k| env_db[k] - bg_series[k]).sum::<f64>() / (f1 - f0).max(1) as f64;
+        let pr = estimate_pulse_rate_hz(
+            seg_env,
+            env_sr,
+            cfg.min_pulse_rate_hz,
+            cfg.max_pulse_rate_hz,
+        );
 
         // Measure actual in-band peak frequency from the bout waveform
-        let samp0 = ((start_sec * sample_rate).floor() as usize).min(filtered.len().saturating_sub(1));
+        let samp0 =
+            ((start_sec * sample_rate).floor() as usize).min(filtered.len().saturating_sub(1));
         let samp1 = ((end_sec * sample_rate).ceil() as usize).min(filtered.len());
         let bout_slice = &filtered[samp0..samp1];
-        let nfft = bout_slice.len().clamp(64, 2048).next_power_of_two().min(2048);
+        let nfft = bout_slice
+            .len()
+            .clamp(64, 2048)
+            .next_power_of_two()
+            .min(2048);
         let peak_freq_hz = compute_welch_psd(
             bout_slice,
             sample_rate,
@@ -271,7 +282,12 @@ pub fn run_fish_chorus_detector(
     let pulse_rate_hz = if !bouts.is_empty() {
         bouts.iter().map(|b| b.pulse_rate_hz).sum::<f64>() / bouts.len() as f64
     } else {
-        estimate_pulse_rate_hz(&env_lin, env_sr, cfg.min_pulse_rate_hz, cfg.max_pulse_rate_hz)
+        estimate_pulse_rate_hz(
+            &env_lin,
+            env_sr,
+            cfg.min_pulse_rate_hz,
+            cfg.max_pulse_rate_hz,
+        )
     };
 
     FishChorusResult {
@@ -385,7 +401,12 @@ mod tests {
         }
 
         let res = run_fish_chorus_detector(&sig, fs, &FishChorusConfig::default());
-        assert_eq!(res.bouts.len(), 1, "Expected 1 fish chorus bout, got {:?}", res.bouts);
+        assert_eq!(
+            res.bouts.len(),
+            1,
+            "Expected 1 fish chorus bout, got {:?}",
+            res.bouts
+        );
         assert_eq!(res.events.len(), 1);
         assert!(
             (res.pulse_rate_hz - 8.0).abs() < 1.5,

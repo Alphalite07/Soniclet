@@ -382,7 +382,11 @@ mod tests {
 
         for pack in &packs {
             for p in &pack.presets {
-                assert!(!p.citation.trim().is_empty(), "Missing citation on {}", p.id);
+                assert!(
+                    !p.citation.trim().is_empty(),
+                    "Missing citation on {}",
+                    p.id
+                );
                 assert!(p.high_freq_hz > p.low_freq_hz, "Invalid band on {}", p.id);
             }
         }

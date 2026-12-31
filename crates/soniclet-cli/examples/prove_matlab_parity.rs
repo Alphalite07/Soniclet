@@ -33,7 +33,9 @@ fn main() {
     let n_samps = mref["triton_welch"]["n_samples"].as_u64().unwrap() as usize;
     let fs = src.meta.sample_rate as f64;
     let pager = PagedAudioEngine::with_default_budgets(Arc::clone(&src));
-    let samples = pager.read_cached_window(0, 0, n_samps).expect("read window");
+    let samples = pager
+        .read_cached_window(0, 0, n_samps)
+        .expect("read window");
 
     let cfg = SpectrogramConfig {
         nfft: 1024,
@@ -51,8 +53,9 @@ fn main() {
     )
     .expect("welch uncal");
 
-    let tf = TransferFunction::from_file(Path::new("validation_data/harp_cal/646_110729_A_HARP.tf"))
-        .expect("load HARP tf");
+    let tf =
+        TransferFunction::from_file(Path::new("validation_data/harp_cal/646_110729_A_HARP.tf"))
+            .expect("load HARP tf");
     let w_cal = compute_welch_psd(
         &samples,
         fs,
@@ -122,8 +125,8 @@ fn main() {
         bp5_max_err = bp5_max_err.max((r_db - m_db).abs());
     }
 
-    let lp5 = design_butterworth_sos(FilterBand::Lowpass { cutoff_hz: 150.0 }, 2_000.0, 5)
-        .expect("lp5");
+    let lp5 =
+        design_butterworth_sos(FilterBand::Lowpass { cutoff_hz: 150.0 }, 2_000.0, 5).expect("lp5");
     let lp_freqs: Vec<f64> = mref["matlab_butter5"]["lp_freqs_hz"]
         .as_array()
         .unwrap()

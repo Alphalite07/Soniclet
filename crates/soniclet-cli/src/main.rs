@@ -1,3 +1,5 @@
+use chrono::{Datelike, Timelike};
+use clap::{Parser, Subcommand, ValueEnum};
 use soniclet_ai::run_live_gold_standard_self_test;
 use soniclet_cache::PagedAudioEngine;
 use soniclet_core::{
@@ -7,15 +9,14 @@ use soniclet_core::{
 use soniclet_detect::{
     beamform_scan_response, chinese_whispers_cluster_clicks, classify_clicks_pamguard,
     classify_encounter, compute_detector_sanity_report, compute_reef_snap_ecology,
-    detect_and_mask_impulses,
-    estimate_sperm_whale_ipi, estimate_tdoa_bearing, extract_rocca_50_features,
-    generate_blue_whale_bcall_template, generate_fish_chorus_template, identify_click_trains,
-    localize_2d_tdoa, match_click_waveform_template, predict_whistle, reef_ecology_to_csv,
-    run_airgun_detector, run_bled, run_fin_whale_index, run_fish_chorus_detector, run_gpl_detector,
-    run_nonlinear_detector, run_right_whale_upsweep_detector, run_ship_detector,
-    run_spice_batch_detector, run_spice_click_detector, run_template_match, run_vad_segmenter,
-    run_whistle_and_moan, time_overlaps_veto_intervals, train_rocca_rf, AirgunConfig, BledConfig,
-    ClassifiedClick,
+    detect_and_mask_impulses, estimate_sperm_whale_ipi, estimate_tdoa_bearing,
+    extract_rocca_50_features, generate_blue_whale_bcall_template, generate_fish_chorus_template,
+    identify_click_trains, localize_2d_tdoa, match_click_waveform_template, predict_whistle,
+    reef_ecology_to_csv, run_airgun_detector, run_bled, run_fin_whale_index,
+    run_fish_chorus_detector, run_gpl_detector, run_nonlinear_detector,
+    run_right_whale_upsweep_detector, run_ship_detector, run_spice_batch_detector,
+    run_spice_click_detector, run_template_match, run_vad_segmenter, run_whistle_and_moan,
+    time_overlaps_veto_intervals, train_rocca_rf, AirgunConfig, BledConfig, ClassifiedClick,
     DetectionEvent, FinWhaleConfig, FishChorusConfig, FishChorusResult, GplConfig, Localization2D,
     NlpConfig, PamGuardClickPreset, ReefSnapEcology, RoccaFeatures, RoccaRandomForest,
     RoccaRfConfig, ShipDetectorConfig, SpermIpiResult, SpiceBatchConfig, SpiceClickConfig,
@@ -34,12 +35,10 @@ use soniclet_io::{
 };
 use soniclet_store::{
     export_audacity_labels, export_csv, export_detection_clips, export_excel_xlsx,
-    export_pdf_report, export_raven_tsv, export_references_file, export_tpws_mat,
-    export_verification_certificate_json, export_verification_certificate_pdf,
+    export_pdf_report, export_raven_tsv, export_references_file, export_tethys_xml,
+    export_tpws_mat, export_verification_certificate_json, export_verification_certificate_pdf,
     format_references_bibtex, AnalysisReportBundle, ProjectDatabase, SelectionRecord, TpwsPayload,
 };
-use chrono::{Datelike, Timelike};
-use clap::{Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -47,7 +46,7 @@ use std::time::Instant;
 
 #[derive(Parser)]
 #[command(
-    name = "soniclet",
+    name = "soniclet-cli",
     version,
     about = "Soniclet — MATLAB-Independent Multi-Core Bioacoustics & Marine PAM CLI"
 )]
@@ -69,6 +68,7 @@ enum WelchModeArg {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Inspect any audio or LTSA file (magic-byte sniffing, HARP/GUANO headers, health report).
     Inspect { file: PathBuf },
@@ -161,6 +161,9 @@ enum Commands {
         /// Minimum event duration (s) for BLED/Ship/VAD.
         #[arg(long)]
         min_duration_sec: Option<f64>,
+        /// Optional Scripps HARP `.tf` calibration file for calibrated dB re 1 uPa detection.
+        #[arg(long)]
+        tf: Option<PathBuf>,
         #[arg(long, default_value = "DEFAULT_DEPLOY")]
         deployment: String,
         #[arg(long)]
@@ -174,6 +177,9 @@ enum Commands {
         /// Export structured JSON to path (use `-` to emit JSON directly to stdout).
         #[arg(long)]
         json: Option<PathBuf>,
+        /// Export Tethys XML acoustic detections document.
+        #[arg(long)]
+        tethys: Option<PathBuf>,
         #[arg(long)]
         xlsx: Option<PathBuf>,
         #[arg(long)]
@@ -347,12 +353,14 @@ fn main() -> ExitCode {
             snr_db,
             background_window_sec,
             min_duration_sec,
+            tf,
             deployment,
             db,
             raven,
             audacity,
             csv,
             json,
+            tethys,
             xlsx,
             pdf,
         } => cmd_detect(
@@ -371,12 +379,14 @@ fn main() -> ExitCode {
             snr_db,
             background_window_sec,
             min_duration_sec,
+            tf.as_deref(),
             &deployment,
             db.as_deref(),
             raven.as_deref(),
             audacity.as_deref(),
             csv.as_deref(),
             json.as_deref(),
+            tethys.as_deref(),
             xlsx.as_deref(),
             pdf.as_deref(),
             &log,
@@ -399,7 +409,9 @@ fn main() -> ExitCode {
             high_hz,
             snr_db,
             pad_sec,
-        } => cmd_clips(&file, &out_dir, channel, low_hz, high_hz, snr_db, pad_sec, &log),
+        } => cmd_clips(
+            &file, &out_dir, channel, low_hz, high_hz, snr_db, pad_sec, &log,
+        ),
         Commands::SpiceBatch {
             file,
             channel,
@@ -486,8 +498,9 @@ fn compute_chunked_welch_psd(
         let samples = pager
             .read_cached_window(channel, 0, total_frames as usize)
             .map_err(|e| e.to_string())?;
-        let w = compute_welch_psd_with_mode(&samples, fs, cfg, cal, src.meta.sample_repr, welch_mode)
-            .map_err(|e| e.to_string())?;
+        let w =
+            compute_welch_psd_with_mode(&samples, fs, cfg, cal, src.meta.sample_repr, welch_mode)
+                .map_err(|e| e.to_string())?;
         return Ok((w.freqs_hz, w.psd_db));
     }
     let mut freqs_hz: Vec<f64> = Vec::new();
@@ -502,8 +515,9 @@ fn compute_chunked_welch_psd(
         let samples = pager
             .read_cached_window(channel, cursor, take)
             .map_err(|e| e.to_string())?;
-        let w = compute_welch_psd_with_mode(&samples, fs, cfg, cal, src.meta.sample_repr, welch_mode)
-            .map_err(|e| e.to_string())?;
+        let w =
+            compute_welch_psd_with_mode(&samples, fs, cfg, cal, src.meta.sample_repr, welch_mode)
+                .map_err(|e| e.to_string())?;
         if freqs_hz.is_empty() {
             freqs_hz = w.freqs_hz;
             accum_lin = vec![0.0; w.psd_db.len()];
@@ -527,6 +541,9 @@ fn compute_chunked_welch_psd(
 
 /// Refuse to overwrite the input file with an output/report.
 fn ensure_output_not_input(input: &Path, output: &Path) -> Result<(), String> {
+    if output.as_os_str() == "-" {
+        return Ok(());
+    }
     let same = match (input.canonicalize(), output.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => input == output,
@@ -539,6 +556,29 @@ fn ensure_output_not_input(input: &Path, output: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Ensure parent directory exists before writing any output file (no-op for stdout `-`).
+fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+    if path.as_os_str() == "-" {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "could not create parent directory '{}': {}",
+                    parent.display(),
+                    e
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn is_stdout_path(p: Option<&Path>) -> bool {
+    p.map(|path| path.as_os_str() == "-").unwrap_or(false)
 }
 
 fn load_calibration(tf: Option<&Path>, medium: AcousticMedium) -> Result<CalibrationMode, String> {
@@ -696,8 +736,7 @@ fn cmd_ltsa(
         let mut file_nfreq = nfft / 2 + 1;
 
         while cursor < src.meta.total_frames {
-            let to_read = (chunk_frames as u64)
-                .min(src.meta.total_frames - cursor) as usize;
+            let to_read = (chunk_frames as u64).min(src.meta.total_frames - cursor) as usize;
             if to_read < nfft || (file_cols > 0 && (to_read as u64) < frames_per_col) {
                 break;
             }
@@ -769,6 +808,7 @@ fn cmd_ltsa(
     let channel_u16 =
         u16::try_from(channel + 1).map_err(|_| format!("channel {} is too large", channel))?;
 
+    ensure_parent_dir(output)?;
     if ext == "ltsa64" {
         let ltsa64 = Ltsa64File {
             header: Ltsa64Header {
@@ -844,11 +884,23 @@ fn cmd_metrics(
         WelchModeArg::Mean => WelchAveraging::Mean,
         WelchModeArg::Median => WelchAveraging::RobustMedian,
     };
+    if let Some(ms) = max_sec {
+        if !ms.is_finite() || ms <= 0.0 {
+            return Err(format!("--max-sec must be finite and > 0, got {}", ms));
+        }
+    }
+    let json_stdout = is_stdout_path(json_out);
     for out in [json_out, xlsx_out, pdf_out].into_iter().flatten() {
         ensure_output_not_input(file, out)?;
     }
     let cal = load_calibration(tf, medium)?;
     let src = Arc::new(UniversalAudioSource::open(file, log).map_err(|e| e.to_string())?);
+    if channel >= src.meta.num_channels as usize {
+        return Err(format!(
+            "Channel {} out of range (file has {} channel(s))",
+            channel, src.meta.num_channels
+        ));
+    }
     let total_frames = bounded_total_frames(&src, max_sec);
     let fs = src.meta.sample_rate as f64;
     let pager = PagedAudioEngine::with_default_budgets(Arc::clone(&src));
@@ -914,7 +966,8 @@ fn cmd_metrics(
                 .map_err(|e| e.to_string())?;
             let spec = compute_spectrogram(&samples, fs, &cfg, &cal, src.meta.sample_repr)
                 .map_err(|e| e.to_string())?;
-            let e = compute_ecoacoustic_indices(&spec, (1000.0, 2000.0), (2000.0, 8000.0), -50.0, 10);
+            let e =
+                compute_ecoacoustic_indices(&spec, (1000.0, 2000.0), (2000.0, 8000.0), -50.0, 10);
             rms_lin_sum += 10.0_f64.powf(m.spl_rms_db / 10.0) * m.duration_sec;
             peak_db = peak_db.max(m.spl_peak_db);
             pk_pk_db = pk_pk_db.max(m.spl_pk_pk_db);
@@ -953,28 +1006,33 @@ fn cmd_metrics(
         WelchAveraging::Mean => "Mean (Classical Welch)",
         WelchAveraging::RobustMedian => "RobustMedian (Unbiased median / ln(2))",
     };
-    println!("=== Soniclet Acoustic Metrics ({}) ===", unit_label);
-    println!("Welch Mode:                 {}", welch_mode_label);
-    println!("Analyzed Duration:          {:.2} s", metrics.duration_sec);
-    println!("SPL RMS:                    {:.2} dB", metrics.spl_rms_db);
-    println!("Welch Integrated SPL:       {:.2} dB", welch_integrated_spl_db);
-    println!("SPL Peak (0-pk):            {:.2} dB", metrics.spl_peak_db);
-    println!("SPL Peak-to-Peak:           {:.2} dB", metrics.spl_pk_pk_db);
-    println!("SEL (1 s ref):              {:.2} dB", metrics.sel_db);
-    println!(
-        "Excess Kurtosis (2-20 kHz): {:.2}",
-        metrics.excess_kurtosis_2_20khz
-    );
-    println!("Peak Freq:                  {:.1} Hz", metrics.peak_freq_hz);
-    println!(
-        "Center Freq:                {:.1} Hz (90% BW: {:.1} Hz)",
-        metrics.center_freq_hz, metrics.bw_90_hz
-    );
-    println!(
-        "Ecoacoustic:                ACI={:.2}, ADI={:.3}, AEI={:.3}, BI={:.2}, NDSI={:.3}",
-        eco.aci, eco.adi, eco.aei, eco.bi, eco.ndsi
-    );
-    println!("Decidecade Bands:           {} computed", decidecades.len());
+    if !json_stdout {
+        println!("=== Soniclet Acoustic Metrics ({}) ===", unit_label);
+        println!("Welch Mode:                 {}", welch_mode_label);
+        println!("Analyzed Duration:          {:.2} s", metrics.duration_sec);
+        println!("SPL RMS:                    {:.2} dB", metrics.spl_rms_db);
+        println!(
+            "Welch Integrated SPL:       {:.2} dB",
+            welch_integrated_spl_db
+        );
+        println!("SPL Peak (0-pk):            {:.2} dB", metrics.spl_peak_db);
+        println!("SPL Peak-to-Peak:           {:.2} dB", metrics.spl_pk_pk_db);
+        println!("SEL (1 s ref):              {:.2} dB", metrics.sel_db);
+        println!(
+            "Excess Kurtosis (2-20 kHz): {:.2}",
+            metrics.excess_kurtosis_2_20khz
+        );
+        println!("Peak Freq:                  {:.1} Hz", metrics.peak_freq_hz);
+        println!(
+            "Center Freq:                {:.1} Hz (90% BW: {:.1} Hz)",
+            metrics.center_freq_hz, metrics.bw_90_hz
+        );
+        println!(
+            "Ecoacoustic:                ACI={:.2}, ADI={:.3}, AEI={:.3}, BI={:.2}, NDSI={:.3}",
+            eco.aci, eco.adi, eco.aei, eco.bi, eco.ndsi
+        );
+        println!("Decidecade Bands:           {} computed", decidecades.len());
+    }
 
     if let Some(p) = json_out {
         let payload = serde_json::json!({
@@ -988,7 +1046,13 @@ fn cmd_metrics(
         });
         let text = serde_json::to_string_pretty(&payload)
             .map_err(|e| format!("could not serialize metrics JSON: {}", e))?;
-        std::fs::write(p, text).map_err(|e| format!("could not write '{}': {}", p.display(), e))?;
+        if json_stdout {
+            println!("{}", text);
+        } else {
+            ensure_parent_dir(p)?;
+            std::fs::write(p, text)
+                .map_err(|e| format!("could not write '{}': {}", p.display(), e))?;
+        }
     }
 
     let bundle = AnalysisReportBundle {
@@ -1007,12 +1071,18 @@ fn cmd_metrics(
     };
 
     if let Some(p) = xlsx_out {
+        ensure_parent_dir(p)?;
         export_excel_xlsx(&bundle, p).map_err(|e| e.to_string())?;
-        println!("Saved Excel report -> {}", p.display());
+        if !json_stdout {
+            println!("Saved Excel report -> {}", p.display());
+        }
     }
     if let Some(p) = pdf_out {
+        ensure_parent_dir(p)?;
         export_pdf_report(&bundle, p).map_err(|e| e.to_string())?;
-        println!("Saved PDF report -> {}", p.display());
+        if !json_stdout {
+            println!("Saved PDF report -> {}", p.display());
+        }
     }
     Ok(())
 }
@@ -1176,7 +1246,10 @@ fn build_cli_zero_diagnostic(
             rms_disp, peak_disp
         );
     }
-    if matches!(m.as_str(), "spice" | "spice_batch" | "spice_click" | "click") {
+    if matches!(
+        m.as_str(),
+        "spice" | "spice_batch" | "spice_click" | "click"
+    ) {
         let dbpp = pval
             .get("db_pp_threshold")
             .and_then(|v| v.as_f64())
@@ -1224,12 +1297,14 @@ fn cmd_detect(
     snr_db: Option<f64>,
     background_window_sec: Option<f64>,
     min_duration_sec: Option<f64>,
+    tf: Option<&Path>,
     deployment: &str,
     db_out: Option<&Path>,
     raven_out: Option<&Path>,
     audacity_out: Option<&Path>,
     csv_out: Option<&Path>,
     json_out: Option<&Path>,
+    tethys_out: Option<&Path>,
     xlsx_out: Option<&Path>,
     pdf_out: Option<&Path>,
     log: &DiagnosticLog,
@@ -1244,9 +1319,8 @@ fn cmd_detect(
             .filter(|v| v.is_finite())
             .unwrap_or(def)
     };
-    let p_bool = |key: &str, def: bool| -> bool {
-        pval.get(key).and_then(|v| v.as_bool()).unwrap_or(def)
-    };
+    let p_bool =
+        |key: &str, def: bool| -> bool { pval.get(key).and_then(|v| v.as_bool()).unwrap_or(def) };
     let p_usize = |key: &str, def: usize| -> usize {
         pval.get(key)
             .and_then(|v| v.as_u64())
@@ -1255,23 +1329,69 @@ fn cmd_detect(
     };
     let p_str = |key: &str| -> Option<&str> { pval.get(key).and_then(|v| v.as_str()) };
 
+    if let Some(l) = low_hz {
+        if !l.is_finite() || l < 0.0 {
+            return Err(format!("--low-hz must be finite and >= 0, got {}", l));
+        }
+    }
+    if let Some(h) = high_hz {
+        if !h.is_finite() || h <= 0.0 {
+            return Err(format!("--high-hz must be finite and > 0, got {}", h));
+        }
+    }
+    if let (Some(l), Some(h)) = (low_hz, high_hz) {
+        if l >= h {
+            return Err(format!(
+                "--low-hz ({}) must be strictly less than --high-hz ({})",
+                l, h
+            ));
+        }
+    }
+    if let Some(ss) = start_sec_opt {
+        if !ss.is_finite() || ss < 0.0 {
+            return Err(format!("--start-sec must be finite and >= 0, got {}", ss));
+        }
+    }
+    if let Some(es) = end_sec_opt {
+        if !es.is_finite() || es <= 0.0 {
+            return Err(format!("--end-sec must be finite and > 0, got {}", es));
+        }
+    }
+    if let (Some(ss), Some(es)) = (start_sec_opt, end_sec_opt) {
+        if ss >= es {
+            return Err(format!(
+                "--start-sec ({}) must be strictly less than --end-sec ({})",
+                ss, es
+            ));
+        }
+    }
+    if let Some(ms) = max_sec {
+        if !ms.is_finite() || ms <= 0.0 {
+            return Err(format!("--max-sec must be finite and > 0, got {}", ms));
+        }
+    }
+
     let low_hz = low_hz.unwrap_or(def_low);
     let high_hz = high_hz.unwrap_or(def_high);
+    if low_hz >= high_hz {
+        return Err(format!(
+            "effective band low ({} Hz) must be strictly less than high ({} Hz)",
+            low_hz, high_hz
+        ));
+    }
     let snr_db = snr_db.unwrap_or(def_snr);
     if !snr_db.is_finite() || snr_db < 0.0 {
         return Err(format!("--snr-db must be finite and >= 0, got {}", snr_db));
     }
 
-    let json_stdout = json_out
-        .and_then(|p| p.to_str())
-        .map(|s| s == "-")
-        .unwrap_or(false);
+    let json_stdout = is_stdout_path(json_out);
     for out in [
         db_out,
         raven_out,
         audacity_out,
         csv_out,
         if json_stdout { None } else { json_out },
+        tethys_out,
         xlsx_out,
         pdf_out,
     ]
@@ -1281,14 +1401,20 @@ fn cmd_detect(
         ensure_output_not_input(file, out)?;
     }
 
+    let cal = load_calibration(tf, AcousticMedium::Water)?;
     let src = Arc::new(UniversalAudioSource::open(file, log).map_err(|e| e.to_string())?);
     let fs = src.meta.sample_rate as f64;
     let nyq = fs * 0.5;
     let duration_sec = src.meta.duration_sec;
     let num_ch = src.meta.num_channels;
-    let ch = channel.min(num_ch.saturating_sub(1) as usize);
+    if channel >= num_ch as usize {
+        return Err(format!(
+            "Channel {} out of range (file has {} channel(s))",
+            channel, num_ch
+        ));
+    }
+    let ch = channel;
     let repr = src.meta.sample_repr;
-    let cal = CalibrationMode::Uncalibrated;
     let pager = PagedAudioEngine::with_default_budgets(Arc::clone(&src));
 
     let scan_start = if full_file {
@@ -1332,9 +1458,10 @@ fn cmd_detect(
     let overlap_frames = ((overlap_sec * fs).round() as u64).min(CLI_CHUNK_FRAMES / 4);
     let step_frames = CLI_CHUNK_FRAMES.saturating_sub(overlap_frames).max(1);
 
-    let start_utc_hour = src.meta.start_utc.map(|dt| {
-        dt.hour() as f64 + dt.minute() as f64 / 60.0 + dt.second() as f64 / 3600.0
-    });
+    let start_utc_hour = src
+        .meta
+        .start_utc
+        .map(|dt| dt.hour() as f64 + dt.minute() as f64 / 60.0 + dt.second() as f64 / 3600.0);
     let fs_scale = match repr {
         soniclet_core::SampleRepresentation::RawAdcCounts { bits_per_sample } => {
             (1u64 << bits_per_sample.saturating_sub(1).min(31)) as f64
@@ -1380,7 +1507,11 @@ fn cmd_detect(
             1
         };
         let eff_sr = fs / dec_factor as f64;
-        let lf_nfft = if eff_sr >= 4_000.0 { 2048usize } else { 1024usize };
+        let lf_nfft = if eff_sr >= 4_000.0 {
+            2048usize
+        } else {
+            1024usize
+        };
         let w_cfg = SpectrogramConfig {
             nfft: lf_nfft,
             overlap_pct: 50.0,
@@ -1476,8 +1607,8 @@ fn cmd_detect(
             let min_dur = min_duration_sec
                 .unwrap_or_else(|| p_f64("min_duration_sec", default_min_dur))
                 .max(2.0);
-            let bg_win = background_window_sec
-                .unwrap_or_else(|| (total_span * 2.0).clamp(60.0, 3600.0));
+            let bg_win =
+                background_window_sec.unwrap_or_else(|| (total_span * 2.0).clamp(60.0, 3600.0));
             let ship_events = run_ship_detector(
                 &full_ltsa,
                 &ShipDetectorConfig {
@@ -1609,839 +1740,877 @@ fn cmd_detect(
 
         if !(below_noise_floor && is_scale_invariant_detector) {
             match mode_lc.as_str() {
-            "bled" => {
-                let spec = compute_spectrogram(&samples, fs, &spec_cfg, &cal, repr)
-                    .map_err(|e| e.to_string())?;
-                let b_snr = p_f64("snr_threshold_db", snr_db).max(1.0);
-                chunk_events = run_bled(
-                    &spec,
-                    &BledConfig {
-                        low_freq_hz: lo,
-                        high_freq_hz: hi,
-                        snr_threshold_db: b_snr,
-                        background_window_sec: background_window_sec
-                            .unwrap_or_else(|| p_f64("background_window_sec", 10.0))
-                            .max(0.5),
-                        min_duration_sec: min_duration_sec
-                            .unwrap_or_else(|| p_f64("min_duration_sec", 0.05))
-                            .max(0.01),
-                        max_duration_sec: p_f64("max_duration_sec", 30.0).max(0.1),
-                        merge_gap_sec: p_f64("merge_gap_sec", 0.15).max(0.0),
-                        ..BledConfig::default()
-                    },
-                );
-            }
-            "spice" | "spice_batch" | "spice_click" | "click" => {
-                if !ultrasonic_blocked {
-                    let thresh_mode = match p_str("threshold_mode") {
-                        Some("db_pp") | Some("dbpp") => SpiceThresholdMode::DbPp,
-                        _ => SpiceThresholdMode::SnrDb,
-                    };
-                    let scfg = SpiceBatchConfig {
-                        threshold_mode: thresh_mode,
-                        db_pp_threshold: p_f64("db_pp_threshold", 118.0),
-                        snr_threshold_db: p_f64("snr_threshold_db", snr_db.max(4.0)),
-                        bp_low_hz: lo,
-                        bp_high_hz: hi,
-                        min_dur_us: p_f64("min_dur_us", 30.0).max(5.0),
-                        max_dur_us: p_f64("max_dur_us", 1_200.0).max(50.0),
-                        cut_peak_below_khz: p_f64("cut_peak_below_khz", (lo / 1000.0).max(1.0)),
-                        cut_peak_above_khz: p_f64("cut_peak_above_khz", (hi / 1000.0).min(nyq / 1000.0)),
-                        d_ev_min: p_f64("d_ev_min", -0.5),
-                        d_ev_max: p_f64("d_ev_max", 0.9),
-                        clip_threshold: p_f64("clip_threshold", 0.98),
-                        rm_loner_clicks: p_bool("rm_loner_clicks", false),
-                        max_neighbor_sec: p_f64("max_neighbor_sec", 10.0).max(0.05),
-                        rm_echos: p_bool("rm_echos", false),
-                        lock_out_sec: p_f64("lock_out_sec", 0.001).max(0.0),
-                        filter_order: p_usize("filter_order", 5).clamp(1, 10),
-                        ts_win_samples: p_usize("ts_win_samples", 200).clamp(32, 1024),
-                        ..SpiceBatchConfig::default()
-                    };
-                    let mut bout = run_spice_batch_detector(&samples, fs, &cal, repr, &scfg)
+                "bled" => {
+                    let spec = compute_spectrogram(&samples, fs, &spec_cfg, &cal, repr)
                         .map_err(|e| e.to_string())?;
-                    if !shrimp_veto_intervals.is_empty() {
-                        bout.clicks.retain(|c| {
-                            !time_overlaps_veto_intervals(c.peak_time_sec, &shrimp_veto_intervals, 0.0005)
-                        });
-                    }
-                    chunk_events = bout.clicks.into_iter().map(|c| c.event).collect();
-                }
-            }
-            "click_classifier" | "pamguard_click" | "nbhf" | "beaked" => {
-                let nyq_ok = !ultrasonic_blocked
-                    && !((mode_lc == "nbhf" && nyq < 110_000.0)
-                        || (mode_lc == "beaked" && nyq < 25_000.0));
-                if nyq_ok {
-                    let preset = if mode_lc == "nbhf" {
-                        PamGuardClickPreset::NbhfPorpoiseKogia
-                    } else if mode_lc == "beaked" {
-                        PamGuardClickPreset::BeakedWhaleSweep
-                    } else {
-                        PamGuardClickPreset::Delphinid
-                    };
-                    let mut clicks = run_spice_click_detector(
-                        &samples,
-                        fs,
-                        &SpiceClickConfig {
+                    let b_snr = p_f64("snr_threshold_db", snr_db).max(1.0);
+                    chunk_events = run_bled(
+                        &spec,
+                        &BledConfig {
                             low_freq_hz: lo,
                             high_freq_hz: hi,
-                            tkeo_mad_multiplier: snr_db.max(4.0),
-                            min_ici_ms: if mode_lc == "nbhf" { 2.0 } else { 5.0 },
-                            ..SpiceClickConfig::default()
+                            snr_threshold_db: b_snr,
+                            background_window_sec: background_window_sec
+                                .unwrap_or_else(|| p_f64("background_window_sec", 10.0))
+                                .max(0.5),
+                            min_duration_sec: min_duration_sec
+                                .unwrap_or_else(|| p_f64("min_duration_sec", 0.05))
+                                .max(0.01),
+                            max_duration_sec: p_f64("max_duration_sec", 30.0).max(0.1),
+                            merge_gap_sec: p_f64("merge_gap_sec", 0.15).max(0.0),
+                            ..BledConfig::default()
                         },
-                    )
-                    .map_err(|e| e.to_string())?;
-                    if !shrimp_veto_intervals.is_empty() {
-                        clicks.retain(|c| {
-                            !time_overlaps_veto_intervals(c.peak_time_sec, &shrimp_veto_intervals, 0.0005)
-                        });
-                    }
-                    let mut cls = classify_clicks_pamguard(&samples, fs, &clicks, preset);
-                    let _ = identify_click_trains(&mut cls, 250.0, 0.35, 3);
-                    for cc in cls
-                        .into_iter()
-                        .filter(|cc| cc.species_class != "Unclassified_Click")
-                    {
-                        chunk_events.push(DetectionEvent {
-                            start_sec: (cc.click.peak_time_sec - 0.002).max(0.0),
-                            end_sec: cc.click.peak_time_sec + 0.002,
-                            low_freq_hz: lo,
-                            high_freq_hz: hi,
-                            peak_freq_hz: Some(cc.click.peak_freq_hz),
-                            snr_db: cc.click.event.snr_db,
-                            confidence: cc.click.event.confidence.clamp(0.0, 1.0),
-                            label: cc.species_class,
-                            detector: "PAMGuard_ClickClassifier".into(),
-                            notes: format!(
-                                "T/C {:.1} dB, Sweep {:.2} kHz/ms",
-                                cc.test_control_ratio_db, cc.sweep_rate_khz_per_ms
+                    );
+                }
+                "spice" | "spice_batch" | "spice_click" | "click" => {
+                    if !ultrasonic_blocked {
+                        let thresh_mode = match p_str("threshold_mode") {
+                            Some("db_pp") | Some("dbpp") => SpiceThresholdMode::DbPp,
+                            _ => SpiceThresholdMode::SnrDb,
+                        };
+                        let scfg = SpiceBatchConfig {
+                            threshold_mode: thresh_mode,
+                            db_pp_threshold: p_f64("db_pp_threshold", 118.0),
+                            snr_threshold_db: p_f64("snr_threshold_db", snr_db.max(4.0)),
+                            bp_low_hz: lo,
+                            bp_high_hz: hi,
+                            min_dur_us: p_f64("min_dur_us", 30.0).max(5.0),
+                            max_dur_us: p_f64("max_dur_us", 1_200.0).max(50.0),
+                            cut_peak_below_khz: p_f64("cut_peak_below_khz", (lo / 1000.0).max(1.0)),
+                            cut_peak_above_khz: p_f64(
+                                "cut_peak_above_khz",
+                                (hi / 1000.0).min(nyq / 1000.0),
                             ),
-                        });
-                    }
-                }
-            }
-            "click_template" => {
-                if !ultrasonic_blocked {
-                    let mut clicks = run_spice_click_detector(
-                        &samples,
-                        fs,
-                        &SpiceClickConfig {
-                            low_freq_hz: lo,
-                            high_freq_hz: hi,
-                            tkeo_mad_multiplier: snr_db.max(4.0),
-                            ..SpiceClickConfig::default()
-                        },
-                    )
-                    .map_err(|e| e.to_string())?;
-                    if !shrimp_veto_intervals.is_empty() {
-                        clicks.retain(|c| {
-                            !time_overlaps_veto_intervals(c.peak_time_sec, &shrimp_veto_intervals, 0.0005)
-                        });
-                    }
-                    let cls = classify_clicks_pamguard(
-                        &samples,
-                        fs,
-                        &clicks,
-                        PamGuardClickPreset::Delphinid,
-                    );
-                    if cls.len() >= 2 {
-                        if let Some(best) = cls
-                            .iter()
-                            .max_by(|a, b| a.click.event.snr_db.total_cmp(&b.click.event.snr_db))
-                        {
-                            if best.click.event.snr_db >= 8.0 {
-                            let tpl: Vec<f64> =
-                                best.waveform_snippet.iter().map(|&v| v as f64).collect();
-                            let min_corr = (snr_db / 12.0).clamp(0.55, 0.78);
-                            let mut matched = Vec::new();
-                            for cc in &cls {
-                                let wf: Vec<f64> =
-                                    cc.waveform_snippet.iter().map(|&v| v as f64).collect();
-                                let corr = match_click_waveform_template(&wf, &tpl);
-                                if corr >= min_corr {
-                                    matched.push(DetectionEvent {
-                                        start_sec: (cc.click.peak_time_sec - 0.002).max(0.0),
-                                        end_sec: cc.click.peak_time_sec + 0.002,
-                                        low_freq_hz: lo,
-                                        high_freq_hz: hi,
-                                        peak_freq_hz: Some(cc.click.peak_freq_hz),
-                                        snr_db: cc.click.event.snr_db,
-                                        confidence: corr.clamp(0.0, 1.0),
-                                        label: "Matched_Template_Click".into(),
-                                        detector: "PAMGuard_TemplateClick".into(),
-                                        notes: format!(
-                                            "Waveform NCC={:.3} (thresh {:.2})",
-                                            corr, min_corr
-                                        ),
-                                    });
-                                }
-                            }
-                            // Never emit a single isolated self-matched noise spike
-                            if matched.len() >= 2 {
-                                chunk_events = matched;
-                            }
-                            }
-                        }
-                    }
-                }
-            }
-            "cti" | "click_train" => {
-                if !ultrasonic_blocked {
-                    let mut clicks = run_spice_click_detector(
-                        &samples,
-                        fs,
-                        &SpiceClickConfig {
-                            low_freq_hz: lo,
-                            high_freq_hz: hi,
-                            tkeo_mad_multiplier: snr_db.max(4.0),
-                            ..SpiceClickConfig::default()
-                        },
-                    )
-                    .map_err(|e| e.to_string())?;
-                    if !shrimp_veto_intervals.is_empty() {
-                        clicks.retain(|c| {
-                            !time_overlaps_veto_intervals(c.peak_time_sec, &shrimp_veto_intervals, 0.0005)
-                        });
-                    }
-                    let mut cls = classify_clicks_pamguard(
-                        &samples,
-                        fs,
-                        &clicks,
-                        PamGuardClickPreset::Delphinid,
-                    );
-                    let n_trains = identify_click_trains(&mut cls, 250.0, 0.35, 3);
-                    for tid in 1..=n_trains {
-                        let members: Vec<&ClassifiedClick> =
-                            cls.iter().filter(|c| c.train_id == Some(tid)).collect();
-                        if let (Some(first), Some(last)) = (members.first(), members.last()) {
-                            let mean_f = members.iter().map(|c| c.click.peak_freq_hz).sum::<f64>()
-                                / members.len() as f64;
-                            chunk_events.push(DetectionEvent {
-                                start_sec: first.click.peak_time_sec,
-                                end_sec: (last.click.peak_time_sec + 0.01)
-                                    .max(first.click.peak_time_sec + 0.02),
-                                low_freq_hz: lo,
-                                high_freq_hz: hi,
-                                peak_freq_hz: Some(mean_f),
-                                snr_db: members
-                                    .iter()
-                                    .map(|c| c.click.event.snr_db)
-                                    .fold(0.0, f64::max),
-                                confidence: 0.9,
-                                label: format!("ClickTrain_#{tid}"),
-                                detector: "PAMGuard_CTI".into(),
-                                notes: format!("{} clicks", members.len()),
+                            d_ev_min: p_f64("d_ev_min", -0.5),
+                            d_ev_max: p_f64("d_ev_max", 0.9),
+                            clip_threshold: p_f64("clip_threshold", 0.98),
+                            rm_loner_clicks: p_bool("rm_loner_clicks", false),
+                            max_neighbor_sec: p_f64("max_neighbor_sec", 10.0).max(0.05),
+                            rm_echos: p_bool("rm_echos", false),
+                            lock_out_sec: p_f64("lock_out_sec", 0.001).max(0.0),
+                            filter_order: p_usize("filter_order", 5).clamp(1, 10),
+                            ts_win_samples: p_usize("ts_win_samples", 200).clamp(32, 1024),
+                            ..SpiceBatchConfig::default()
+                        };
+                        let mut bout = run_spice_batch_detector(&samples, fs, &cal, repr, &scfg)
+                            .map_err(|e| e.to_string())?;
+                        if !shrimp_veto_intervals.is_empty() {
+                            bout.clicks.retain(|c| {
+                                !time_overlaps_veto_intervals(
+                                    c.peak_time_sec,
+                                    &shrimp_veto_intervals,
+                                    0.0005,
+                                )
                             });
                         }
+                        chunk_events = bout.clicks.into_iter().map(|c| c.event).collect();
                     }
                 }
-            }
-            "chinese_whispers" | "cw_cluster" => {
-                if !ultrasonic_blocked {
-                    let mut clicks = run_spice_click_detector(
-                        &samples,
-                        fs,
-                        &SpiceClickConfig {
-                            low_freq_hz: lo,
-                            high_freq_hz: hi,
-                            tkeo_mad_multiplier: snr_db.max(4.0),
-                            ..SpiceClickConfig::default()
-                        },
-                    )
-                    .map_err(|e| e.to_string())?;
-                    if !shrimp_veto_intervals.is_empty() {
-                        clicks.retain(|c| {
-                            !time_overlaps_veto_intervals(c.peak_time_sec, &shrimp_veto_intervals, 0.0005)
-                        });
-                    }
-                    let mut cls = classify_clicks_pamguard(
-                        &samples,
-                        fs,
-                        &clicks,
-                        PamGuardClickPreset::Delphinid,
-                    );
-                    if cls.len() > 300 {
-                        cls.sort_by(|a, b| b.click.event.snr_db.total_cmp(&a.click.event.snr_db));
-                        cls.truncate(300);
-                        cls.sort_by(|a, b| {
-                            a.click.peak_time_sec.total_cmp(&b.click.peak_time_sec)
-                        });
-                    }
-                    let cap = cls.len();
-                    let n_clusters = chinese_whispers_cluster_clicks(&mut cls[..cap], 0.75, 12);
-                    for cid in 0..n_clusters {
-                        let members: Vec<&ClassifiedClick> = cls[..cap]
-                            .iter()
-                            .filter(|c| c.cluster_id == Some(cid))
-                            .collect();
-                        // Require >= 3 clicks for a valid odontocete click cluster (reject singletons/noise)
-                        if members.len() < 3 {
-                            continue;
-                        }
-                        if let (Some(first), Some(last)) = (members.first(), members.last()) {
-                            let mean_f = members.iter().map(|c| c.click.peak_freq_hz).sum::<f64>()
-                                / members.len() as f64;
-                            chunk_events.push(DetectionEvent {
-                                start_sec: first.click.peak_time_sec,
-                                end_sec: (last.click.peak_time_sec + 0.01)
-                                    .max(first.click.peak_time_sec + 0.02),
+                "click_classifier" | "pamguard_click" | "nbhf" | "beaked" => {
+                    let nyq_ok = !ultrasonic_blocked
+                        && !((mode_lc == "nbhf" && nyq < 110_000.0)
+                            || (mode_lc == "beaked" && nyq < 25_000.0));
+                    if nyq_ok {
+                        let preset = if mode_lc == "nbhf" {
+                            PamGuardClickPreset::NbhfPorpoiseKogia
+                        } else if mode_lc == "beaked" {
+                            PamGuardClickPreset::BeakedWhaleSweep
+                        } else {
+                            PamGuardClickPreset::Delphinid
+                        };
+                        let mut clicks = run_spice_click_detector(
+                            &samples,
+                            fs,
+                            &SpiceClickConfig {
                                 low_freq_hz: lo,
                                 high_freq_hz: hi,
-                                peak_freq_hz: Some(mean_f),
-                                snr_db: members
-                                    .iter()
-                                    .map(|c| c.click.event.snr_db)
-                                    .fold(0.0, f64::max),
-                                confidence: 0.85,
-                                label: format!("CW_Cluster_{}", cid + 1),
-                                detector: "ChineseWhispers".into(),
+                                tkeo_mad_multiplier: snr_db.max(4.0),
+                                min_ici_ms: if mode_lc == "nbhf" { 2.0 } else { 5.0 },
+                                ..SpiceClickConfig::default()
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                        if !shrimp_veto_intervals.is_empty() {
+                            clicks.retain(|c| {
+                                !time_overlaps_veto_intervals(
+                                    c.peak_time_sec,
+                                    &shrimp_veto_intervals,
+                                    0.0005,
+                                )
+                            });
+                        }
+                        let mut cls = classify_clicks_pamguard(&samples, fs, &clicks, preset);
+                        let _ = identify_click_trains(&mut cls, 250.0, 0.35, 3);
+                        for cc in cls
+                            .into_iter()
+                            .filter(|cc| cc.species_class != "Unclassified_Click")
+                        {
+                            chunk_events.push(DetectionEvent {
+                                start_sec: (cc.click.peak_time_sec - 0.002).max(0.0),
+                                end_sec: cc.click.peak_time_sec + 0.002,
+                                low_freq_hz: lo,
+                                high_freq_hz: hi,
+                                peak_freq_hz: Some(cc.click.peak_freq_hz),
+                                snr_db: cc.click.event.snr_db,
+                                confidence: cc.click.event.confidence.clamp(0.0, 1.0),
+                                label: cc.species_class,
+                                detector: "PAMGuard_ClickClassifier".into(),
                                 notes: format!(
-                                    "{} clicks, mean peak {:.1} kHz",
-                                    members.len(),
-                                    mean_f / 1000.0
+                                    "T/C {:.1} dB, Sweep {:.2} kHz/ms",
+                                    cc.test_control_ratio_db, cc.sweep_rate_khz_per_ms
                                 ),
                             });
                         }
                     }
                 }
-            }
-            "whistle" | "whistle_moan" | "rocca" => {
-                let spec = compute_spectrogram(&samples, fs, &spec_cfg, &cal, repr)
-                    .map_err(|e| e.to_string())?;
-                let contours = run_whistle_and_moan(
-                    &spec,
-                    &WhistleMoanConfig {
-                        low_freq_hz: lo,
-                        high_freq_hz: hi,
-                        snr_threshold_db: snr_db.max(2.0),
-                        ..WhistleMoanConfig::default()
-                    },
-                );
-                let mut evs: Vec<DetectionEvent> =
-                    contours.iter().map(|c| c.event.clone()).collect();
-                if mode_lc == "rocca" {
-                    let rf = build_cli_rocca_reference_rf();
-                    let feats: Vec<RoccaFeatures> =
-                        contours.iter().map(extract_rocca_50_features).collect();
-                    let _ = classify_encounter(&rf, &contours);
-                    for (ev, feat) in evs.iter_mut().zip(feats.iter()) {
-                        let pred = predict_whistle(&rf, feat);
-                        let conf = pred
-                            .probabilities
-                            .get(pred.class_index)
-                            .copied()
-                            .unwrap_or(0.5)
-                            .clamp(0.0, 1.0);
-                        ev.detector = "ROCCA_50Feat_RF".into();
-                        ev.label = pred.predicted_class.clone();
-                        ev.confidence = conf;
-                    }
-                }
-                chunk_events = evs;
-            }
-            "gpl" => {
-                let spec = compute_spectrogram(&samples, fs, &spec_cfg, &cal, repr)
-                    .map_err(|e| e.to_string())?;
-                chunk_events = run_gpl_detector(
-                    &spec,
-                    &GplConfig {
-                        low_freq_hz: lo,
-                        high_freq_hz: hi,
-                        threshold_multiplier: snr_db.max(2.0),
-                        ..GplConfig::default()
-                    },
-                );
-            }
-            "airgun" => {
-                chunk_events = run_airgun_detector(
-                    &samples,
-                    fs,
-                    &AirgunConfig {
-                        low_freq_hz: lo,
-                        high_freq_hz: hi,
-                        mad_multiplier: snr_db.max(3.0),
-                        ..AirgunConfig::default()
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-            }
-            "fin_whale" | "fin" => {
-                let (lf_samples, lf_sr) = if fs > 4000.0 {
-                    let factor = ((fs / 2000.0).floor() as usize).clamp(2, 64);
-                    match decimate_signal(&samples, fs, factor) {
-                        Ok((dec, new_sr)) if dec.len() >= 256 => (dec, new_sr),
-                        _ => (samples.clone(), fs),
-                    }
-                } else {
-                    (samples.clone(), fs)
-                };
-                let lf_nfft = 1024usize.min(lf_samples.len().max(64));
-                let lf_nfft = if lf_nfft.is_multiple_of(2) {
-                    lf_nfft
-                } else {
-                    lf_nfft.saturating_sub(1).max(64)
-                };
-                let lf_dur = lf_samples.len() as f64 / lf_sr;
-                let tave = (lf_dur / 40.0).max(lf_nfft as f64 / lf_sr);
-                let ltsa = compute_ltsa_columns(
-                    &lf_samples,
-                    lf_sr,
-                    &LtsaConfig {
-                        tave_sec: tave,
-                        nfft: lf_nfft,
-                        window: WindowKind::TritonHanning,
-                        detrend_mean: true,
-                    },
-                    &cal,
-                    repr,
-                )
-                .map_err(|e| e.to_string())?;
-                let res = run_fin_whale_index(
-                    &ltsa,
-                    &FinWhaleConfig {
-                        threshold_db: snr_db.max(1.0),
-                        min_bout_sec: (dur_sec * 0.15).clamp(1.0, 15.0),
-                        ..FinWhaleConfig::default()
-                    },
-                );
-                chunk_events = res.bouts;
-            }
-            "ship" | "vessel" => {
-                let (lf_samples, lf_sr) = if fs > 4000.0 {
-                    let factor = ((fs / 2000.0).floor() as usize).clamp(2, 64);
-                    match decimate_signal(&samples, fs, factor) {
-                        Ok((dec, new_sr)) if dec.len() >= 256 => (dec, new_sr),
-                        _ => (samples.clone(), fs),
-                    }
-                } else {
-                    (samples.clone(), fs)
-                };
-                let lf_nfft = 1024usize.min(lf_samples.len().max(64));
-                let lf_nfft = if lf_nfft.is_multiple_of(2) {
-                    lf_nfft
-                } else {
-                    lf_nfft.saturating_sub(1).max(64)
-                };
-                let lf_dur = lf_samples.len() as f64 / lf_sr;
-                let tave = (lf_dur / 40.0).max(lf_nfft as f64 / lf_sr);
-                let ltsa = compute_ltsa_columns(
-                    &lf_samples,
-                    lf_sr,
-                    &LtsaConfig {
-                        tave_sec: tave,
-                        nfft: lf_nfft,
-                        window: WindowKind::TritonHanning,
-                        detrend_mean: true,
-                    },
-                    &cal,
-                    repr,
-                )
-                .map_err(|e| e.to_string())?;
-                let min_dur = min_duration_sec
-                    .unwrap_or_else(|| p_f64("min_duration_sec", 10.0))
-                    .max(2.0);
-                chunk_events = run_ship_detector(
-                    &ltsa,
-                    &ShipDetectorConfig {
-                        low_freq_hz: lo.min(400.0),
-                        high_freq_hz: hi.min(lf_sr * 0.45).max(lo.min(400.0) + 50.0),
-                        snr_threshold_db: snr_db.max(1.0),
-                        min_duration_sec: min_dur,
-                        background_window_sec: background_window_sec
-                            .unwrap_or_else(|| (dur_sec * 2.0).clamp(30.0, 3600.0)),
-                        ..ShipDetectorConfig::default()
-                    },
-                );
-            }
-            "fish_chorus" | "fish" => {
-                let fc = run_fish_chorus_detector(
-                    &samples,
-                    fs,
-                    &FishChorusConfig {
-                        low_freq_hz: lo,
-                        high_freq_hz: hi,
-                        snr_threshold_db: snr_db.max(2.0),
-                        ..FishChorusConfig::default()
-                    },
-                );
-                chunk_events = fc.events.clone();
-                last_fish = Some(fc);
-            }
-            "sperm_ipi" | "sperm" => {
-                let clicks = run_spice_click_detector(
-                    &samples,
-                    fs,
-                    &SpiceClickConfig {
-                        low_freq_hz: lo.max(500.0),
-                        high_freq_hz: hi.min(nyq * 0.95),
-                        tkeo_mad_multiplier: snr_db.max(4.0),
-                        ..SpiceClickConfig::default()
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-                let win_samps = ((0.025 * fs).round() as usize).max(64);
-                let mut snippets = Vec::new();
-                for c in &clicks {
-                    let center = (c.peak_time_sec * fs).round() as usize;
-                    let s0 = center.saturating_sub(win_samps / 4);
-                    let s1 = (s0 + win_samps).min(samples.len());
-                    if s1 > s0 + 32 {
-                        snippets.push(samples[s0..s1].to_vec());
-                    }
-                }
-                if let Some(ipi) = estimate_sperm_whale_ipi(&snippets, fs) {
-                    if let (Some(c0), Some(c1)) = (clicks.first(), clicks.last()) {
-                        chunk_events.push(DetectionEvent {
-                            start_sec: c0.peak_time_sec,
-                            end_sec: (c1.peak_time_sec + 0.05).max(c0.peak_time_sec + 0.1),
-                            low_freq_hz: lo.max(500.0),
-                            high_freq_hz: hi.min(nyq * 0.95),
-                            peak_freq_hz: Some(c0.peak_freq_hz),
-                            snr_db: c0.event.snr_db,
-                            confidence: ipi.confidence.clamp(0.0, 1.0),
-                            label: "SpermWhale_IPI".into(),
-                            detector: "SpermWhale_IPI".into(),
-                            notes: format!(
-                                "IPI={:.2} ms -> BodyLen={:.1} m ({} clicks)",
-                                ipi.ipi_ms, ipi.body_length_m, ipi.click_count
-                            ),
-                        });
-                    }
-                    last_sperm = Some(ipi);
-                }
-            }
-            "right_whale" | "upsweep" => {
-                let (lf_samples, lf_sr) = if fs > 4000.0 {
-                    let factor = ((fs / 2000.0).floor() as usize).clamp(2, 64);
-                    match decimate_signal(&samples, fs, factor) {
-                        Ok((dec, new_sr)) if dec.len() >= 256 => (dec, new_sr),
-                        _ => (samples.clone(), fs),
-                    }
-                } else {
-                    (samples.clone(), fs)
-                };
-                let min_sc = (snr_db / 18.0).clamp(0.25, 0.75);
-                chunk_events = run_right_whale_upsweep_detector(&lf_samples, lf_sr, min_sc);
-            }
-            "xcorr" | "template_match" | "xcorr_blue_bcall" | "xcorr_fish" => {
-                let (xc_samples, xc_sr, xc_cfg) = if mode_lc == "xcorr_blue_bcall" && fs > 4000.0 {
-                    let factor = ((fs / 1000.0).floor() as usize).clamp(2, 96);
-                    match decimate_signal(&samples, fs, factor) {
-                        Ok((dec, new_sr)) if dec.len() >= 128 => {
-                            let lf_nfft = 1024usize.min(dec.len());
-                            let lf_nfft = if lf_nfft.is_multiple_of(2) {
-                                lf_nfft
-                            } else {
-                                lf_nfft.saturating_sub(1).max(64)
-                            };
-                            (
-                                dec,
-                                new_sr,
-                                SpectrogramConfig {
-                                    nfft: lf_nfft,
-                                    overlap_pct: 75.0,
-                                    window: WindowKind::HannSymmetric,
-                                    detrend_mean: true,
-                                    window_len: None,
-                                },
-                            )
+                "click_template" => {
+                    if !ultrasonic_blocked {
+                        let mut clicks = run_spice_click_detector(
+                            &samples,
+                            fs,
+                            &SpiceClickConfig {
+                                low_freq_hz: lo,
+                                high_freq_hz: hi,
+                                tkeo_mad_multiplier: snr_db.max(4.0),
+                                ..SpiceClickConfig::default()
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                        if !shrimp_veto_intervals.is_empty() {
+                            clicks.retain(|c| {
+                                !time_overlaps_veto_intervals(
+                                    c.peak_time_sec,
+                                    &shrimp_veto_intervals,
+                                    0.0005,
+                                )
+                            });
                         }
-                        _ => (samples.clone(), fs, spec_cfg),
-                    }
-                } else {
-                    (samples.clone(), fs, spec_cfg)
-                };
-                let spec = compute_spectrogram(&xc_samples, xc_sr, &xc_cfg, &cal, repr)
-                    .map_err(|e| e.to_string())?;
-                let dt = if spec.times_sec.len() > 1 {
-                    (spec.times_sec[1] - spec.times_sec[0]).max(0.005)
-                } else {
-                    0.05
-                };
-                let min_score = if mode_lc == "xcorr_fish" {
-                    (snr_db / 18.0).clamp(0.35, 0.85)
-                } else {
-                    (snr_db / 15.0).clamp(0.45, 0.92)
-                };
-                let preset_tpl = if mode_lc == "xcorr_blue_bcall" {
-                    generate_blue_whale_bcall_template(&spec.freqs_hz, dt)
-                        .map(|(k, c, b, t)| (k, c, b, t, "BlueWhale_BCall"))
-                } else if mode_lc == "xcorr_fish" {
-                    generate_fish_chorus_template(&spec.freqs_hz, dt)
-                        .map(|(k, c, b, t)| (k, c, b, t, "Fish_Chorus_XCorr"))
-                } else {
-                    None
-                };
-                if let Some((k_lo, tpl_cols, tpl_bins, tpl, lbl)) = preset_tpl {
-                    let min_sep = if mode_lc == "xcorr_blue_bcall" {
-                        4.0
-                    } else if mode_lc == "xcorr_fish" {
-                        0.5
-                    } else {
-                        0.25
-                    };
-                    chunk_events = run_template_match(
-                        &spec,
-                        k_lo,
-                        tpl_cols,
-                        tpl_bins,
-                        &tpl,
-                        &TemplateMatchConfig {
-                            min_score,
-                            min_separation_sec: min_sep,
-                            label: lbl.into(),
-                        },
-                    );
-                } else {
-                    let k_lo = spec.freqs_hz.iter().position(|&f| f >= lo).unwrap_or(0);
-                    let k_hi = spec
-                        .freqs_hz
-                        .iter()
-                        .rposition(|&f| f <= hi)
-                        .unwrap_or(spec.nfreq.saturating_sub(1))
-                        .max(k_lo);
-                    let tpl_bins = (k_hi - k_lo + 1).max(1);
-                    let tpl_cols = (spec.ntime / 8).clamp(3, 24).min(spec.ntime);
-                    if spec.ntime >= tpl_cols && tpl_bins > 0 {
-                        let mut bg_db = vec![-120.0_f64; tpl_bins];
-                        let mut col_tmp = Vec::with_capacity(spec.ntime);
-                        for b in 0..tpl_bins {
-                            col_tmp.clear();
-                            for t in 0..spec.ntime {
-                                col_tmp.push(spec.psd_db_f32[t * spec.nfreq + k_lo + b] as f64);
-                            }
-                            col_tmp.sort_by(|a, c| a.total_cmp(c));
-                            bg_db[b] = col_tmp[col_tmp.len() / 2];
-                        }
-                        let mut best_c0 = 0usize;
-                        let mut best_excess = f64::NEG_INFINITY;
-                        let mut best_peak_snr = 0.0_f64;
-                        for c0 in 0..=(spec.ntime - tpl_cols) {
-                            let mut ex = 0.0;
-                            let mut pk = 0.0_f64;
-                            for c in 0..tpl_cols {
-                                let base = (c0 + c) * spec.nfreq + k_lo;
-                                for b in 0..tpl_bins {
-                                    let d = (spec.psd_db_f32[base + b] as f64 - bg_db[b]).max(0.0);
-                                    ex += d;
-                                    if d > pk {
-                                        pk = d;
+                        let cls = classify_clicks_pamguard(
+                            &samples,
+                            fs,
+                            &clicks,
+                            PamGuardClickPreset::Delphinid,
+                        );
+                        if cls.len() >= 2 {
+                            if let Some(best) = cls.iter().max_by(|a, b| {
+                                a.click.event.snr_db.total_cmp(&b.click.event.snr_db)
+                            }) {
+                                if best.click.event.snr_db >= 8.0 {
+                                    let tpl: Vec<f64> =
+                                        best.waveform_snippet.iter().map(|&v| v as f64).collect();
+                                    let min_corr = (snr_db / 12.0).clamp(0.55, 0.78);
+                                    let mut matched = Vec::new();
+                                    for cc in &cls {
+                                        let wf: Vec<f64> =
+                                            cc.waveform_snippet.iter().map(|&v| v as f64).collect();
+                                        let corr = match_click_waveform_template(&wf, &tpl);
+                                        if corr >= min_corr {
+                                            matched.push(DetectionEvent {
+                                                start_sec: (cc.click.peak_time_sec - 0.002)
+                                                    .max(0.0),
+                                                end_sec: cc.click.peak_time_sec + 0.002,
+                                                low_freq_hz: lo,
+                                                high_freq_hz: hi,
+                                                peak_freq_hz: Some(cc.click.peak_freq_hz),
+                                                snr_db: cc.click.event.snr_db,
+                                                confidence: corr.clamp(0.0, 1.0),
+                                                label: "Matched_Template_Click".into(),
+                                                detector: "PAMGuard_TemplateClick".into(),
+                                                notes: format!(
+                                                    "Waveform NCC={:.3} (thresh {:.2})",
+                                                    corr, min_corr
+                                                ),
+                                            });
+                                        }
+                                    }
+                                    // Never emit a single isolated self-matched noise spike
+                                    if matched.len() >= 2 {
+                                        chunk_events = matched;
                                     }
                                 }
                             }
-                            if ex > best_excess {
-                                best_excess = ex;
-                                best_peak_snr = pk;
-                                best_c0 = c0;
-                            }
-                        }
-                        if best_peak_snr >= 6.0 {
-                            let mut tpl = Vec::with_capacity(tpl_cols * tpl_bins);
-                            for c in 0..tpl_cols {
-                                let base = (best_c0 + c) * spec.nfreq + k_lo;
-                                tpl.extend_from_slice(&spec.psd_db_f32[base..base + tpl_bins]);
-                            }
-                            chunk_events = run_template_match(
-                                &spec,
-                                k_lo,
-                                tpl_cols,
-                                tpl_bins,
-                                &tpl,
-                                &TemplateMatchConfig {
-                                    min_score,
-                                    min_separation_sec: 0.25,
-                                    label: "XCorr_Template".into(),
-                                },
-                            );
                         }
                     }
                 }
-            }
-            "bearing" | "tdoa_bearing" => {
-                if num_ch >= 2 {
-                    let ch1 = pager
-                        .read_cached_window(1, cursor, take)
-                        .map_err(|e| e.to_string())?;
-                    let step = ((0.5 * fs).round() as usize).max(256);
-                    let len = samples.len().min(ch1.len());
-                    let mut pos = 0usize;
-                    while pos + step <= len {
-                        if let Some(b) = estimate_tdoa_bearing(
-                            &samples[pos..pos + step],
-                            &ch1[pos..pos + step],
+                "cti" | "click_train" => {
+                    if !ultrasonic_blocked {
+                        let mut clicks = run_spice_click_detector(
+                            &samples,
                             fs,
-                            1.5,
-                            1500.0,
-                        ) {
-                            bearings_count += 1;
-                            if b.correlation_peak >= 0.15 {
-                                let t_rel = pos as f64 / fs;
+                            &SpiceClickConfig {
+                                low_freq_hz: lo,
+                                high_freq_hz: hi,
+                                tkeo_mad_multiplier: snr_db.max(4.0),
+                                ..SpiceClickConfig::default()
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                        if !shrimp_veto_intervals.is_empty() {
+                            clicks.retain(|c| {
+                                !time_overlaps_veto_intervals(
+                                    c.peak_time_sec,
+                                    &shrimp_veto_intervals,
+                                    0.0005,
+                                )
+                            });
+                        }
+                        let mut cls = classify_clicks_pamguard(
+                            &samples,
+                            fs,
+                            &clicks,
+                            PamGuardClickPreset::Delphinid,
+                        );
+                        let n_trains = identify_click_trains(&mut cls, 250.0, 0.35, 3);
+                        for tid in 1..=n_trains {
+                            let members: Vec<&ClassifiedClick> =
+                                cls.iter().filter(|c| c.train_id == Some(tid)).collect();
+                            if let (Some(first), Some(last)) = (members.first(), members.last()) {
+                                let mean_f =
+                                    members.iter().map(|c| c.click.peak_freq_hz).sum::<f64>()
+                                        / members.len() as f64;
                                 chunk_events.push(DetectionEvent {
-                                    start_sec: t_rel,
-                                    end_sec: t_rel + (step as f64 / fs),
+                                    start_sec: first.click.peak_time_sec,
+                                    end_sec: (last.click.peak_time_sec + 0.01)
+                                        .max(first.click.peak_time_sec + 0.02),
                                     low_freq_hz: lo,
                                     high_freq_hz: hi,
-                                    peak_freq_hz: Some(0.5 * (lo + hi)),
-                                    snr_db: b.correlation_peak * 20.0,
-                                    confidence: b.correlation_peak.clamp(0.0, 1.0),
-                                    label: format!("TDOA_{:.0}deg", b.bearing_deg),
-                                    detector: "Stereo_TDOA".into(),
+                                    peak_freq_hz: Some(mean_f),
+                                    snr_db: members
+                                        .iter()
+                                        .map(|c| c.click.event.snr_db)
+                                        .fold(0.0, f64::max),
+                                    confidence: 0.9,
+                                    label: format!("ClickTrain_#{tid}"),
+                                    detector: "PAMGuard_CTI".into(),
+                                    notes: format!("{} clicks", members.len()),
+                                });
+                            }
+                        }
+                    }
+                }
+                "chinese_whispers" | "cw_cluster" => {
+                    if !ultrasonic_blocked {
+                        let mut clicks = run_spice_click_detector(
+                            &samples,
+                            fs,
+                            &SpiceClickConfig {
+                                low_freq_hz: lo,
+                                high_freq_hz: hi,
+                                tkeo_mad_multiplier: snr_db.max(4.0),
+                                ..SpiceClickConfig::default()
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                        if !shrimp_veto_intervals.is_empty() {
+                            clicks.retain(|c| {
+                                !time_overlaps_veto_intervals(
+                                    c.peak_time_sec,
+                                    &shrimp_veto_intervals,
+                                    0.0005,
+                                )
+                            });
+                        }
+                        let mut cls = classify_clicks_pamguard(
+                            &samples,
+                            fs,
+                            &clicks,
+                            PamGuardClickPreset::Delphinid,
+                        );
+                        if cls.len() > 300 {
+                            cls.sort_by(|a, b| {
+                                b.click.event.snr_db.total_cmp(&a.click.event.snr_db)
+                            });
+                            cls.truncate(300);
+                            cls.sort_by(|a, b| {
+                                a.click.peak_time_sec.total_cmp(&b.click.peak_time_sec)
+                            });
+                        }
+                        let cap = cls.len();
+                        let n_clusters = chinese_whispers_cluster_clicks(&mut cls[..cap], 0.75, 12);
+                        for cid in 0..n_clusters {
+                            let members: Vec<&ClassifiedClick> = cls[..cap]
+                                .iter()
+                                .filter(|c| c.cluster_id == Some(cid))
+                                .collect();
+                            // Require >= 3 clicks for a valid odontocete click cluster (reject singletons/noise)
+                            if members.len() < 3 {
+                                continue;
+                            }
+                            if let (Some(first), Some(last)) = (members.first(), members.last()) {
+                                let mean_f =
+                                    members.iter().map(|c| c.click.peak_freq_hz).sum::<f64>()
+                                        / members.len() as f64;
+                                chunk_events.push(DetectionEvent {
+                                    start_sec: first.click.peak_time_sec,
+                                    end_sec: (last.click.peak_time_sec + 0.01)
+                                        .max(first.click.peak_time_sec + 0.02),
+                                    low_freq_hz: lo,
+                                    high_freq_hz: hi,
+                                    peak_freq_hz: Some(mean_f),
+                                    snr_db: members
+                                        .iter()
+                                        .map(|c| c.click.event.snr_db)
+                                        .fold(0.0, f64::max),
+                                    confidence: 0.85,
+                                    label: format!("CW_Cluster_{}", cid + 1),
+                                    detector: "ChineseWhispers".into(),
                                     notes: format!(
-                                        "Bearing {:.1} deg, TDOA {:.3} ms, corr {:.2}",
-                                        b.bearing_deg,
-                                        b.tdoa_sec * 1000.0,
-                                        b.correlation_peak
+                                        "{} clicks, mean peak {:.1} kHz",
+                                        members.len(),
+                                        mean_f / 1000.0
                                     ),
                                 });
                             }
                         }
-                        pos += step;
                     }
                 }
-            }
-            "beamformer" | "localize_2d" => {
-                if num_ch >= 2 {
-                    let mut ch_bufs: Vec<Vec<f64>> = vec![samples.clone()];
-                    for c_idx in 1..(num_ch as usize).min(4) {
-                        let s_c = pager
-                            .read_cached_window(c_idx, cursor, take)
-                            .map_err(|e| e.to_string())?;
-                        ch_bufs.push(s_c);
+                "whistle" | "whistle_moan" | "rocca" => {
+                    let spec = compute_spectrogram(&samples, fs, &spec_cfg, &cal, repr)
+                        .map_err(|e| e.to_string())?;
+                    let contours = run_whistle_and_moan(
+                        &spec,
+                        &WhistleMoanConfig {
+                            low_freq_hz: lo,
+                            high_freq_hz: hi,
+                            snr_threshold_db: snr_db.max(2.0),
+                            ..WhistleMoanConfig::default()
+                        },
+                    );
+                    let mut evs: Vec<DetectionEvent> =
+                        contours.iter().map(|c| c.event.clone()).collect();
+                    if mode_lc == "rocca" {
+                        let rf = build_cli_rocca_reference_rf();
+                        let feats: Vec<RoccaFeatures> =
+                            contours.iter().map(extract_rocca_50_features).collect();
+                        let _ = classify_encounter(&rf, &contours);
+                        for (ev, feat) in evs.iter_mut().zip(feats.iter()) {
+                            let pred = predict_whistle(&rf, feat);
+                            let conf = pred
+                                .probabilities
+                                .get(pred.class_index)
+                                .copied()
+                                .unwrap_or(0.5)
+                                .clamp(0.0, 1.0);
+                            ev.detector = "ROCCA_50Feat_RF".into();
+                            ev.label = pred.predicted_class.clone();
+                            ev.confidence = conf;
+                        }
                     }
-                    let min_len = ch_bufs.iter().map(|v| v.len()).min().unwrap_or(0);
-                    let slices: Vec<&[f64]> = ch_bufs.iter().map(|v| &v[..min_len]).collect();
-                    let spacing_m = 1.5;
-                    let hydro_x: Vec<f64> =
-                        (0..slices.len()).map(|i| i as f64 * spacing_m).collect();
-                    let scan = beamform_scan_response(&slices, fs, &hydro_x, 1500.0, 5.0);
-                    let mut scan_dbs: Vec<f64> = scan.iter().map(|s| s.1).filter(|v| v.is_finite()).collect();
-                    scan_dbs.sort_by(|a, b| a.total_cmp(b));
-                    let median_scan_db = scan_dbs.get(scan_dbs.len() / 2).copied().unwrap_or(0.0);
-                    if ch_bufs.len() >= 3 {
-                        let mut tdoas = Vec::new();
-                        for c_idx in 1..ch_bufs.len() {
-                            if let Some(b) = estimate_tdoa_bearing(
-                                slices[0],
-                                slices[c_idx],
-                                fs,
-                                spacing_m,
-                                1500.0,
-                            ) {
-                                tdoas.push(b.tdoa_sec);
+                    chunk_events = evs;
+                }
+                "gpl" => {
+                    let spec = compute_spectrogram(&samples, fs, &spec_cfg, &cal, repr)
+                        .map_err(|e| e.to_string())?;
+                    chunk_events = run_gpl_detector(
+                        &spec,
+                        &GplConfig {
+                            low_freq_hz: lo,
+                            high_freq_hz: hi,
+                            threshold_multiplier: snr_db.max(2.0),
+                            ..GplConfig::default()
+                        },
+                    );
+                }
+                "airgun" => {
+                    chunk_events = run_airgun_detector(
+                        &samples,
+                        fs,
+                        &AirgunConfig {
+                            low_freq_hz: lo,
+                            high_freq_hz: hi,
+                            mad_multiplier: snr_db.max(3.0),
+                            ..AirgunConfig::default()
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                "fin_whale" | "fin" => {
+                    let (lf_samples, lf_sr) = if fs > 4000.0 {
+                        let factor = ((fs / 2000.0).floor() as usize).clamp(2, 64);
+                        match decimate_signal(&samples, fs, factor) {
+                            Ok((dec, new_sr)) if dec.len() >= 256 => (dec, new_sr),
+                            _ => (samples.clone(), fs),
+                        }
+                    } else {
+                        (samples.clone(), fs)
+                    };
+                    let lf_nfft = 1024usize.min(lf_samples.len().max(64));
+                    let lf_nfft = if lf_nfft.is_multiple_of(2) {
+                        lf_nfft
+                    } else {
+                        lf_nfft.saturating_sub(1).max(64)
+                    };
+                    let lf_dur = lf_samples.len() as f64 / lf_sr;
+                    let tave = (lf_dur / 40.0).max(lf_nfft as f64 / lf_sr);
+                    let ltsa = compute_ltsa_columns(
+                        &lf_samples,
+                        lf_sr,
+                        &LtsaConfig {
+                            tave_sec: tave,
+                            nfft: lf_nfft,
+                            window: WindowKind::TritonHanning,
+                            detrend_mean: true,
+                        },
+                        &cal,
+                        repr,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let res = run_fin_whale_index(
+                        &ltsa,
+                        &FinWhaleConfig {
+                            threshold_db: snr_db.max(1.0),
+                            min_bout_sec: (dur_sec * 0.15).clamp(1.0, 15.0),
+                            ..FinWhaleConfig::default()
+                        },
+                    );
+                    chunk_events = res.bouts;
+                }
+                "ship" | "vessel" => {
+                    let (lf_samples, lf_sr) = if fs > 4000.0 {
+                        let factor = ((fs / 2000.0).floor() as usize).clamp(2, 64);
+                        match decimate_signal(&samples, fs, factor) {
+                            Ok((dec, new_sr)) if dec.len() >= 256 => (dec, new_sr),
+                            _ => (samples.clone(), fs),
+                        }
+                    } else {
+                        (samples.clone(), fs)
+                    };
+                    let lf_nfft = 1024usize.min(lf_samples.len().max(64));
+                    let lf_nfft = if lf_nfft.is_multiple_of(2) {
+                        lf_nfft
+                    } else {
+                        lf_nfft.saturating_sub(1).max(64)
+                    };
+                    let lf_dur = lf_samples.len() as f64 / lf_sr;
+                    let tave = (lf_dur / 40.0).max(lf_nfft as f64 / lf_sr);
+                    let ltsa = compute_ltsa_columns(
+                        &lf_samples,
+                        lf_sr,
+                        &LtsaConfig {
+                            tave_sec: tave,
+                            nfft: lf_nfft,
+                            window: WindowKind::TritonHanning,
+                            detrend_mean: true,
+                        },
+                        &cal,
+                        repr,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let min_dur = min_duration_sec
+                        .unwrap_or_else(|| p_f64("min_duration_sec", 10.0))
+                        .max(2.0);
+                    chunk_events = run_ship_detector(
+                        &ltsa,
+                        &ShipDetectorConfig {
+                            low_freq_hz: lo.min(400.0),
+                            high_freq_hz: hi.min(lf_sr * 0.45).max(lo.min(400.0) + 50.0),
+                            snr_threshold_db: snr_db.max(1.0),
+                            min_duration_sec: min_dur,
+                            background_window_sec: background_window_sec
+                                .unwrap_or_else(|| (dur_sec * 2.0).clamp(30.0, 3600.0)),
+                            ..ShipDetectorConfig::default()
+                        },
+                    );
+                }
+                "fish_chorus" | "fish" => {
+                    let fc = run_fish_chorus_detector(
+                        &samples,
+                        fs,
+                        &FishChorusConfig {
+                            low_freq_hz: lo,
+                            high_freq_hz: hi,
+                            snr_threshold_db: snr_db.max(2.0),
+                            ..FishChorusConfig::default()
+                        },
+                    );
+                    chunk_events = fc.events.clone();
+                    last_fish = Some(fc);
+                }
+                "sperm_ipi" | "sperm" => {
+                    if nyq >= 1200.0 {
+                        let s_hi = hi.min(nyq * 0.95);
+                        let s_lo = lo.max(500.0).min(s_hi * 0.8);
+                        let clicks = run_spice_click_detector(
+                            &samples,
+                            fs,
+                            &SpiceClickConfig {
+                                low_freq_hz: s_lo,
+                                high_freq_hz: s_hi,
+                                tkeo_mad_multiplier: snr_db.max(4.0),
+                                min_ici_ms: 25.0,
+                                ..SpiceClickConfig::default()
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let win_samps = ((0.025 * fs).round() as usize).max(64);
+                        let mut snippets = Vec::new();
+                        for c in &clicks {
+                            let center = (c.peak_time_sec * fs).round() as usize;
+                            let s0 = center.saturating_sub(win_samps / 8);
+                            let s1 = (s0 + win_samps).min(samples.len());
+                            if s1 > s0 + 32 {
+                                snippets.push(samples[s0..s1].to_vec());
                             }
                         }
-                        if tdoas.len() == ch_bufs.len() - 1 {
-                            let coords: Vec<[f64; 2]> = (0..ch_bufs.len())
-                                .map(|i| {
-                                    let ang = (i as f64) * std::f64::consts::TAU
-                                        / (ch_bufs.len() as f64);
-                                    [spacing_m * ang.cos(), spacing_m * ang.sin()]
-                                })
-                                .collect();
-                            last_loc = localize_2d_tdoa(&coords, &tdoas, 1500.0);
+                        if let Some(ipi) = estimate_sperm_whale_ipi(&snippets, fs) {
+                            let note = format!(
+                                "IPI={:.2} ms -> BodyLen={:.1} m ({} clicks, conf {:.0}%)",
+                                ipi.ipi_ms,
+                                ipi.body_length_m,
+                                ipi.click_count,
+                                ipi.confidence * 100.0
+                            );
+                            for c in &clicks {
+                                chunk_events.push(DetectionEvent {
+                                    start_sec: (c.peak_time_sec - 0.001).max(0.0),
+                                    end_sec: c.peak_time_sec + 0.015,
+                                    low_freq_hz: s_lo,
+                                    high_freq_hz: s_hi,
+                                    peak_freq_hz: Some(c.peak_freq_hz),
+                                    snr_db: c.event.snr_db,
+                                    confidence: ipi.confidence.clamp(0.0, 1.0),
+                                    label: "SpermWhale_IPI".into(),
+                                    detector: "SpermWhale_IPI".into(),
+                                    notes: note.clone(),
+                                });
+                            }
+                            last_sperm = Some(ipi);
                         }
                     }
-                    if let Some((best_deg, best_db)) = scan
+                }
+                "right_whale" | "upsweep" => {
+                    let (lf_samples, lf_sr) = if fs > 4000.0 {
+                        let factor = ((fs / 2000.0).floor() as usize).clamp(2, 64);
+                        match decimate_signal(&samples, fs, factor) {
+                            Ok((dec, new_sr)) if dec.len() >= 256 => (dec, new_sr),
+                            _ => (samples.clone(), fs),
+                        }
+                    } else {
+                        (samples.clone(), fs)
+                    };
+                    let min_sc = (snr_db / 18.0).clamp(0.25, 0.75);
+                    chunk_events = run_right_whale_upsweep_detector(&lf_samples, lf_sr, min_sc);
+                }
+                "xcorr" | "template_match" | "xcorr_blue_bcall" | "xcorr_fish" => {
+                    let (xc_samples, xc_sr, xc_cfg) =
+                        if mode_lc == "xcorr_blue_bcall" && fs > 4000.0 {
+                            let factor = ((fs / 1000.0).floor() as usize).clamp(2, 96);
+                            match decimate_signal(&samples, fs, factor) {
+                                Ok((dec, new_sr)) if dec.len() >= 128 => {
+                                    let lf_nfft = 1024usize.min(dec.len());
+                                    let lf_nfft = if lf_nfft.is_multiple_of(2) {
+                                        lf_nfft
+                                    } else {
+                                        lf_nfft.saturating_sub(1).max(64)
+                                    };
+                                    (
+                                        dec,
+                                        new_sr,
+                                        SpectrogramConfig {
+                                            nfft: lf_nfft,
+                                            overlap_pct: 75.0,
+                                            window: WindowKind::HannSymmetric,
+                                            detrend_mean: true,
+                                            window_len: None,
+                                        },
+                                    )
+                                }
+                                _ => (samples.clone(), fs, spec_cfg),
+                            }
+                        } else {
+                            (samples.clone(), fs, spec_cfg)
+                        };
+                    let spec = compute_spectrogram(&xc_samples, xc_sr, &xc_cfg, &cal, repr)
+                        .map_err(|e| e.to_string())?;
+                    let dt = if spec.times_sec.len() > 1 {
+                        (spec.times_sec[1] - spec.times_sec[0]).max(0.005)
+                    } else {
+                        0.05
+                    };
+                    let min_score = if mode_lc == "xcorr_fish" {
+                        (snr_db / 18.0).clamp(0.35, 0.85)
+                    } else {
+                        (snr_db / 15.0).clamp(0.45, 0.92)
+                    };
+                    let preset_tpl = if mode_lc == "xcorr_blue_bcall" {
+                        generate_blue_whale_bcall_template(&spec.freqs_hz, dt)
+                            .map(|(k, c, b, t)| (k, c, b, t, "BlueWhale_BCall"))
+                    } else if mode_lc == "xcorr_fish" {
+                        generate_fish_chorus_template(&spec.freqs_hz, dt)
+                            .map(|(k, c, b, t)| (k, c, b, t, "Fish_Chorus_XCorr"))
+                    } else {
+                        None
+                    };
+                    if let Some((k_lo, tpl_cols, tpl_bins, tpl, lbl)) = preset_tpl {
+                        let min_sep = if mode_lc == "xcorr_blue_bcall" {
+                            4.0
+                        } else if mode_lc == "xcorr_fish" {
+                            0.5
+                        } else {
+                            0.25
+                        };
+                        chunk_events = run_template_match(
+                            &spec,
+                            k_lo,
+                            tpl_cols,
+                            tpl_bins,
+                            &tpl,
+                            &TemplateMatchConfig {
+                                min_score,
+                                min_separation_sec: min_sep,
+                                label: lbl.into(),
+                            },
+                        );
+                    } else {
+                        let k_lo = spec.freqs_hz.iter().position(|&f| f >= lo).unwrap_or(0);
+                        let k_hi = spec
+                            .freqs_hz
+                            .iter()
+                            .rposition(|&f| f <= hi)
+                            .unwrap_or(spec.nfreq.saturating_sub(1))
+                            .max(k_lo);
+                        let tpl_bins = (k_hi - k_lo + 1).max(1);
+                        let tpl_cols = (spec.ntime / 8).clamp(3, 24).min(spec.ntime);
+                        if spec.ntime >= tpl_cols && tpl_bins > 0 {
+                            let mut bg_db = vec![-120.0_f64; tpl_bins];
+                            let mut col_tmp = Vec::with_capacity(spec.ntime);
+                            for b in 0..tpl_bins {
+                                col_tmp.clear();
+                                for t in 0..spec.ntime {
+                                    col_tmp.push(spec.psd_db_f32[t * spec.nfreq + k_lo + b] as f64);
+                                }
+                                col_tmp.sort_by(|a, c| a.total_cmp(c));
+                                bg_db[b] = col_tmp[col_tmp.len() / 2];
+                            }
+                            let mut best_c0 = 0usize;
+                            let mut best_excess = f64::NEG_INFINITY;
+                            let mut best_peak_snr = 0.0_f64;
+                            for c0 in 0..=(spec.ntime - tpl_cols) {
+                                let mut ex = 0.0;
+                                let mut pk = 0.0_f64;
+                                for c in 0..tpl_cols {
+                                    let base = (c0 + c) * spec.nfreq + k_lo;
+                                    for b in 0..tpl_bins {
+                                        let d =
+                                            (spec.psd_db_f32[base + b] as f64 - bg_db[b]).max(0.0);
+                                        ex += d;
+                                        if d > pk {
+                                            pk = d;
+                                        }
+                                    }
+                                }
+                                if ex > best_excess {
+                                    best_excess = ex;
+                                    best_peak_snr = pk;
+                                    best_c0 = c0;
+                                }
+                            }
+                            if best_peak_snr >= 6.0 {
+                                let mut tpl = Vec::with_capacity(tpl_cols * tpl_bins);
+                                for c in 0..tpl_cols {
+                                    let base = (best_c0 + c) * spec.nfreq + k_lo;
+                                    tpl.extend_from_slice(&spec.psd_db_f32[base..base + tpl_bins]);
+                                }
+                                chunk_events = run_template_match(
+                                    &spec,
+                                    k_lo,
+                                    tpl_cols,
+                                    tpl_bins,
+                                    &tpl,
+                                    &TemplateMatchConfig {
+                                        min_score,
+                                        min_separation_sec: 0.25,
+                                        label: "XCorr_Template".into(),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                "bearing" | "tdoa_bearing" => {
+                    if num_ch >= 2 {
+                        let ch1 = pager
+                            .read_cached_window(1, cursor, take)
+                            .map_err(|e| e.to_string())?;
+                        let step = ((0.5 * fs).round() as usize).max(256);
+                        let len = samples.len().min(ch1.len());
+                        let mut pos = 0usize;
+                        while pos + step <= len {
+                            if let Some(b) = estimate_tdoa_bearing(
+                                &samples[pos..pos + step],
+                                &ch1[pos..pos + step],
+                                fs,
+                                1.5,
+                                1500.0,
+                            ) {
+                                bearings_count += 1;
+                                if b.correlation_peak >= 0.15 {
+                                    let t_rel = pos as f64 / fs;
+                                    chunk_events.push(DetectionEvent {
+                                        start_sec: t_rel,
+                                        end_sec: t_rel + (step as f64 / fs),
+                                        low_freq_hz: lo,
+                                        high_freq_hz: hi,
+                                        peak_freq_hz: Some(0.5 * (lo + hi)),
+                                        snr_db: b.correlation_peak * 20.0,
+                                        confidence: b.correlation_peak.clamp(0.0, 1.0),
+                                        label: format!("TDOA_{:.0}deg", b.bearing_deg),
+                                        detector: "Stereo_TDOA".into(),
+                                        notes: format!(
+                                            "Bearing {:.1} deg, TDOA {:.3} ms, corr {:.2}",
+                                            b.bearing_deg,
+                                            b.tdoa_sec * 1000.0,
+                                            b.correlation_peak
+                                        ),
+                                    });
+                                }
+                            }
+                            pos += step;
+                        }
+                    }
+                }
+                "beamformer" | "localize_2d" => {
+                    if num_ch >= 2 {
+                        let mut ch_bufs: Vec<Vec<f64>> = vec![samples.clone()];
+                        for c_idx in 1..(num_ch as usize).min(4) {
+                            let s_c = pager
+                                .read_cached_window(c_idx, cursor, take)
+                                .map_err(|e| e.to_string())?;
+                            ch_bufs.push(s_c);
+                        }
+                        let min_len = ch_bufs.iter().map(|v| v.len()).min().unwrap_or(0);
+                        let slices: Vec<&[f64]> = ch_bufs.iter().map(|v| &v[..min_len]).collect();
+                        let spacing_m = 1.5;
+                        let hydro_x: Vec<f64> =
+                            (0..slices.len()).map(|i| i as f64 * spacing_m).collect();
+                        let scan = beamform_scan_response(&slices, fs, &hydro_x, 1500.0, 5.0);
+                        let mut scan_dbs: Vec<f64> =
+                            scan.iter().map(|s| s.1).filter(|v| v.is_finite()).collect();
+                        scan_dbs.sort_by(|a, b| a.total_cmp(b));
+                        let median_scan_db =
+                            scan_dbs.get(scan_dbs.len() / 2).copied().unwrap_or(0.0);
+                        if ch_bufs.len() >= 3 {
+                            let mut tdoas = Vec::new();
+                            for c_idx in 1..ch_bufs.len() {
+                                if let Some(b) = estimate_tdoa_bearing(
+                                    slices[0],
+                                    slices[c_idx],
+                                    fs,
+                                    spacing_m,
+                                    1500.0,
+                                ) {
+                                    tdoas.push(b.tdoa_sec);
+                                }
+                            }
+                            if tdoas.len() == ch_bufs.len() - 1 {
+                                let coords: Vec<[f64; 2]> = (0..ch_bufs.len())
+                                    .map(|i| {
+                                        let ang = (i as f64) * std::f64::consts::TAU
+                                            / (ch_bufs.len() as f64);
+                                        [spacing_m * ang.cos(), spacing_m * ang.sin()]
+                                    })
+                                    .collect();
+                                last_loc = localize_2d_tdoa(&coords, &tdoas, 1500.0);
+                            }
+                        }
+                        if let Some((best_deg, best_db)) = scan.iter().copied().max_by(|a, b| {
+                            a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
+                        }) {
+                            if best_db.is_finite() && (best_db - median_scan_db) >= 2.0 {
+                                bearings_count += 1;
+                                chunk_events.push(DetectionEvent {
+                                    start_sec: 0.0,
+                                    end_sec: dur_sec.min(5.0),
+                                    low_freq_hz: lo,
+                                    high_freq_hz: hi,
+                                    peak_freq_hz: Some(0.5 * (lo + hi)),
+                                    snr_db: best_db,
+                                    confidence: 0.9,
+                                    label: format!("Beamformer_{:.0}deg", best_deg),
+                                    detector: "Beamformer_2D".into(),
+                                    notes: format!(
+                                        "Peak {:.0} deg ({:.1} dB, gain {:.1} dB, {}ch)",
+                                        best_deg,
+                                        best_db,
+                                        best_db - median_scan_db,
+                                        slices.len()
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+                "reef_snap" | "reef" | "shrimp" => {
+                    let win_sec =
+                        background_window_sec.unwrap_or_else(|| (dur_sec / 12.0).clamp(1.0, 10.0));
+                    let chunk_utc = start_utc_hour.map(|h| (h + t_off / 3600.0) % 24.0);
+                    let eco = compute_reef_snap_ecology(
+                        &samples,
+                        fs,
+                        chunk_utc,
+                        win_sec,
+                        &VetoConfig::default(),
+                    );
+                    for (&ts, &rate) in eco
+                        .timestamps_sec
                         .iter()
-                        .copied()
-                        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                        .zip(eco.snaps_per_min_series.iter())
                     {
-                        if best_db.is_finite() && (best_db - median_scan_db) >= 2.0 {
-                            bearings_count += 1;
+                        all_reef_ts.push(ts + t_off);
+                        all_reef_rates.push(rate);
+                        if rate > 0.0 {
                             chunk_events.push(DetectionEvent {
-                                start_sec: 0.0,
-                                end_sec: dur_sec.min(5.0),
-                                low_freq_hz: lo,
-                                high_freq_hz: hi,
-                                peak_freq_hz: Some(0.5 * (lo + hi)),
-                                snr_db: best_db,
-                                confidence: 0.9,
-                                label: format!("Beamformer_{:.0}deg", best_deg),
-                                detector: "Beamformer_2D".into(),
-                                notes: format!(
-                                    "Peak {:.0} deg ({:.1} dB, gain {:.1} dB, {}ch)",
-                                    best_deg,
-                                    best_db,
-                                    best_db - median_scan_db,
-                                    slices.len()
-                                ),
+                                start_sec: ts,
+                                end_sec: (ts + win_sec).min(dur_sec),
+                                low_freq_hz: 2000.0_f64.min(nyq * 0.8),
+                                high_freq_hz: 20_000.0_f64.min(nyq * 0.98),
+                                peak_freq_hz: Some(5000.0_f64.min(nyq * 0.9)),
+                                snr_db: if eco.reef_spl_2_20khz_db.is_finite() {
+                                    eco.reef_spl_2_20khz_db
+                                } else {
+                                    0.0
+                                },
+                                confidence: (rate / 300.0).clamp(0.1, 1.0),
+                                label: format!("ReefSnap_{:.0}/m", rate),
+                                detector: "ReefSnapEcology".into(),
+                                notes: format!("{:.1} snaps/min", rate),
                             });
                         }
                     }
+                    reef_spl_lin_sum += 10.0_f64.powf(eco.reef_spl_2_20khz_db / 10.0);
+                    reef_kurt_sum += eco.excess_kurtosis_2_20khz;
+                    last_reef = Some(eco);
                 }
-            }
-            "reef_snap" | "reef" | "shrimp" => {
-                let win_sec = background_window_sec
-                    .unwrap_or_else(|| (dur_sec / 12.0).clamp(1.0, 10.0));
-                let chunk_utc = start_utc_hour.map(|h| (h + t_off / 3600.0) % 24.0);
-                let eco = compute_reef_snap_ecology(
-                    &samples,
-                    fs,
-                    chunk_utc,
-                    win_sec,
-                    &VetoConfig::default(),
-                );
-                for (&ts, &rate) in eco
-                    .timestamps_sec
-                    .iter()
-                    .zip(eco.snaps_per_min_series.iter())
-                {
-                    all_reef_ts.push(ts + t_off);
-                    all_reef_rates.push(rate);
-                    if rate > 0.0 {
-                        chunk_events.push(DetectionEvent {
-                            start_sec: ts,
-                            end_sec: (ts + win_sec).min(dur_sec),
-                            low_freq_hz: 2000.0_f64.min(nyq * 0.8),
-                            high_freq_hz: 20_000.0_f64.min(nyq * 0.98),
-                            peak_freq_hz: Some(5000.0_f64.min(nyq * 0.9)),
-                            snr_db: if eco.reef_spl_2_20khz_db.is_finite() {
-                                eco.reef_spl_2_20khz_db
-                            } else {
-                                0.0
-                            },
-                            confidence: (rate / 300.0).clamp(0.1, 1.0),
-                            label: format!("ReefSnap_{:.0}/m", rate),
-                            detector: "ReefSnapEcology".into(),
-                            notes: format!("{:.1} snaps/min", rate),
-                        });
-                    }
+                "vad" => {
+                    chunk_events = run_vad_segmenter(
+                        &samples,
+                        fs,
+                        &VadConfig {
+                            threshold_db: snr_db.max(2.0),
+                            min_duration_sec: min_duration_sec
+                                .unwrap_or_else(|| VadConfig::default().min_duration_sec),
+                            ..Default::default()
+                        },
+                    );
                 }
-                reef_spl_lin_sum += 10.0_f64.powf(eco.reef_spl_2_20khz_db / 10.0);
-                reef_kurt_sum += eco.excess_kurtosis_2_20khz;
-                last_reef = Some(eco);
-            }
-            "vad" => {
-                chunk_events = run_vad_segmenter(
-                    &samples,
-                    fs,
-                    &VadConfig {
-                        threshold_db: snr_db.max(2.0),
-                        min_duration_sec: min_duration_sec
-                            .unwrap_or_else(|| VadConfig::default().min_duration_sec),
-                        ..Default::default()
-                    },
-                );
-            }
-            "nonlinear_nlp" | "nlp" | "nonlinear" => {
-                let nlp_cfg = NlpConfig {
-                    low_freq_hz: lo,
-                    high_freq_hz: hi,
-                    snr_db: snr_db.clamp(2.0, 40.0),
-                    shr_thresh_db: p_f64("shr_thresh_db", -6.0),
-                    jump_hz: p_f64("jump_hz", 250.0),
-                    entropy_thresh: p_f64("entropy_thresh", 0.72),
-                    min_dur_ms: p_f64("min_dur_ms", 40.0),
-                };
-                let norm: Vec<f64> = if (fs_scale - 1.0).abs() > 1e-9 {
-                    samples.iter().map(|&s| s / fs_scale).collect()
-                } else {
-                    samples.clone()
-                };
-                chunk_events = run_nonlinear_detector(&norm, fs, &nlp_cfg).detections;
-            }
-            _ => unreachable!("validated by cli_detector_defaults"),
+                "nonlinear_nlp" | "nlp" | "nonlinear" => {
+                    let nlp_cfg = NlpConfig {
+                        low_freq_hz: lo,
+                        high_freq_hz: hi,
+                        snr_db: snr_db.clamp(2.0, 40.0),
+                        shr_thresh_db: p_f64("shr_thresh_db", -6.0),
+                        jump_hz: p_f64("jump_hz", 250.0),
+                        entropy_thresh: p_f64("entropy_thresh", 0.72),
+                        min_dur_ms: p_f64("min_dur_ms", 40.0),
+                    };
+                    let norm: Vec<f64> = if (fs_scale - 1.0).abs() > 1e-9 {
+                        samples.iter().map(|&s| s / fs_scale).collect()
+                    } else {
+                        samples.clone()
+                    };
+                    chunk_events = run_nonlinear_detector(&norm, fs, &nlp_cfg).detections;
+                }
+                _ => unreachable!("validated by cli_detector_defaults"),
             }
         }
 
@@ -2578,7 +2747,10 @@ fn cmd_detect(
     );
     for w in &sanity_report.warnings {
         if w.severity != soniclet_detect::SanitySeverity::Info {
-            eprintln!("[SANITY {:?}] {}: {} ({})", w.severity, w.code, w.title, w.suggested_action);
+            eprintln!(
+                "[SANITY {:?}] {}: {} ({})",
+                w.severity, w.code, w.title, w.suggested_action
+            );
         }
     }
 
@@ -2604,85 +2776,29 @@ fn cmd_detect(
     }
 
     if let Some(p) = db_out {
+        ensure_parent_dir(p)?;
         let mut db = ProjectDatabase::open(p).map_err(|e| e.to_string())?;
         db.insert_batch(&records).map_err(|e| e.to_string())?;
-        let requested_dbpp = matches!(p_str("threshold_mode"), Some("db_pp") | Some("dbpp"));
-    let sanity_report = compute_detector_sanity_report(
-        &mode_lc,
-        (scanned_end_sec - scan_start).max(1e-3),
-        total_detections_found,
-        &events,
-        &density_histogram,
-        duration_sec,
-        total_vetoed,
-        shrimp_veto,
-        requested_dbpp,
-        &cal,
-        None,
-    );
-    for w in &sanity_report.warnings {
-        if w.severity != soniclet_detect::SanitySeverity::Info {
-            eprintln!("[SANITY {:?}] {}: {} ({})", w.severity, w.code, w.title, w.suggested_action);
-        }
-    }
-
-    if !json_stdout {
+        if !json_stdout {
             println!("Saved to SQLite DB -> {}", p.display());
         }
     }
     if let Some(p) = raven_out {
+        ensure_parent_dir(p)?;
         export_raven_tsv(&records, p).map_err(|e| e.to_string())?;
-        let requested_dbpp = matches!(p_str("threshold_mode"), Some("db_pp") | Some("dbpp"));
-    let sanity_report = compute_detector_sanity_report(
-        &mode_lc,
-        (scanned_end_sec - scan_start).max(1e-3),
-        total_detections_found,
-        &events,
-        &density_histogram,
-        duration_sec,
-        total_vetoed,
-        shrimp_veto,
-        requested_dbpp,
-        &cal,
-        None,
-    );
-    for w in &sanity_report.warnings {
-        if w.severity != soniclet_detect::SanitySeverity::Info {
-            eprintln!("[SANITY {:?}] {}: {} ({})", w.severity, w.code, w.title, w.suggested_action);
-        }
-    }
-
-    if !json_stdout {
+        if !json_stdout {
             println!("Saved Raven TSV -> {}", p.display());
         }
     }
     if let Some(p) = audacity_out {
+        ensure_parent_dir(p)?;
         export_audacity_labels(&records, p).map_err(|e| e.to_string())?;
-        let requested_dbpp = matches!(p_str("threshold_mode"), Some("db_pp") | Some("dbpp"));
-    let sanity_report = compute_detector_sanity_report(
-        &mode_lc,
-        (scanned_end_sec - scan_start).max(1e-3),
-        total_detections_found,
-        &events,
-        &density_histogram,
-        duration_sec,
-        total_vetoed,
-        shrimp_veto,
-        requested_dbpp,
-        &cal,
-        None,
-    );
-    for w in &sanity_report.warnings {
-        if w.severity != soniclet_detect::SanitySeverity::Info {
-            eprintln!("[SANITY {:?}] {}: {} ({})", w.severity, w.code, w.title, w.suggested_action);
-        }
-    }
-
-    if !json_stdout {
+        if !json_stdout {
             println!("Saved Audacity labels -> {}", p.display());
         }
     }
     if let Some(p) = csv_out {
+        ensure_parent_dir(p)?;
         if matches!(mode_lc.as_str(), "reef_snap" | "reef" | "shrimp") {
             if let Some(ref eco) = last_reef {
                 std::fs::write(p, reef_ecology_to_csv(eco))
@@ -2691,28 +2807,16 @@ fn cmd_detect(
         } else {
             export_csv(&records, p).map_err(|e| e.to_string())?;
         }
-        let requested_dbpp = matches!(p_str("threshold_mode"), Some("db_pp") | Some("dbpp"));
-    let sanity_report = compute_detector_sanity_report(
-        &mode_lc,
-        (scanned_end_sec - scan_start).max(1e-3),
-        total_detections_found,
-        &events,
-        &density_histogram,
-        duration_sec,
-        total_vetoed,
-        shrimp_veto,
-        requested_dbpp,
-        &cal,
-        None,
-    );
-    for w in &sanity_report.warnings {
-        if w.severity != soniclet_detect::SanitySeverity::Info {
-            eprintln!("[SANITY {:?}] {}: {} ({})", w.severity, w.code, w.title, w.suggested_action);
+        if !json_stdout {
+            println!("Saved CSV -> {}", p.display());
         }
     }
-
-    if !json_stdout {
-            println!("Saved CSV -> {}", p.display());
+    if let Some(p) = tethys_out {
+        ensure_parent_dir(p)?;
+        export_tethys_xml(&records, deployment, src.meta.start_utc, p)
+            .map_err(|e| e.to_string())?;
+        if !json_stdout {
+            println!("Saved Tethys XML -> {}", p.display());
         }
     }
     if let Some(p) = json_out {
@@ -2745,6 +2849,7 @@ fn cmd_detect(
         if json_stdout {
             println!("{}", text);
         } else {
+            ensure_parent_dir(p)?;
             std::fs::write(p, text)
                 .map_err(|e| format!("could not write '{}': {}", p.display(), e))?;
             println!("Saved JSON -> {}", p.display());
@@ -2767,54 +2872,16 @@ fn cmd_detect(
             selections: records,
         };
         if let Some(p) = xlsx_out {
+            ensure_parent_dir(p)?;
             export_excel_xlsx(&bundle, p).map_err(|e| e.to_string())?;
-            let requested_dbpp = matches!(p_str("threshold_mode"), Some("db_pp") | Some("dbpp"));
-    let sanity_report = compute_detector_sanity_report(
-        &mode_lc,
-        (scanned_end_sec - scan_start).max(1e-3),
-        total_detections_found,
-        &events,
-        &density_histogram,
-        duration_sec,
-        total_vetoed,
-        shrimp_veto,
-        requested_dbpp,
-        &cal,
-        None,
-    );
-    for w in &sanity_report.warnings {
-        if w.severity != soniclet_detect::SanitySeverity::Info {
-            eprintln!("[SANITY {:?}] {}: {} ({})", w.severity, w.code, w.title, w.suggested_action);
-        }
-    }
-
-    if !json_stdout {
+            if !json_stdout {
                 println!("Saved Excel report -> {}", p.display());
             }
         }
         if let Some(p) = pdf_out {
+            ensure_parent_dir(p)?;
             export_pdf_report(&bundle, p).map_err(|e| e.to_string())?;
-            let requested_dbpp = matches!(p_str("threshold_mode"), Some("db_pp") | Some("dbpp"));
-    let sanity_report = compute_detector_sanity_report(
-        &mode_lc,
-        (scanned_end_sec - scan_start).max(1e-3),
-        total_detections_found,
-        &events,
-        &density_histogram,
-        duration_sec,
-        total_vetoed,
-        shrimp_veto,
-        requested_dbpp,
-        &cal,
-        None,
-    );
-    for w in &sanity_report.warnings {
-        if w.severity != soniclet_detect::SanitySeverity::Info {
-            eprintln!("[SANITY {:?}] {}: {} ({})", w.severity, w.code, w.title, w.suggested_action);
-        }
-    }
-
-    if !json_stdout {
+            if !json_stdout {
                 println!("Saved PDF report -> {}", p.display());
             }
         }
@@ -2828,67 +2895,80 @@ fn cmd_verify(
     bib_out: Option<&Path>,
 ) -> Result<(), String> {
     let cert = run_live_gold_standard_self_test();
+    let json_stdout = is_stdout_path(json_out);
 
-    println!(
-        "=== Soniclet v{} — Gold-Standard Scientific Verification ===",
-        cert.soniclet_version
-    );
-    println!(
-        "Author:    {} (ORCID: {})",
-        cert.author, cert.orcid
-    );
-    println!("Zenodo:    https://doi.org/{}", cert.zenodo_doi);
-    println!("Platform:  {}", cert.platform);
-    println!("Timestamp: {}", cert.timestamp_utc);
-    println!();
-    println!(
-        "{:<3} {:<6} {:<22} {:<44} {:<26} {:<24} {:>8}",
-        "#", "STATUS", "CATEGORY", "CHECK", "MEASURED", "THRESHOLD", "TIME"
-    );
-    println!("{}", "-".repeat(139));
-    for c in &cert.checks {
-        let status = if c.passed { "PASS" } else { "FAIL" };
+    if !json_stdout {
         println!(
-            "{:<3} {:<6} {:<22} {:<44} {:<26} {:<24} {:>6.2}ms",
-            c.id,
-            status,
-            truncate_col(&c.category, 22),
-            truncate_col(&c.name, 44),
-            truncate_col(&c.measured, 26),
-            truncate_col(&c.threshold, 24),
-            c.elapsed_ms
+            "=== Soniclet v{} — Gold-Standard Scientific Verification ===",
+            cert.soniclet_version
+        );
+        println!("Author:    {} (ORCID: {})", cert.author, cert.orcid);
+        println!("Zenodo:    https://doi.org/{}", cert.zenodo_doi);
+        println!("Platform:  {}", cert.platform);
+        println!("Timestamp: {}", cert.timestamp_utc);
+        println!();
+        println!(
+            "{:<3} {:<6} {:<22} {:<44} {:<26} {:<24} {:>8}",
+            "#", "STATUS", "CATEGORY", "CHECK", "MEASURED", "THRESHOLD", "TIME"
+        );
+        println!("{}", "-".repeat(139));
+        for c in &cert.checks {
+            let status = if c.passed { "PASS" } else { "FAIL" };
+            println!(
+                "{:<3} {:<6} {:<22} {:<44} {:<26} {:<24} {:>6.2}ms",
+                c.id,
+                status,
+                truncate_col(&c.category, 22),
+                truncate_col(&c.name, 44),
+                truncate_col(&c.measured, 26),
+                truncate_col(&c.threshold, 24),
+                c.elapsed_ms
+            );
+        }
+        println!("{}", "-".repeat(139));
+        println!(
+            "RESULT: {} ({}/{} checks passed in {:.2} ms)",
+            if cert.all_passed {
+                "VERIFIED PASS"
+            } else {
+                "VERIFICATION FAILED"
+            },
+            cert.passed_count,
+            cert.total_count,
+            cert.total_elapsed_ms
         );
     }
-    println!("{}", "-".repeat(139));
-    println!(
-        "RESULT: {} ({}/{} checks passed in {:.2} ms)",
-        if cert.all_passed {
-            "VERIFIED PASS"
-        } else {
-            "VERIFICATION FAILED"
-        },
-        cert.passed_count,
-        cert.total_count,
-        cert.total_elapsed_ms
-    );
 
     if let Some(p) = pdf_out {
+        ensure_parent_dir(p)?;
         export_verification_certificate_pdf(&cert, p).map_err(|e| e.to_string())?;
-        println!("Saved Verification Certificate PDF -> {}", p.display());
+        if !json_stdout {
+            println!("Saved Verification Certificate PDF -> {}", p.display());
+        }
     }
     if let Some(p) = json_out {
-        export_verification_certificate_json(&cert, p).map_err(|e| e.to_string())?;
-        println!("Saved Verification Certificate JSON -> {}", p.display());
+        if json_stdout {
+            let text = serde_json::to_string_pretty(&cert)
+                .map_err(|e| format!("could not serialize verification JSON: {}", e))?;
+            println!("{}", text);
+        } else {
+            ensure_parent_dir(p)?;
+            export_verification_certificate_json(&cert, p).map_err(|e| e.to_string())?;
+            println!("Saved Verification Certificate JSON -> {}", p.display());
+        }
     }
     if let Some(p) = bib_out {
+        ensure_parent_dir(p)?;
         let prov = load_gold_standard_provenance();
         let bib = format_references_bibtex(&prov.references);
         export_references_file(&bib, p).map_err(|e| e.to_string())?;
-        println!(
-            "Saved Scientific References BibTeX ({} entries) -> {}",
-            prov.references.len(),
-            p.display()
-        );
+        if !json_stdout {
+            println!(
+                "Saved Scientific References BibTeX ({} entries) -> {}",
+                prov.references.len(),
+                p.display()
+            );
+        }
     }
 
     if cert.all_passed {
@@ -2987,6 +3067,7 @@ fn cmd_trihyb(
         labeled.push((label, freqs_hz, psd_db));
     }
     let rows = compute_trihyb_hms_batch(&labeled);
+    ensure_parent_dir(output)?;
     export_trihyb_csv(&rows, output).map_err(|e| e.to_string())?;
     println!(
         "Wrote TriHyb HMS batch CSV ({} files, {} bands) -> {}",
@@ -3008,7 +3089,28 @@ fn cmd_clips(
     pad_sec: f64,
     log: &DiagnosticLog,
 ) -> Result<(), String> {
+    if !low_hz.is_finite() || low_hz < 0.0 || !high_hz.is_finite() || low_hz >= high_hz {
+        return Err(format!(
+            "invalid frequency band [{}, {}] Hz (must be finite with 0 <= low_hz < high_hz)",
+            low_hz, high_hz
+        ));
+    }
+    if !snr_db.is_finite() || snr_db < 0.0 {
+        return Err(format!("--snr-db must be finite and >= 0, got {}", snr_db));
+    }
+    if !pad_sec.is_finite() || pad_sec < 0.0 {
+        return Err(format!(
+            "--pad-sec must be finite and >= 0, got {}",
+            pad_sec
+        ));
+    }
     let src = Arc::new(UniversalAudioSource::open(file, log).map_err(|e| e.to_string())?);
+    if channel >= src.meta.num_channels as usize {
+        return Err(format!(
+            "Channel {} out of range (file has {} channel(s))",
+            channel, src.meta.num_channels
+        ));
+    }
     let pager = PagedAudioEngine::with_default_budgets(Arc::clone(&src));
     let fs = src.meta.sample_rate as f64;
     let total_frames = src.meta.total_frames;
@@ -3065,7 +3167,8 @@ fn cmd_clips(
         let s_sec = (ev.start_sec - pad_sec).max(0.0);
         let e_sec = (ev.end_sec + pad_sec).min(src.meta.duration_sec);
         let s_frame = (s_sec * fs).floor() as u64;
-        let count = (((e_sec - s_sec).max(0.05) * fs).ceil() as usize).min(CLI_CHUNK_FRAMES as usize);
+        let count =
+            (((e_sec - s_sec).max(0.05) * fs).ceil() as usize).min(CLI_CHUNK_FRAMES as usize);
         let clip_samples = pager
             .read_cached_window(channel, s_frame, count)
             .map_err(|e| e.to_string())?;
@@ -3104,6 +3207,30 @@ fn cmd_spice_batch(
     max_sec: Option<f64>,
     log: &DiagnosticLog,
 ) -> Result<(), String> {
+    if let Some(ms) = max_sec {
+        if !ms.is_finite() || ms <= 0.0 {
+            return Err(format!("--max-sec must be finite and > 0, got {}", ms));
+        }
+    }
+    if let Some(l) = low_hz {
+        if !l.is_finite() || l < 0.0 {
+            return Err(format!("--low-hz must be finite and >= 0, got {}", l));
+        }
+    }
+    if let Some(h) = high_hz {
+        if !h.is_finite() || h <= 0.0 {
+            return Err(format!("--high-hz must be finite and > 0, got {}", h));
+        }
+    }
+    if let (Some(l), Some(h)) = (low_hz, high_hz) {
+        if l >= h {
+            return Err(format!(
+                "--low-hz ({}) must be strictly less than --high-hz ({})",
+                l, h
+            ));
+        }
+    }
+    let json_stdout = is_stdout_path(json_out);
     for out in [save_tpws, raven_out, json_out].into_iter().flatten() {
         ensure_output_not_input(file, out)?;
     }
@@ -3131,6 +3258,16 @@ fn cmd_spice_batch(
     if let Some(hi) = high_hz {
         cfg.bp_high_hz = hi;
     }
+    if !cfg.bp_low_hz.is_finite()
+        || !cfg.bp_high_hz.is_finite()
+        || cfg.bp_low_hz < 0.0
+        || cfg.bp_low_hz >= cfg.bp_high_hz
+    {
+        return Err(format!(
+            "invalid SPICE frequency band [{}, {}] Hz (must be finite with 0 <= low < high)",
+            cfg.bp_low_hz, cfg.bp_high_hz
+        ));
+    }
     if rm_loners {
         cfg.rm_loner_clicks = true;
     }
@@ -3142,7 +3279,10 @@ fn cmd_spice_batch(
             .map_err(|e| format!("could not read guided CSV '{}': {}", gpath.display(), e))?;
         let mut wins = Vec::new();
         for line in txt.lines() {
-            let parts: Vec<&str> = line.split([',', '\t', ' ']).filter(|s| !s.is_empty()).collect();
+            let parts: Vec<&str> = line
+                .split([',', '\t', ' '])
+                .filter(|s| !s.is_empty())
+                .collect();
             if parts.len() >= 2 {
                 if let (Ok(s), Ok(e)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
                     if s.is_finite() && e.is_finite() && e > s {
@@ -3155,6 +3295,12 @@ fn cmd_spice_batch(
     }
 
     let src = Arc::new(UniversalAudioSource::open(file, log).map_err(|e| e.to_string())?);
+    if channel >= src.meta.num_channels as usize {
+        return Err(format!(
+            "Channel {} out of range (file has {} channel(s))",
+            channel, src.meta.num_channels
+        ));
+    }
     let total_frames = bounded_total_frames(&src, max_sec);
     let pager = PagedAudioEngine::with_default_budgets(Arc::clone(&src));
     let fs = src.meta.sample_rate as f64;
@@ -3250,16 +3396,19 @@ fn cmd_spice_batch(
         );
     }
 
-    println!(
-        "SPICE v1.0 Batch: {} clicks detected in '{}' ({:.2} s; {} clipped rejected, {} post-pruned)",
-        all_mtt.len(),
-        file.display(),
-        total_frames as f64 / fs,
-        total_clipped,
-        total_postproc
-    );
+    if !json_stdout {
+        println!(
+            "SPICE v1.0 Batch: {} clicks detected in '{}' ({:.2} s; {} clipped rejected, {} post-pruned)",
+            all_mtt.len(),
+            file.display(),
+            total_frames as f64 / fs,
+            total_clipped,
+            total_postproc
+        );
+    }
 
     if let Some(tpws_path) = save_tpws {
+        ensure_parent_dir(tpws_path)?;
         let payload = TpwsPayload {
             mtt: all_mtt.clone(),
             mpp: all_mpp.clone(),
@@ -3269,12 +3418,14 @@ fn cmd_spice_batch(
             noise_msp: all_noise_msp,
         };
         let nbytes = export_tpws_mat(&payload, tpws_path).map_err(|e| e.to_string())?;
-        println!(
-            "Saved MATLAB Level-5 TPWS1.mat ({} clicks, {} bytes) -> {}",
-            all_mtt.len(),
-            nbytes,
-            tpws_path.display()
-        );
+        if !json_stdout {
+            println!(
+                "Saved MATLAB Level-5 TPWS1.mat ({} clicks, {} bytes) -> {}",
+                all_mtt.len(),
+                nbytes,
+                tpws_path.display()
+            );
+        }
     }
 
     let ch1 = u16::try_from(channel + 1).unwrap_or(1);
@@ -3284,8 +3435,11 @@ fn cmd_spice_batch(
         .map(|ev| SelectionRecord::from_detection("SPICE_Batch", &src_name, ch1, ev))
         .collect();
     if let Some(p) = raven_out {
+        ensure_parent_dir(p)?;
         export_raven_tsv(&records, p).map_err(|e| e.to_string())?;
-        println!("Saved Raven Pro TSV -> {}", p.display());
+        if !json_stdout {
+            println!("Saved Raven Pro TSV -> {}", p.display());
+        }
     }
     if let Some(p) = json_out {
         let out = serde_json::json!({
@@ -3299,17 +3453,26 @@ fn cmd_spice_batch(
             "mpp_db": all_mpp,
             "f_khz": f_khz,
         });
-        std::fs::write(p, serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-        println!("Saved SPICE JSON -> {}", p.display());
+        let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+        if json_stdout {
+            println!("{}", text);
+        } else {
+            ensure_parent_dir(p)?;
+            std::fs::write(p, text).map_err(|e| e.to_string())?;
+            println!("Saved SPICE JSON -> {}", p.display());
+        }
     }
     Ok(())
 }
 
 fn cmd_presets(id: Option<&str>, as_json: bool) -> Result<(), String> {
     if let Some(target_id) = id {
-        let preset = find_preset_by_id(target_id)
-            .ok_or_else(|| format!("Unknown preset ID '{}'. Run `soniclet presets` to list all.", target_id))?;
+        let preset = find_preset_by_id(target_id).ok_or_else(|| {
+            format!(
+                "Unknown preset ID '{}'. Run `soniclet-cli presets` to list all.",
+                target_id
+            )
+        })?;
         if as_json {
             println!(
                 "{}",
@@ -3317,10 +3480,19 @@ fn cmd_presets(id: Option<&str>, as_json: bool) -> Result<(), String> {
             );
         } else {
             println!("ID:          {}", preset.id);
-            println!("Name:        {} ({})", preset.common_name, preset.scientific_name);
+            println!(
+                "Name:        {} ({})",
+                preset.common_name, preset.scientific_name
+            );
             println!("Region:      {}", preset.region);
-            println!("Band:        {:.0}-{:.0} Hz", preset.low_freq_hz, preset.high_freq_hz);
-            println!("Sample Rate: {} Hz (NFFT {})", preset.recommended_sample_rate_hz, preset.recommended_nfft);
+            println!(
+                "Band:        {:.0}-{:.0} Hz",
+                preset.low_freq_hz, preset.high_freq_hz
+            );
+            println!(
+                "Sample Rate: {} Hz (NFFT {})",
+                preset.recommended_sample_rate_hz, preset.recommended_nfft
+            );
             println!("Detector:    {}", preset.recommended_detector);
             println!("Shrimp Veto: {}", preset.recommend_shrimp_veto);
             println!("Notes:       {}", preset.notes);
@@ -3340,7 +3512,12 @@ fn cmd_presets(id: Option<&str>, as_json: bool) -> Result<(), String> {
 
     println!("=== Soniclet v1.0.0 (2027) — Literature-Backed Regional Preset Packs ===");
     for pack in packs {
-        println!("\n[{}] {} ({} presets)", pack.pack_id, pack.name, pack.presets.len());
+        println!(
+            "\n[{}] {} ({} presets)",
+            pack.pack_id,
+            pack.name,
+            pack.presets.len()
+        );
         for p in pack.presets {
             println!(
                 "  {:<26} {:<38} {:>7.0}-{:<7.0} Hz  {}",
@@ -3381,11 +3558,21 @@ fn cmd_import_pgdf(path: &Path, sr: u32, as_json: bool) -> Result<(), String> {
     for d in parsed.detections.iter().take(25) {
         println!(
             "  UID {:<10} {:>7.3}-{:<7.3}s  {:>7.0}-{:<7.0} Hz  {:>6.1} dB  {} ({})",
-            d.uid, d.start_sec, d.end_sec, d.low_freq_hz, d.high_freq_hz, d.amplitude_db, d.label, d.detector
+            d.uid,
+            d.start_sec,
+            d.end_sec,
+            d.low_freq_hz,
+            d.high_freq_hz,
+            d.amplitude_db,
+            d.label,
+            d.detector
         );
     }
     if parsed.detections.len() > 25 {
-        println!("  ... and {} more detections (use --json for full dump)", parsed.detections.len() - 25);
+        println!(
+            "  ... and {} more detections (use --json for full dump)",
+            parsed.detections.len() - 25
+        );
     }
     Ok(())
 }
@@ -3397,23 +3584,21 @@ fn cmd_pcen_check() -> Result<(), String> {
     let mut mag_col_major = vec![0.0_f64; ntime * nfreq];
     for t in 0..ntime {
         for f in 0..nfreq {
-            mag_col_major[t * nfreq + f] =
-                ((t * 17 + f * 31 + 5) as f64).powi(2) * 10.0 + if t == 4 && f == 2 { 50_000.0 } else { 0.0 };
+            mag_col_major[t * nfreq + f] = ((t * 17 + f * 31 + 5) as f64).powi(2) * 10.0
+                + if t == 4 && f == 2 { 50_000.0 } else { 0.0 };
         }
     }
     let pcen_cfg = soniclet_dsp::PcenConfig::default();
-    let pcen_out = soniclet_dsp::compute_pcen_matrix(
-        &mag_col_major,
-        ntime,
-        nfreq,
-        22_050.0,
-        512,
-        &pcen_cfg,
-    );
+    let pcen_out =
+        soniclet_dsp::compute_pcen_matrix(&mag_col_major, ntime, nfreq, 22_050.0, 512, &pcen_cfg);
 
     // 2. Deterministic binary labels & tied scores for exact sklearn average_precision_score comparison
-    let pr_y = [true, false, true, true, false, true, false, false, true, false];
-    let pr_s = [0.95f32, 0.85, 0.85, 0.72, 0.72, 0.55, 0.55, 0.30, 0.25, 0.05];
+    let pr_y = [
+        true, false, true, true, false, true, false, false, true, false,
+    ];
+    let pr_s = [
+        0.95f32, 0.85, 0.85, 0.72, 0.72, 0.55, 0.55, 0.30, 0.25, 0.05,
+    ];
     let (pr_auc, _) = soniclet_ai::compute_binary_average_precision(&pr_y, &pr_s);
 
     // 3. Deterministic 2D ONNX Conv+Sigmoid segmentation mask for tract-onnx vs onnxruntime comparison
