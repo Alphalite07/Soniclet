@@ -26,6 +26,7 @@ import {
   Power,
   Redo2,
   RotateCcw,
+  Square,
   Trash2,
   Undo2,
   Unlink,
@@ -35,6 +36,7 @@ import { sonicBackend } from '../backend/SonicBackend';
 import type {
   AudioSummary,
   DetectorHit,
+  ProgressEventPayload,
   RustFlowGraph,
   RustFlowNode,
 } from '../types/soniclet';
@@ -327,6 +329,7 @@ const FlowchartCanvasInner: React.FC<FlowchartViewProps> = ({
   const [addKind, setAddKind] = useState<NodeKindKey>('SpiceClick');
   const [scope, setScope] = useState<'30s' | 'full'>('30s');
   const [running, setRunning] = useState(false);
+  const [flowProgress, setFlowProgress] = useState<ProgressEventPayload | null>(null);
 
   const [undoStack, setUndoStack] = useState<GraphSnapshot[]>([]);
   const [redoStack, setRedoStack] = useState<GraphSnapshot[]>([]);
@@ -594,12 +597,25 @@ const FlowchartCanvasInner: React.FC<FlowchartViewProps> = ({
       return;
     }
     setRunning(true);
+    setFlowProgress({
+      op: 'flowchart',
+      detector: presets[presetIdx]?.name ?? 'Custom Pipeline',
+      pct: 5,
+      processed_sec: 0,
+      total_sec: scope === 'full' ? summary.durationSec : Math.min(summary.durationSec, 30),
+      detections_so_far: 0,
+      eta_sec: 0,
+      stage: `Running ${nodes.length} pipeline stages...`,
+      cancelled: false,
+    });
     try {
       const rustGraph = reactFlowToRustGraph(presets[presetIdx]?.name ?? 'Custom Pipeline', nodes, edges);
       const startSec = scope === 'full' ? 0 : viewStartSec;
       const span =
         scope === 'full' ? summary.durationSec : Math.min(summary.durationSec, 30);
-      const res = await sonicBackend.runFlowchart(rustGraph, channel, startSec, span);
+      const res = await sonicBackend.runFlowchart(rustGraph, channel, startSec, span, (ev) => {
+        setFlowProgress(ev);
+      });
       const reportByNumId = new Map(res.nodeReports.map((r) => [r.node_id, r]));
       setNodes((nds) =>
         nds.map((n) => {
@@ -626,8 +642,14 @@ const FlowchartCanvasInner: React.FC<FlowchartViewProps> = ({
       onLog?.(`Flowchart execution failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
     } finally {
       setRunning(false);
+      setFlowProgress(null);
     }
   }, [summary, presets, presetIdx, nodes, edges, scope, viewStartSec, viewEndSec, channel, setNodes, onAddDetections, onLog]);
+
+  const handleCancelFlow = useCallback(() => {
+    void sonicBackend.cancelActiveOperation();
+    setFlowProgress((prev) => (prev ? { ...prev, stage: 'Cancelling pipeline…', cancelled: true } : prev));
+  }, []);
 
   // Keyboard shortcuts inside Flowchart: Delete/Backspace, Ctrl+Z, Ctrl+Shift+Z/Ctrl+Y
   useEffect(() => {
@@ -883,6 +905,16 @@ const FlowchartCanvasInner: React.FC<FlowchartViewProps> = ({
             {running ? <Loader2 className="w-3 h-3 animate-spin" /> : <Play className="w-3 h-3" />}
             Run Pipeline
           </button>
+          {running && (
+            <button
+              type="button"
+              onClick={handleCancelFlow}
+              className="px-2 py-1 rounded-sm border border-[var(--err)]/60 text-[var(--err)] hover:bg-[var(--err)]/10 text-[11px] font-semibold flex items-center gap-1"
+            >
+              <Square className="w-3 h-3" />
+              Cancel
+            </button>
+          )}
           <button
             type="button"
             onClick={saveFlow}
@@ -908,6 +940,34 @@ const FlowchartCanvasInner: React.FC<FlowchartViewProps> = ({
           </label>
         </div>
       </div>
+
+      {/* Live Flowchart Progress Bar */}
+      {running && flowProgress && (
+        <div
+          data-testid="flowchart-progress-bar"
+          className="px-3 py-1.5 border-b border-[var(--border)] bg-[var(--bg-elevated)] flex items-center gap-3 text-[11px] shrink-0"
+        >
+          <span className="font-medium text-[var(--text-primary)] truncate">
+            {flowProgress.stage || 'Executing pipeline...'}
+          </span>
+          <div
+            role="progressbar"
+            aria-valuenow={Math.round(flowProgress.pct)}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-label="Flowchart pipeline progress"
+            className="flex-1 h-1.5 rounded-full bg-[var(--bg-app)] overflow-hidden"
+          >
+            <div
+              className="h-full bg-[var(--accent)] transition-all duration-150"
+              style={{ width: `${Math.max(4, Math.min(100, flowProgress.pct))}%` }}
+            />
+          </div>
+          <span className="font-mono-num text-[var(--accent)] font-semibold shrink-0">
+            {Math.round(flowProgress.pct)}%
+          </span>
+        </div>
+      )}
 
       {/* Main Split: ReactFlow Canvas + Typed Node & Wire Inspector */}
       <div className="flex-1 min-h-0 flex overflow-hidden">

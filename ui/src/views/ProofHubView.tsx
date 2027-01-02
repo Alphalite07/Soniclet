@@ -1402,12 +1402,12 @@ export const ProofHubView: React.FC<ProofHubViewProps> = ({
                       Visual Truth Pixel-to-Physics Registration (V1–V14), 4-Way Surface Parity &amp; 5-Format Round-Trip
                     </div>
                     <div className="text-[10.5px] text-[var(--text-muted)]">
-                      208/208 Rust workspace tests · 20/20 live metrology &amp; AI self-test (73.8 ms native) · 36/36 complete 1-on-1 cross-tool proofs (All AI + All Features) · 28/28 strict Playwright WebGL2 visual registration captures (0 console/page errors) · Desktop ↔ WASM ↔ CLI ↔ Flowchart DAG parity &amp; 5-format archival export/re-import round-trip.
+                      218/218 Rust workspace tests · 20/20 live metrology &amp; AI self-test (73.8 ms native) · 36/36 complete 1-on-1 cross-tool proofs (All AI + All Features) · 28/28 strict Playwright WebGL2 visual registration captures (0 console/page errors) · Desktop ↔ WASM ↔ CLI ↔ Flowchart DAG parity &amp; 5-format archival export/re-import round-trip.
                     </div>
                   </div>
                 </div>
                 <span className="px-2 py-0.5 rounded-xs text-[10px] font-mono-num font-semibold bg-[var(--ok)]/15 text-[var(--ok)]">
-                  28/28 VISUAL · 208/208 TESTS
+                  28/28 VISUAL · 218/218 TESTS
                 </span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-[11px]">

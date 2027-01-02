@@ -139,6 +139,15 @@ impl WaveformMipmap {
         })
     }
 
+    /// Return the finest available bucket stride (in frames per bucket) in this mipmap.
+    pub fn finest_stride_frames(&self) -> u64 {
+        self.levels
+            .first()
+            .map(|l| l.stride_frames)
+            .unwrap_or(1)
+            .max(1)
+    }
+
     /// Query min/max waveform envelope for `[start_frame, end_frame)` resampled cleanly to `target_pixels`.
     pub fn query_envelope(
         &self,

@@ -204,6 +204,8 @@ interface RustClassifiedClick {
   };
   species_class: string;
   sweep_rate_khz_per_ms: number;
+  waveform_snippet?: number[];
+  spectrum_db?: number[];
   train_id?: number | null;
   ici_ms?: number | null;
 }
@@ -222,6 +224,7 @@ interface RustDetectorRunResponse {
     notes: string;
   }>;
   classified_clicks?: RustClassifiedClick[];
+  total_classified_clicks_found?: number;
   click_waveforms?: number[][];
   click_spectra_db?: number[][];
   click_freqs_khz?: number[];
@@ -541,6 +544,24 @@ interface WasmEngineHandle {
   step_detector_chunk?: () => string;
   finish_detector_job?: () => string;
   cancel_detector_job?: () => void;
+  get_viewport_telemetry?: (
+    channel: number,
+    start_sec: number,
+    end_sec: number,
+    method: string,
+    low_hz: number,
+    high_hz: number,
+    snr_db: number,
+    shrimp_veto: boolean,
+  ) => string;
+  start_soundscape_job?: (
+    channel: number,
+    selections_json: string,
+    welch_mode?: string,
+  ) => string;
+  step_soundscape_chunk?: () => string;
+  cancel_soundscape_job?: () => string;
+  finish_soundscape_job?: () => string;
   compute_full_ltsa_streaming?: (channel: number, nfft: number, tave_sec?: number) => Uint8Array;
   export_tpws_mat_bytes?: () => Uint8Array;
   cancel_active_operation: () => void;
@@ -1612,8 +1633,14 @@ export class SonicBackend {
         trainId: cc.train_id ?? null,
         iciMs: cc.ici_ms ?? null,
         status: 'unreviewed',
-        waveform: resp.click_waveforms?.[idx] ?? [],
-        spectrumDb: resp.click_spectra_db?.[idx] ?? [],
+        waveform:
+          Array.isArray(cc.waveform_snippet) && cc.waveform_snippet.length > 0
+            ? cc.waveform_snippet
+            : (resp.click_waveforms?.[idx] ?? []),
+        spectrumDb:
+          Array.isArray(cc.spectrum_db) && cc.spectrum_db.length > 0
+            ? cc.spectrum_db
+            : (resp.click_spectra_db?.[idx] ?? []),
       }));
 
       const spermIpi: SpermIpiInfo | null = resp.sperm_ipi
@@ -1645,6 +1672,8 @@ export class SonicBackend {
       return {
         hits,
         clicks,
+        totalClassifiedClicksFound:
+          resp.total_classified_clicks_found ?? clicks.length,
         clickFreqsKhz: resp.click_freqs_khz ?? [],
         vetoedShrimpCount: resp.vetoed_shrimp_count ?? 0,
         spermIpi,
@@ -1670,22 +1699,116 @@ export class SonicBackend {
     }
   }
 
+  public async getViewportTelemetry(
+    channel: number,
+    startSec: number,
+    endSec: number,
+    method: string,
+    lowHz: number,
+    highHz: number,
+    snrDb: number,
+    shrimpVeto: boolean,
+  ): Promise<DetectorTelemetryBundle | null> {
+    if (!this.summary) return null;
+    try {
+      const m = mapDetectorMethodName(method);
+      const raw = this.isTauri
+        ? await this.invokeTauri<string>('get_viewport_telemetry', {
+            channel,
+            startSec,
+            endSec,
+            method: m,
+            lowHz,
+            highHz,
+            snrDb,
+            shrimpVeto,
+          })
+        : this.requireWasm().get_viewport_telemetry?.(
+            channel,
+            startSec,
+            endSec,
+            m,
+            lowHz,
+            highHz,
+            snrDb,
+            shrimpVeto,
+          );
+      if (!raw) return null;
+      return JSON.parse(raw) as DetectorTelemetryBundle;
+    } catch (err) {
+      this.reportError('ViewportTelemetry', err);
+      return null;
+    }
+  }
+
   public async computeSoundscapeAsync(
     channel: number,
     welchMode: 'mean' | 'median',
     selections: SelectionRow[],
+    onProgress?: (ev: ProgressEventPayload) => void,
   ): Promise<SoundscapeResult | null> {
     if (!this.summary) return null;
 
     const selectionsJson = JSON.stringify(toRustSelectionRecords(selections, this.summary.name));
+    const unsubProgress = onProgress
+      ? this.onProgress((ev) => {
+          if (ev.op === 'soundscape') onProgress(ev);
+        })
+      : null;
     try {
-      const raw = this.isTauri
-        ? await this.invokeTauri<string>('compute_soundscape_and_diel', {
-            channel,
-            selectionsJson,
-            welchMode,
-          })
-        : this.requireWasm().compute_soundscape_and_diel(channel, selectionsJson, welchMode);
+      let raw: string;
+      if (this.isTauri) {
+        this.ensureTauriProgressSubscription();
+        raw = await this.invokeTauri<string>('compute_soundscape_and_diel', {
+          channel,
+          selectionsJson,
+          welchMode,
+        });
+      } else {
+        const wasm = this.requireWasm();
+        if (
+          typeof wasm.start_soundscape_job === 'function' &&
+          typeof wasm.step_soundscape_chunk === 'function' &&
+          typeof wasm.finish_soundscape_job === 'function'
+        ) {
+          const startRaw = wasm.start_soundscape_job(channel, selectionsJson, welchMode);
+          let ev: ProgressEventPayload = {
+            op: 'soundscape',
+            detector: 'Soundscape & HMD',
+            pct: 0,
+            processed_sec: 0,
+            total_sec: this.summary.durationSec,
+            detections_so_far: 0,
+            eta_sec: null,
+            stage: 'Starting soundscape…',
+            done: false,
+            cancelled: false,
+          };
+          try {
+            ev = JSON.parse(startRaw) as ProgressEventPayload;
+          } catch {
+            /* keep default */
+          }
+          this.emitProgress(ev);
+          while (!ev.done && !ev.cancelled) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+            const stepRaw = wasm.step_soundscape_chunk();
+            ev = JSON.parse(stepRaw) as ProgressEventPayload;
+            this.emitProgress(ev);
+          }
+          if (ev.cancelled) {
+            try {
+              wasm.finish_soundscape_job();
+            } catch {
+              /* cancelled before first chunk */
+            }
+            return null;
+          }
+          raw = wasm.finish_soundscape_job();
+        } else {
+          raw = wasm.compute_soundscape_and_diel(channel, selectionsJson, welchMode);
+        }
+      }
 
       const r = JSON.parse(raw) as RustSoundscapeDielResponse;
       const p = r.percentiles;
@@ -1730,6 +1853,8 @@ export class SonicBackend {
       };
     } catch (err) {
       throw this.reportError('Soundscape', err);
+    } finally {
+      unsubProgress?.();
     }
   }
 
@@ -1750,9 +1875,31 @@ export class SonicBackend {
     channel: number,
     startSec: number,
     spanSec: number,
+    onProgress?: (ev: ProgressEventPayload) => void,
   ): Promise<FlowchartRunOutput> {
+    const unsubProgress = onProgress
+      ? this.onProgress((ev) => {
+          if (ev.op === 'flowchart') onProgress(ev);
+        })
+      : null;
     try {
       const graphJson = JSON.stringify(graph);
+      if (this.isTauri) {
+        this.ensureTauriProgressSubscription();
+      } else {
+        onProgress?.({
+          op: 'flowchart',
+          detector: graph.name || 'Flowchart',
+          pct: 15,
+          processed_sec: 0,
+          total_sec: spanSec,
+          detections_so_far: 0,
+          eta_sec: null,
+          stage: 'Executing flowchart DAG…',
+          done: false,
+          cancelled: false,
+        });
+      }
       const raw = this.isTauri
         ? await this.invokeTauri<string>('run_flowchart', {
             graphJson,
@@ -1762,6 +1909,20 @@ export class SonicBackend {
           })
         : this.requireWasm().run_flowchart(graphJson, channel, startSec, spanSec);
       const parsed = JSON.parse(raw) as RustFlowchartRunResponse;
+      if (!this.isTauri) {
+        onProgress?.({
+          op: 'flowchart',
+          detector: graph.name || 'Flowchart',
+          pct: 100,
+          processed_sec: spanSec,
+          total_sec: spanSec,
+          detections_so_far: parsed.detections?.length ?? 0,
+          eta_sec: 0,
+          stage: 'Flowchart complete',
+          done: true,
+          cancelled: false,
+        });
+      }
       const detections: DetectorHit[] = (parsed.detections ?? []).map((d, idx) => ({
         id: `flow-hit-${Date.now()}-${idx}`,
         detector: d.detector || 'Flowchart',
@@ -1784,6 +1945,8 @@ export class SonicBackend {
       };
     } catch (err) {
       throw this.reportError('RunFlowchart', err);
+    } finally {
+      unsubProgress?.();
     }
   }
 
@@ -1793,14 +1956,21 @@ export class SonicBackend {
     channel: number,
     epochs: number,
     opts?: AiTrainOptions,
+    onProgress?: (ev: ProgressEventPayload) => void,
   ): Promise<AiTrainResult> {
     const selectionsJson = JSON.stringify(
       toRustSelectionRecords(selections, this.summary?.name ?? 'session'),
     );
     const optsJson = opts ? JSON.stringify(opts) : null;
+    const unsubProgress = onProgress
+      ? this.onProgress((ev) => {
+          if (ev.op === 'ai') onProgress(ev);
+        })
+      : null;
     try {
       let raw: string;
       if (this.isTauri) {
+        this.ensureTauriProgressSubscription();
         raw = await this.invokeTauri<string>('train_ai_model', {
           arch,
           selectionsJson,
@@ -1809,8 +1979,33 @@ export class SonicBackend {
           optsJson,
         });
       } else {
+        onProgress?.({
+          op: 'ai',
+          detector: arch,
+          pct: 25,
+          processed_sec: 25,
+          total_sec: 100,
+          detections_so_far: 0,
+          eta_sec: null,
+          stage: `Training ${arch} (${epochs} epochs)…`,
+          done: false,
+          cancelled: false,
+        });
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
         const w = this.requireWasm();
         raw = w.train_ai_model(arch, selectionsJson, channel, epochs, optsJson);
+        onProgress?.({
+          op: 'ai',
+          detector: arch,
+          pct: 100,
+          processed_sec: 100,
+          total_sec: 100,
+          detections_so_far: 0,
+          eta_sec: 0,
+          stage: 'Training complete',
+          done: true,
+          cancelled: false,
+        });
       }
       const r = JSON.parse(raw) as RustAiTrainResponse;
 
@@ -1903,6 +2098,8 @@ export class SonicBackend {
       };
     } catch (err) {
       throw this.reportError('AiTrain', err);
+    } finally {
+      unsubProgress?.();
     }
   }
 
@@ -2552,6 +2749,11 @@ export class SonicBackend {
           this.wasmEngine.cancel_detector_job?.();
         } catch {
           /* no active detector job */
+        }
+        try {
+          this.wasmEngine.cancel_soundscape_job?.();
+        } catch {
+          /* no active soundscape job */
         }
       }
     } catch (err) {

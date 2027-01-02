@@ -63,8 +63,8 @@ pub struct MemoryBudgetConfig {
 impl MemoryBudgetConfig {
     pub fn auto_detect() -> Self {
         let sys_mb = (detect_system_ram_bytes() / (1024 * 1024)) as usize;
-        // Default generously to 25% of physical RAM (clamped 512 MB .. 8192 MB)
-        let default_mb = (sys_mb / 4).clamp(512, 8192);
+        // Default cleanly to 25% of physical RAM capped at 2 GB (users can select Workstation/High-RAM/Extreme in Settings)
+        let default_mb = (sys_mb / 4).clamp(512, 2048);
         Self {
             preset: MemoryPreset::Auto25Pct,
             total_budget_mb: default_mb,

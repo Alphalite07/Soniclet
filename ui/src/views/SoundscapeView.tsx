@@ -5,6 +5,7 @@ import type {
   AudioSummary,
   CalibrationState,
   PresenceBoutsResult,
+  ProgressEventPayload,
   SelectionRow,
   SonarRangeRequest,
   SonarRangeResult,
@@ -32,6 +33,7 @@ export const SoundscapeView: React.FC<SoundscapeViewProps> = ({
 }) => {
   const [sc, setSc] = useState<SoundscapeResult | null>(null);
   const [loading, setLoading] = useState(false);
+  const [scProgress, setScProgress] = useState<ProgressEventPayload | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [retryTick, setRetryTick] = useState(0);
 
@@ -109,18 +111,33 @@ export const SoundscapeView: React.FC<SoundscapeViewProps> = ({
     let cancelled = false;
     setLoading(true);
     setErrorMsg(null);
+    setScProgress({
+      op: 'soundscape',
+      detector: 'Soundscape & HMD',
+      pct: 0,
+      processed_sec: 0,
+      total_sec: summary.durationSec,
+      detections_so_far: 0,
+      eta_sec: null,
+      stage: 'Streaming soundscape chunks…',
+      done: false,
+    });
     void sonicBackend
-      .computeSoundscapeAsync(channel, welchMode, selections)
+      .computeSoundscapeAsync(channel, welchMode, selections, (ev) => {
+        if (!cancelled) setScProgress(ev);
+      })
       .then((res) => {
         if (!cancelled) {
-          setSc(res);
+          if (res) setSc(res);
           setLoading(false);
+          setScProgress(null);
         }
       })
       .catch((err) => {
         if (!cancelled) {
           setErrorMsg(err instanceof Error ? err.message : String(err));
           setLoading(false);
+          setScProgress(null);
         }
       });
     return () => {
@@ -180,10 +197,50 @@ export const SoundscapeView: React.FC<SoundscapeViewProps> = ({
   }
 
   if (!sc) {
+    const pct = scProgress?.pct ?? 0;
     return (
-      <div className="w-full h-full flex items-center justify-center bg-[var(--bg-app)] text-[12px] text-[var(--text-muted)] gap-2">
-        <Loader2 className="w-4 h-4 animate-spin text-[var(--accent)]" />
-        Computing soundscape percentiles &amp; Hybrid Millidecades in Rust…
+      <div className="w-full h-full flex items-center justify-center p-6 bg-[var(--bg-app)]">
+        <div
+          data-testid="soundscape-progress-card"
+          className="w-full max-w-md p-4 rounded-md bg-[var(--bg-surface)] border border-[var(--border)] space-y-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-[12.5px] font-semibold text-[var(--text-primary)]">
+              <Loader2 className="w-4 h-4 animate-spin text-[var(--accent)]" />
+              Computing Soundscape &amp; HMD…
+            </div>
+            <span className="font-mono-num text-[12px] font-semibold text-[var(--accent)]">
+              {pct.toFixed(0)}%
+            </span>
+          </div>
+          <div
+            role="progressbar"
+            aria-valuenow={Math.round(pct)}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            className="w-full h-2 rounded-full bg-[var(--bg-app)] overflow-hidden"
+          >
+            <div
+              className="h-full bg-[var(--accent)] transition-[width] duration-150"
+              style={{ width: `${Math.max(2, Math.min(100, pct))}%` }}
+            />
+          </div>
+          <div className="flex items-center justify-between text-[11px] font-mono-num text-[var(--text-muted)]">
+            <span className="truncate">{scProgress?.stage ?? 'Initializing…'}</span>
+            <div className="flex items-center gap-2 shrink-0">
+              {scProgress?.eta_sec !== null && scProgress?.eta_sec !== undefined && scProgress.eta_sec > 0.5 && (
+                <span>ETA {scProgress.eta_sec.toFixed(1)}s</span>
+              )}
+              <button
+                type="button"
+                onClick={() => void sonicBackend.cancelActiveOperation()}
+                className="px-2 py-0.5 rounded-xs bg-[var(--err)]/15 text-[var(--err)] border border-[var(--err)]/40 hover:bg-[var(--err)]/25 font-semibold"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
     );
   }
@@ -274,6 +331,40 @@ export const SoundscapeView: React.FC<SoundscapeViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Inline progress bar during recompute */}
+      {loading && scProgress && (
+        <div className="px-3 py-2 rounded-md bg-[var(--bg-surface)] border border-[var(--accent)]/40 space-y-1">
+          <div className="flex items-center justify-between text-[11px] font-mono-num">
+            <span className="flex items-center gap-1.5 text-[var(--text-primary)]">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)]" />
+              {scProgress.stage}
+            </span>
+            <div className="flex items-center gap-2">
+              <span className="text-[var(--accent)] font-semibold">{scProgress.pct.toFixed(0)}%</span>
+              <button
+                type="button"
+                onClick={() => void sonicBackend.cancelActiveOperation()}
+                className="px-2 py-0.5 rounded-xs bg-[var(--err)]/15 text-[var(--err)] border border-[var(--err)]/40"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+          <div
+            role="progressbar"
+            aria-valuenow={Math.round(scProgress.pct)}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            className="w-full h-1.5 rounded-full bg-[var(--bg-app)] overflow-hidden"
+          >
+            <div
+              className="h-full bg-[var(--accent)] transition-[width] duration-150"
+              style={{ width: `${Math.max(2, Math.min(100, scProgress.pct))}%` }}
+            />
+          </div>
+        </div>
+      )}
 
       {/* Real Ecoacoustic & Fin Whale KPI Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
@@ -435,9 +526,21 @@ export const SoundscapeView: React.FC<SoundscapeViewProps> = ({
             viewBox="0 0 460 195"
             className="w-full h-48 bg-[var(--canvas-bg)] border border-[var(--border)] rounded-xs"
           >
+            {[0, 0.5, 1].map((frac) => {
+              const db = maxDb - frac * (maxDb - minDb);
+              const y = 20 + frac * 156;
+              return (
+                <g key={frac}>
+                  <line x1="42" y1={y} x2="446" y2={y} stroke="var(--border)" strokeDasharray="2 2" />
+                  <text x="36" y={y + 3} textAnchor="end" fill="var(--text-muted)" fontSize="8">
+                    {db.toFixed(0)}
+                  </text>
+                </g>
+              );
+            })}
             {sc.hmsMedianDb.map((db, i) => {
-              const barW = Math.max(6, 400 / Math.max(1, sc.hmsMedianDb.length) - 3);
-              const x = 30 + (i / Math.max(1, sc.hmsMedianDb.length)) * 412;
+              const barW = Math.max(5, 396 / Math.max(1, sc.hmsMedianDb.length) - 3);
+              const x = 44 + (i / Math.max(1, sc.hmsMedianDb.length)) * 400;
               const y = mapY(db);
               return (
                 <g key={i}>

@@ -157,12 +157,14 @@ const SharedOverviewMinimap: React.FC<SharedOverviewMinimapProps> = ({
     const colOk = cs.getPropertyValue('--ok').trim() || '#22c55e';
     const colErr = cs.getPropertyValue('--err').trim() || '#ef4444';
 
+    let hasDensity = false;
     if (densityHistogram && densityHistogram.length > 0) {
       let maxBin = 0;
       for (let i = 0; i < densityHistogram.length; i++) {
         if (densityHistogram[i] > maxBin) maxBin = densityHistogram[i];
       }
       if (maxBin > 0) {
+        hasDensity = true;
         const bins = densityHistogram.length;
         const barW = Math.max(1, w / bins);
         ctx.fillStyle = colWarn;
@@ -178,7 +180,7 @@ const SharedOverviewMinimap: React.FC<SharedOverviewMinimapProps> = ({
     }
 
     const tickW = Math.max(1.25 * dpr, 1.5);
-    if (hits.length > 0 && (!densityHistogram || densityHistogram.length === 0)) {
+    if (hits.length > 0 && !hasDensity) {
       ctx.fillStyle = colWarn;
       ctx.globalAlpha = 0.85;
       for (let i = 0; i < hits.length; i++) {
@@ -189,8 +191,11 @@ const SharedOverviewMinimap: React.FC<SharedOverviewMinimapProps> = ({
     if (selections.length > 0) {
       for (let i = 0; i < selections.length; i++) {
         const sel = selections[i];
-        const x = (sel.beginTimeSec / totalDurationSec) * w;
         const isSel = sel.id === selectedRowId;
+        if (hasDensity && sel.source === 'detector' && sel.status === 'unreviewed' && !isSel) {
+          continue;
+        }
+        const x = (sel.beginTimeSec / totalDurationSec) * w;
         ctx.fillStyle =
           sel.status === 'accepted' ? colOk : sel.status === 'rejected' ? colErr : colAccent;
         ctx.globalAlpha = isSel ? 1.0 : 0.85;
@@ -298,10 +303,12 @@ const SharedOverviewMinimap: React.FC<SharedOverviewMinimapProps> = ({
           </>
         )}
         <div
+          data-testid="map-viewport-thumb"
           className="absolute top-0 bottom-0 bg-[var(--accent-soft)] border-x border-[var(--accent)] cursor-grab active:cursor-grabbing"
           style={{
             left: `${(viewStartSec / totalDurationSec) * 100}%`,
-            width: `${Math.max(2, ((viewEndSec - viewStartSec) / totalDurationSec) * 100)}%`,
+            width: `${((viewEndSec - viewStartSec) / totalDurationSec) * 100}%`,
+            minWidth: '5px',
           }}
           onMouseDown={(e) => {
             e.stopPropagation();
@@ -376,6 +383,9 @@ interface WorkspaceViewProps {
   summary: AudioSummary | null;
   tile: SpectrogramTile | null;
   ltsaTile: SpectrogramTile | null;
+  ltsaTaveSec?: number | null;
+  onChangeLtsaTaveSec?: (v: number | null) => void;
+  lastDetectorConfig?: { method: string; lowHz: number; highHz: number; snrDb: number };
   waveform: WaveformData | null;
   params: DspParams;
   pcenParams: PcenParams;
@@ -511,6 +521,9 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   summary,
   tile,
   ltsaTile,
+  ltsaTaveSec = null,
+  onChangeLtsaTaveSec,
+  lastDetectorConfig,
   waveform,
   params,
   pcenParams,
@@ -584,8 +597,22 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   const [multiLineRows, setMultiLineRows] = useState(3);
   const [overlayMode, setOverlayMode] = useState<OverlayDisplayMode>('auto');
   const [moreSubmodeOpen, setMoreSubmodeOpen] = useState(false);
+  const [ravenPage, setRavenPage] = useState(0);
   const nyqHz = Math.max(50, (summary?.sampleRateHz ?? 48000) * 0.5);
   const totalDur = summary?.durationSec ?? 0;
+
+  // Dedicated LTSA viewport initialized to full recording [0, totalDur] so LTSA tab NEVER shrinks to a 1s STFT!
+  const [ltsaViewStart, setLtsaViewStart] = useState(0);
+  const [ltsaViewEnd, setLtsaViewEnd] = useState(totalDur || 30);
+  useEffect(() => {
+    setLtsaViewStart(0);
+    setLtsaViewEnd(Math.max(0.1, totalDur));
+  }, [summary?.id, totalDur]);
+
+  useEffect(() => {
+    const maxPage = Math.max(0, Math.ceil(selections.length / 100) - 1);
+    if (ravenPage > maxPage) setRavenPage(maxPage);
+  }, [selections.length, ravenPage]);
 
   // Wave 3: Live f0 / HNR pitch contour overlay
   const [pitchEnabled, setPitchEnabled] = useState(false);
@@ -623,13 +650,15 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
   const isRawAdc = Boolean(summary?.sampleRepr?.startsWith('raw_adc'));
   const dbUnitLabel =
-    submode === 'cepstrogram'
-      ? 'dB'
-      : calibration.enabled
-        ? 'dB re 1 µPa²/Hz'
-        : isRawAdc
-          ? 'dB re cnt²/Hz'
-          : 'dBFS/Hz';
+    submode === 'pcen'
+      ? 'PCEN (AGC)'
+      : submode === 'cepstrogram'
+        ? 'Cepstrum (dB)'
+        : calibration.enabled
+          ? 'dB re 1 µPa²/Hz'
+          : isRawAdc
+            ? 'dB re cnt²/Hz'
+            : 'dBFS/Hz';
 
   // Auto-range Wavelet / Cepstrogram once when switching in if >90% of tile pixels clip against STFT min/max dB
   const autoFittedSubmodeKeyRef = useRef<string | null>(null);
@@ -1989,7 +2018,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         <div className="shrink-0 px-3 py-1.5 border-b border-[var(--border)] bg-[var(--bg-elevated)] flex flex-wrap items-center justify-between gap-2 text-[11px]">
           <div className="flex items-center gap-2">
             <span className="font-semibold text-[var(--accent)]">
-              PCEN (Per-Channel Energy Normalization)
+              PCEN (AGC) — Per-Channel Energy Normalization
             </span>
             <span className="text-[10px] text-[var(--text-muted)] hidden md:inline">
               Adaptive AGC background whitening (Wang et al. 2017 / Lostanlen et al. 2019)
@@ -2008,7 +2037,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   const v = Number(e.target.value);
                   if (Number.isFinite(v) && v >= 0.01) onChangePcenParams({ timeConstantSec: v });
                 }}
-                className="w-14 bg-[var(--bg-app)] border border-[var(--border)] rounded-xs px-1 py-0.5 text-[var(--text-primary)]"
+                className="w-[72px] tabular-nums bg-[var(--bg-app)] border border-[var(--border)] rounded-xs px-1.5 py-0.5 text-[var(--text-primary)]"
               />
             </label>
             <label className="flex items-center gap-1 text-[var(--text-secondary)]" title="Gain α (0.0–1.0)">
@@ -2023,7 +2052,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   const v = Number(e.target.value);
                   if (Number.isFinite(v) && v >= 0) onChangePcenParams({ gain: Math.min(1.0, v) });
                 }}
-                className="w-14 bg-[var(--bg-app)] border border-[var(--border)] rounded-xs px-1 py-0.5 text-[var(--text-primary)]"
+                className="w-[72px] tabular-nums bg-[var(--bg-app)] border border-[var(--border)] rounded-xs px-1.5 py-0.5 text-[var(--text-primary)]"
               />
             </label>
             <label className="flex items-center gap-1 text-[var(--text-secondary)]" title="Bias δ (stabilizer)">
@@ -2038,7 +2067,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   const v = Number(e.target.value);
                   if (Number.isFinite(v) && v > 0) onChangePcenParams({ bias: v });
                 }}
-                className="w-14 bg-[var(--bg-app)] border border-[var(--border)] rounded-xs px-1 py-0.5 text-[var(--text-primary)]"
+                className="w-[72px] tabular-nums bg-[var(--bg-app)] border border-[var(--border)] rounded-xs px-1.5 py-0.5 text-[var(--text-primary)]"
               />
             </label>
             <label className="flex items-center gap-1 text-[var(--text-secondary)]" title="Root Compression Power r">
@@ -2053,7 +2082,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   const v = Number(e.target.value);
                   if (Number.isFinite(v) && v > 0) onChangePcenParams({ power: Math.min(1.0, v) });
                 }}
-                className="w-14 bg-[var(--bg-app)] border border-[var(--border)] rounded-xs px-1 py-0.5 text-[var(--text-primary)]"
+                className="w-[72px] tabular-nums bg-[var(--bg-app)] border border-[var(--border)] rounded-xs px-1.5 py-0.5 text-[var(--text-primary)]"
               />
             </label>
           </div>
@@ -2062,7 +2091,155 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
       {/* Mode Content */}
       <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-        {(submode === 'studio' || submode === 'ltsa' || submode === 'mel' || submode === 'pcen') && (
+        {submode === 'ltsa' && (
+          <div data-testid="ltsa-view" className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            <div className="shrink-0 px-3 py-1.5 border-b border-[var(--border)] bg-[var(--bg-surface)] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div className="flex items-center gap-1.5">
+                <span className="font-semibold text-[var(--accent)]">Full-Recording LTSA</span>
+                <span className="text-[10px] font-mono-num text-[var(--text-muted)]">
+                  ({ltsaViewStart.toFixed(1)}–{ltsaViewEnd.toFixed(1)} s of {totalDur.toFixed(1)} s
+                  {ltsaTile ? ` · ${ltsaTile.cols} cols` : ''})
+                </span>
+                <div className="flex items-center gap-1 border-l border-[var(--border)] pl-2 ml-1">
+                  <span className="text-[10px] text-[var(--text-muted)]">t_ave</span>
+                  {(
+                    [
+                      [null, 'Auto'],
+                      [1, '1s'],
+                      [5, '5s'],
+                      [10, '10s'],
+                      [30, '30s'],
+                    ] as const
+                  ).map(([val, lbl]) => (
+                    <button
+                      key={lbl}
+                      type="button"
+                      onClick={() => onChangeLtsaTaveSec?.(val)}
+                      className={`px-1.5 py-0.5 rounded-xs text-[10px] font-mono-num border transition-colors ${
+                        ltsaTaveSec === val
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent)]/50'
+                          : 'bg-[var(--bg-elevated)] text-[var(--text-muted)] border-[var(--border)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {activeProgress?.op === 'ltsa' && (
+                  <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-xs bg-[var(--bg-elevated)] border border-[var(--border)] text-[10px] font-mono-num">
+                    <div
+                      role="progressbar"
+                      aria-valuenow={Math.round(activeProgress.pct)}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      className="w-20 h-1.5 rounded-full bg-[var(--bg-app)] overflow-hidden"
+                    >
+                      <div
+                        className="h-full bg-[var(--accent)] transition-[width] duration-150"
+                        style={{ width: `${Math.max(2, Math.min(100, activeProgress.pct))}%` }}
+                      />
+                    </div>
+                    <span className="text-[var(--accent)]">{activeProgress.pct.toFixed(0)}%</span>
+                    {onCancelDetector && (
+                      <button
+                        type="button"
+                        onClick={onCancelDetector}
+                        className="px-1 rounded-xs bg-[var(--err)]/15 text-[var(--err)] hover:bg-[var(--err)]/25"
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLtsaViewStart(0);
+                    setLtsaViewEnd(Math.max(0.1, totalDur));
+                  }}
+                  className="px-2 py-0.5 rounded-xs bg-[var(--bg-elevated)] border border-[var(--border)] text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                >
+                  Fit Full File
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const mid = (ltsaViewStart + ltsaViewEnd) * 0.5;
+                    const span = Math.min(30, Math.max(2, (ltsaViewEnd - ltsaViewStart) * 0.25));
+                    const s = Math.max(0, Math.min(totalDur - span, mid - span * 0.5));
+                    onChangeViewRange(s, Math.min(totalDur, s + span));
+                    onChangeSubmode('studio');
+                  }}
+                  className="px-2 py-0.5 rounded-xs bg-[var(--accent-soft)] border border-[var(--accent)]/40 text-[10.5px] text-[var(--accent)] font-medium"
+                >
+                  Inspect in Spectrogram
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const mid = (ltsaViewStart + ltsaViewEnd) * 0.5;
+                    const span = Math.min(10, Math.max(1, (ltsaViewEnd - ltsaViewStart) * 0.1));
+                    const s = Math.max(0, Math.min(totalDur - span, mid - span * 0.5));
+                    onChangeViewRange(s, Math.min(totalDur, s + span));
+                    onChangeSubmode('glassbox');
+                  }}
+                  className="px-2 py-0.5 rounded-xs bg-[var(--bg-elevated)] border border-[var(--border)] text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--accent)]"
+                >
+                  Open in Glass-Box
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 min-h-0">
+              <SpectrogramCanvas
+                tile={ltsaTile}
+                underlayTile={ltsaTile}
+                params={params}
+                totalDurationSec={totalDur}
+                viewStartSec={ltsaViewStart}
+                viewEndSec={ltsaViewEnd}
+                freqMinHz={freqMinHz}
+                freqMaxHz={freqMaxHz}
+                activeTool={activeTool}
+                playheadSec={playheadSec}
+                selections={selections}
+                selectedRowId={selectedRowId}
+                hits={hits}
+                detailViewportRange={[viewStartSec, viewEndSec]}
+                densityHistogram={densityHistogram}
+                showOverlays={showOverlays}
+                overlayMode={overlayMode}
+                activeProgress={activeProgress}
+                dbUnitLabel={dbUnitLabel}
+                title={`${title} (LTSA · ${ltsaTaveSec ? `${ltsaTaveSec}s` : 'Auto'})`}
+                onChangeParams={onChangeParams}
+                onChangeViewRange={(s, e) => {
+                  setLtsaViewStart(s);
+                  setLtsaViewEnd(e);
+                }}
+                onChangeFreqRange={onChangeFreqRange}
+                onAutoDb={onAutoDb}
+                onSeek={(sec) => {
+                  onSeek(sec);
+                  const curSpan = Math.min(30, Math.max(1, viewEndSec - viewStartSec));
+                  const s = Math.max(0, Math.min(totalDur - curSpan, sec - curSpan * 0.5));
+                  onChangeViewRange(s, Math.min(totalDur, s + curSpan));
+                }}
+                onAddSelection={onAddSelection}
+                onSelectSelection={onSelectSelection}
+                onTriageSelection={onTriageSelection}
+                onDeleteSelection={onDeleteSelection}
+                onPlaySelection={onPlaySelection}
+                onPlaySelectionLoop={onPlaySelectionLoop}
+                onRunQuickDetector={triggerDetectorRun}
+                onInspectDetection={onInspectDetection}
+              />
+            </div>
+          </div>
+        )}
+
+        {(submode === 'studio' || submode === 'mel' || submode === 'pcen') && (
           <>
             <WaveformStrip
               waveform={waveform}
@@ -2078,13 +2255,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             />
             <div className="flex-1 min-h-0">
               <SpectrogramCanvas
-                tile={
-                  submode === 'ltsa'
-                    ? viewEndSec - viewStartSec >= totalDur * 0.92 && ltsaTile
-                      ? ltsaTile
-                      : (tile ?? ltsaTile)
-                    : tile
-                }
+                tile={tile}
                 underlayTile={ltsaTile}
                 params={params}
                 totalDurationSec={totalDur}
@@ -2157,6 +2328,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             overlayMode={overlayMode}
             activeProgress={activeProgress}
             dbUnitLabel={dbUnitLabel}
+            lastDetectorConfig={lastDetectorConfig}
             onChangeParams={onChangeParams}
             onChangeViewRange={onChangeViewRange}
             onChangeFreqRange={onChangeFreqRange}
@@ -2719,10 +2891,39 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               </div>
             </div>
             <div className="flex-[2] min-h-[140px] border-t border-[var(--border-strong)] bg-[var(--bg-surface)] flex flex-col overflow-hidden">
-              <div className="h-8 px-3 border-b border-[var(--border)] flex items-center justify-between">
-                <span className="text-[11px] font-semibold text-[var(--text-primary)]">
-                  Raven Pro Selection Table ({selections.length} rows)
-                </span>
+              <div className="h-8 px-3 border-b border-[var(--border)] flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] font-semibold text-[var(--text-primary)]">
+                    Raven Pro Selection Table ({selections.length.toLocaleString()} rows)
+                  </span>
+                  {selections.length > 100 && (
+                    <div className="flex items-center gap-1 text-[10px] font-mono-num text-[var(--text-muted)]">
+                      <button
+                        type="button"
+                        disabled={ravenPage === 0}
+                        onClick={() => setRavenPage((p) => Math.max(0, p - 1))}
+                        className="px-1.5 py-0.5 rounded-xs border border-[var(--border)] bg-[var(--bg-elevated)] disabled:opacity-40"
+                      >
+                        Prev
+                      </button>
+                      <span>
+                        Page {ravenPage + 1} / {Math.max(1, Math.ceil(selections.length / 100))}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={(ravenPage + 1) * 100 >= selections.length}
+                        onClick={() =>
+                          setRavenPage((p) =>
+                            Math.min(Math.max(0, Math.ceil(selections.length / 100) - 1), p + 1),
+                          )
+                        }
+                        className="px-1.5 py-0.5 rounded-xs border border-[var(--border)] bg-[var(--bg-elevated)] disabled:opacity-40"
+                      >
+                        Next
+                      </button>
+                    </div>
+                  )}
+                </div>
                 <button
                   type="button"
                   onClick={onExportRaven}
@@ -2746,7 +2947,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                     </tr>
                   </thead>
                   <tbody>
-                    {selections.map((s, idx) => (
+                    {selections.slice(ravenPage * 100, (ravenPage + 1) * 100).map((s, idx) => (
                       <tr
                         key={s.id}
                         onClick={() => {
@@ -2757,7 +2958,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                           s.id === selectedRowId ? 'bg-[var(--accent-soft)]' : 'hover:bg-[var(--bg-hover)]'
                         }`}
                       >
-                        <td className="py-1 px-2.5 font-mono-num">{idx + 1}</td>
+                        <td className="py-1 px-2.5 font-mono-num">{ravenPage * 100 + idx + 1}</td>
                         <td className="py-1 px-2.5 font-mono-num">{s.beginTimeSec.toFixed(3)}</td>
                         <td className="py-1 px-2.5 font-mono-num">{s.endTimeSec.toFixed(3)}</td>
                         <td className="py-1 px-2.5 font-mono-num">
@@ -2870,7 +3071,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         {submode === 'cepstrogram' && (
           <div className="flex-1 min-h-0 flex flex-col">
             <div className="h-7 px-3 border-b border-[var(--border)] bg-[var(--bg-surface)] flex items-center justify-between text-[11px] text-[var(--text-muted)]">
-              <span>Power Cepstrogram (Quefrency Domain — Sperm Whale IPI &amp; Harmonic Pitch Tracking)</span>
+              <span>Power Cepstrogram — Cepstrum (dB) Quefrency Domain (Sperm Whale IPI &amp; Harmonic Pitch Tracking)</span>
               <span className="font-mono-num">Y-Axis: Quefrency (ms)</span>
             </div>
             <div className="flex-1 min-h-0">
@@ -2892,7 +3093,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 activeProgress={activeProgress}
                 title={`${title} (Cepstrogram)`}
                 yAxisUnit="ms"
-                dbUnitLabel="dB"
+                dbUnitLabel={dbUnitLabel}
                 onChangeParams={onChangeParams}
                 onChangeViewRange={onChangeViewRange}
                 onAutoDb={onAutoDb}

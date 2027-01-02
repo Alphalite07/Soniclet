@@ -193,7 +193,9 @@ pub fn compute_pcen_spectrogram(
         .map(|m| ((m * hop) as f64 + 0.5 * nfft as f64) / sr)
         .collect();
 
-    // Scale normalized float audio into int32 full-scale range (2^31) as recommended by Lostanlen et al. (2018)
+    // Scale normalized float audio or raw 16-bit ADC counts into int32 full-scale range (2^31)
+    // as recommended by Lostanlen et al. (2018) so default (eps=1e-6, bias=2.0, gain=0.98)
+    // operate in their intended AGC dynamic range on both normalized float and raw PCM WAVs.
     let peak_abs = samples
         .iter()
         .copied()
@@ -202,6 +204,8 @@ pub fn compute_pcen_spectrogram(
         .fold(0.0_f64, f64::max);
     let mag_scale = if peak_abs <= 2.0 {
         2_147_483_648.0_f64 // 2^31
+    } else if peak_abs <= 65_536.0 {
+        65_536.0_f64 // 16-bit raw counts -> 2^31
     } else {
         1.0_f64
     };
@@ -234,26 +238,45 @@ pub fn compute_pcen_spectrogram(
 
     let pcen_raw = compute_pcen_matrix(&mag_col_major, ntime, nfreq, sr, hop, cfg);
 
-    // Map PCEN [0..p99.5] cleanly into [-100.0..0.0] dB-like range for crisp WebGL2 contrast
-    let mut sorted_pos: Vec<f64> = pcen_raw
+    // Map PCEN [p05..p99.5] (excluding initial IIR warmup columns so startup transients cannot
+    // crush steady-state biological foreground calls) cleanly into [-100.0..0.0] for WebGL2.
+    let skip_cols = if ntime > 6 {
+        (ntime / 20).clamp(1, 4).min(ntime.saturating_sub(1))
+    } else {
+        0
+    };
+    let mut sorted_vals: Vec<f64> = pcen_raw[(skip_cols * nfreq)..]
         .iter()
         .copied()
-        .filter(|v| v.is_finite() && *v > 0.0)
+        .filter(|v| v.is_finite() && *v >= 0.0)
         .collect();
-    let ref_max = if sorted_pos.is_empty() {
-        1.0
+    let (p05, p995) = if sorted_vals.is_empty() {
+        (0.0, 1.0)
     } else {
-        sorted_pos.sort_by(|a, b| a.total_cmp(b));
-        let p995_idx = ((sorted_pos.len() as f64 * 0.995) as usize).min(sorted_pos.len() - 1);
-        sorted_pos[p995_idx].max(1e-6)
+        sorted_vals.sort_by(|a, b| a.total_cmp(b));
+        let lo_idx = (sorted_vals.len() * 5) / 100;
+        let hi_idx = ((sorted_vals.len() as f64 * 0.995) as usize).min(sorted_vals.len() - 1);
+        (sorted_vals[lo_idx], sorted_vals[hi_idx])
     };
-    let pcen_display_db_f32: Vec<f32> = pcen_raw
-        .iter()
-        .map(|&v| {
-            let norm = (v / ref_max).clamp(0.0, 1.0);
-            (-100.0 + 100.0 * norm) as f32
-        })
-        .collect();
+    let span = p995 - p05;
+    let pcen_display_db_f32: Vec<f32> = if span > 1e-9 {
+        pcen_raw
+            .iter()
+            .map(|&v| {
+                let norm = ((v - p05) / span).clamp(0.0, 1.0);
+                (-100.0 + 100.0 * norm) as f32
+            })
+            .collect()
+    } else {
+        let ref_max = p995.max(1e-6);
+        pcen_raw
+            .iter()
+            .map(|&v| {
+                let norm = (v / ref_max).clamp(0.0, 1.0);
+                (-100.0 + 100.0 * norm) as f32
+            })
+            .collect()
+    };
 
     Ok(PcenSpectrogramResult {
         freqs_hz,

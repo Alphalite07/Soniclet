@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Check,
@@ -17,6 +17,29 @@ import {
   X,
 } from 'lucide-react';
 import { sonicBackend } from '../backend/SonicBackend';
+
+/** Lightweight Inferno-style perceptual colormap helper for Panel 1 Click Spectra canvas. */
+function sampleColormapRgb(tRaw: number, _cmap?: string): [number, number, number] {
+  const t = Math.max(0, Math.min(1, tRaw));
+  const stops: [number, number, number][] = [
+    [10, 7, 26],
+    [66, 10, 104],
+    [147, 38, 103],
+    [221, 81, 58],
+    [252, 165, 10],
+    [252, 255, 164],
+  ];
+  const scaled = t * (stops.length - 1);
+  const idx = Math.min(stops.length - 2, Math.floor(scaled));
+  const frac = scaled - idx;
+  const a = stops[idx];
+  const b = stops[idx + 1];
+  return [
+    Math.round(a[0] + (b[0] - a[0]) * frac),
+    Math.round(a[1] + (b[1] - a[1]) * frac),
+    Math.round(a[2] + (b[2] - a[2]) * frac),
+  ];
+}
 import type {
   AudioSummary,
   BearingTrackPoint,
@@ -25,6 +48,7 @@ import type {
   Localize3dTdoaResult,
   Localization2DInfo,
   MultipathRangeResult,
+  ProgressEventPayload,
   SelectionRow,
   SpermIpiInfo,
   TmaObservation,
@@ -81,6 +105,7 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
   const [preset, setPreset] = useState<'click_classifier' | 'beaked' | 'nbhf' | 'click_template'>('click_classifier');
   const [scope, setScope] = useState<'15s' | 'full'>('15s');
   const [clicks, setClicks] = useState<ClickQaItem[]>([]);
+  const [totalClicksFound, setTotalClicksFound] = useState(0);
   const [undoClicks, setUndoClicks] = useState<ClickQaItem[][]>([]);
   const [freqsKhz, setFreqsKhz] = useState<number[]>([]);
   const [vetoedShrimp, setVetoedShrimp] = useState(0);
@@ -91,9 +116,12 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
   const [bulkIds, setBulkIds] = useState<Set<string>>(new Set());
   const [relabelText, setRelabelText] = useState('');
   const [loading, setLoading] = useState(false);
+  const [qaProgress, setQaProgress] = useState<ProgressEventPayload | null>(null);
   const [reclassBusy, setReclassBusy] = useState(false);
   const [reclassSummary, setReclassSummary] = useState<string | null>(null);
   const [mhtTrainCount, setMhtTrainCount] = useState<number | null>(null);
+  const panel1CanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const panel1DisplayedRef = useRef<ClickQaItem[]>([]);
 
   // Wave 3: 3D Volumetric TDOA state
   const [tdoaHydrophones, setTdoaHydrophones] = useState<[number, number, number][]>(
@@ -197,9 +225,20 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
     setLoading(true);
     setReclassSummary(null);
     setMhtTrainCount(null);
+    const fullFile = scope === 'full';
+    const span = fullFile ? summary.durationSec : Math.min(summary.durationSec, 15.0);
+    setQaProgress({
+      op: 'detector',
+      detector: preset,
+      pct: 0,
+      processed_sec: 0,
+      total_sec: span,
+      detections_so_far: 0,
+      eta_sec: null,
+      stage: fullFile ? 'Scanning entire recording…' : 'Scanning 15 s window…',
+      done: false,
+    });
     try {
-      const fullFile = scope === 'full';
-      const span = fullFile ? summary.durationSec : Math.min(summary.durationSec, 15.0);
       const nyq = summary.sampleRateHz * 0.5;
       const band =
         preset === 'nbhf'
@@ -207,11 +246,22 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
           : preset === 'beaked'
             ? { lowHz: 20_000, highHz: Math.min(nyq * 0.98, 60_000) }
             : { lowHz: Math.min(nyq * 0.25, 10_000), highHz: Math.min(nyq * 0.98, 90_000) };
-      const clkRes = await sonicBackend.runDetectorsAsync(preset, channel, 0, span, params, 5.0, {
-        ...band,
-        fullFile,
-      });
+      const effectiveParams: DspParams = { ...params, shrimpVetoEnabled };
+      const clkRes = await sonicBackend.runDetectorsAsync(
+        preset,
+        channel,
+        0,
+        span,
+        effectiveParams,
+        5.0,
+        {
+          ...band,
+          fullFile,
+          onProgress: (ev) => setQaProgress(ev),
+        },
+      );
       setClicks(clkRes.clicks);
+      setTotalClicksFound(clkRes.totalClassifiedClicksFound ?? clkRes.clicks.length);
       setUndoClicks([]);
       setBulkIds(new Set());
       setSelectedClickId(clkRes.clicks[0]?.id ?? null);
@@ -219,17 +269,36 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
       setVetoedShrimp(clkRes.vetoedShrimpCount);
       onLog?.(clkRes.summary);
 
-      const ipiRes = await sonicBackend.runDetectorsAsync('sperm_ipi', channel, 0, span, params, 5.0, {
-        lowHz: Math.min(nyq * 0.2, 2000),
-        highHz: Math.min(nyq * 0.95, 16_000),
-        fullFile,
-      });
+      if (clkRes.cancelled) {
+        return;
+      }
+
+      const ipiSpan = Math.min(span, 30.0);
+      const ipiRes = await sonicBackend.runDetectorsAsync(
+        'sperm_ipi',
+        channel,
+        0,
+        ipiSpan,
+        effectiveParams,
+        5.0,
+        {
+          lowHz: Math.min(nyq * 0.2, 2000),
+          highHz: Math.min(nyq * 0.95, 16_000),
+          fullFile: false,
+        },
+      );
       setSpermIpi(ipiRes.spermIpi);
 
       if (summary.channels >= 2) {
-        const brgRes = await sonicBackend.runDetectorsAsync('bearing', channel, 0, span, params, 5.0, {
-          fullFile,
-        });
+        const brgRes = await sonicBackend.runDetectorsAsync(
+          'bearing',
+          channel,
+          0,
+          ipiSpan,
+          effectiveParams,
+          5.0,
+          { fullFile: false },
+        );
         setBearings(brgRes.bearings);
         setLoc2d(brgRes.localization2d);
       } else {
@@ -240,8 +309,9 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
       onLog?.(`Click QA analysis failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setLoading(false);
+      setQaProgress(null);
     }
-  }, [summary, preset, scope, channel, params, onLog]);
+  }, [summary, preset, scope, channel, params, shrimpVetoEnabled, onLog]);
 
   useEffect(() => {
     if (summary) {
@@ -323,6 +393,141 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
     return clicks.reduce((s, c) => s + c.peakFreqKhz, 0) / clicks.length;
   }, [clicks]);
 
+  const maxIciCnt = Math.max(...iciStats.counts, 1);
+  const nyqKhz = (summary?.sampleRateHz ?? 48000) / 2000;
+  const specMin = meanSpectrumDb.length > 0 ? Math.min(...meanSpectrumDb) - 6 : -100;
+  const specMax = meanSpectrumDb.length > 0 ? Math.max(...meanSpectrumDb) + 6 : 0;
+
+  // Responsive 100%-width HiDPI <canvas> for Panel 1 (Concatenated Click Spectra across up to 320 stratified clicks)
+  const panel1Clicks = useMemo(() => {
+    const withSpec = clicks.filter((c) => c.spectrumDb.length > 0);
+    const maxCols = 320;
+    if (withSpec.length <= maxCols) return withSpec;
+    const step = withSpec.length / maxCols;
+    return Array.from(
+      { length: maxCols },
+      (_, i) => withSpec[Math.min(withSpec.length - 1, Math.floor(i * step))],
+    );
+  }, [clicks]);
+  panel1DisplayedRef.current = panel1Clicks;
+
+  useEffect(() => {
+    const c = panel1CanvasRef.current;
+    if (!c || subTab !== 'qa' || panel1Clicks.length === 0) return;
+    const draw = () => {
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const cssW = Math.max(240, c.clientWidth);
+      const cssH = Math.max(140, c.clientHeight);
+      const w = Math.floor(cssW * dpr);
+      const h = Math.floor(cssH * dpr);
+      if (c.width !== w || c.height !== h) {
+        c.width = w;
+        c.height = h;
+      }
+      const ctx = c.getContext('2d');
+      if (!ctx) return;
+
+      const cs = getComputedStyle(document.documentElement);
+      const bg = cs.getPropertyValue('--canvas-bg').trim() || '#0b101b';
+      const borderCol = cs.getPropertyValue('--border').trim() || '#1e293b';
+      const textMuted = cs.getPropertyValue('--text-muted').trim() || '#94a3b8';
+      const warnCol = cs.getPropertyValue('--warn').trim() || '#f59e0b';
+
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, w, h);
+
+      const padL = Math.round(38 * dpr);
+      const padR = Math.round(28 * dpr);
+      const padT = Math.round(8 * dpr);
+      const padB = Math.round(20 * dpr);
+      const pw = Math.max(20, w - padL - padR);
+      const ph = Math.max(20, h - padT - padB);
+
+      const nCols = panel1Clicks.length;
+      const colW = pw / Math.max(1, nCols);
+
+      let loDb = Infinity;
+      let hiDb = -Infinity;
+      for (let i = 0; i < nCols; i++) {
+        const sp = panel1Clicks[i].spectrumDb;
+        for (let r = 0; r < sp.length; r++) {
+          const v = sp[r];
+          if (Number.isFinite(v)) {
+            if (v < loDb) loDb = v;
+            if (v > hiDb) hiDb = v;
+          }
+        }
+      }
+      if (!Number.isFinite(loDb) || !Number.isFinite(hiDb) || hiDb <= loDb) {
+        loDb = specMin;
+        hiDb = specMax;
+      }
+      const spanDb = Math.max(1, hiDb - loDb);
+
+      for (let ci = 0; ci < nCols; ci++) {
+        const clk = panel1Clicks[ci];
+        const sp = clk.spectrumDb;
+        const nRows = Math.max(1, sp.length);
+        const cellH = ph / nRows;
+        const x = padL + ci * colW;
+        for (let ri = 0; ri < nRows; ri++) {
+          const norm = Math.max(0, Math.min(1, (sp[ri] - loDb) / spanDb));
+          const [r, g, b] = sampleColormapRgb(norm, params.colormap);
+          ctx.fillStyle = `rgb(${r},${g},${b})`;
+          const y = padT + ph - (ri + 1) * cellH;
+          ctx.fillRect(x, y, Math.ceil(colW + 0.5), Math.ceil(cellH + 0.5));
+        }
+        if (clk.id === activeClick?.id) {
+          ctx.strokeStyle = warnCol;
+          ctx.lineWidth = Math.max(1.5, 1.5 * dpr);
+          ctx.strokeRect(x, padT, Math.max(2 * dpr, colW), ph);
+        }
+      }
+
+      // Plot border & axes
+      ctx.strokeStyle = borderCol;
+      ctx.lineWidth = dpr;
+      ctx.strokeRect(padL, padT, pw, ph);
+
+      ctx.fillStyle = textMuted;
+      ctx.font = `${Math.round(9.5 * dpr)}px "JetBrains Mono", monospace`;
+      ctx.textAlign = 'right';
+      for (const frac of [0, 0.5, 1]) {
+        const fKhz = frac * nyqKhz;
+        const y = padT + (1 - frac) * ph;
+        ctx.fillText(`${fKhz.toFixed(0)}k`, padL - 4 * dpr, y + 3 * dpr);
+      }
+
+      // X-axis click index labels
+      ctx.textAlign = 'left';
+      ctx.fillText('#1', padL, h - 5 * dpr);
+      ctx.textAlign = 'center';
+      ctx.fillText(
+        `Click Index (${clicks.length} shown${totalClicksFound > clicks.length ? ` of ${totalClicksFound.toLocaleString()}` : ''})`,
+        padL + pw * 0.5,
+        h - 5 * dpr,
+      );
+      ctx.textAlign = 'right';
+      ctx.fillText(`#${clicks.length}`, padL + pw, h - 5 * dpr);
+
+      // Compact vertical dB colorbar on right
+      const cbX = padL + pw + 6 * dpr;
+      const cbW = 8 * dpr;
+      for (let py = 0; py < ph; py++) {
+        const t = 1 - py / Math.max(1, ph - 1);
+        const [r, g, b] = sampleColormapRgb(t, params.colormap);
+        ctx.fillStyle = `rgb(${r},${g},${b})`;
+        ctx.fillRect(cbX, padT + py, cbW, 1.5);
+      }
+      ctx.strokeStyle = borderCol;
+      ctx.strokeRect(cbX, padT, cbW, ph);
+    };
+    draw();
+    const ro = new ResizeObserver(draw);
+    ro.observe(c);
+    return () => ro.disconnect();
+  }, [panel1Clicks, activeClick?.id, clicks.length, totalClicksFound, nyqKhz, params.colormap, specMin, specMax, subTab]);
+
   if (!summary && subTab === 'qa') {
     return (
       <div className="w-full h-full flex flex-col items-center justify-center p-6 bg-[var(--bg-app)] text-center gap-3">
@@ -345,11 +550,6 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
       </div>
     );
   }
-
-  const maxIciCnt = Math.max(...iciStats.counts, 1);
-  const nyqKhz = (summary?.sampleRateHz ?? 48000) / 2000;
-  const specMin = meanSpectrumDb.length > 0 ? Math.min(...meanSpectrumDb) - 4 : -100;
-  const specMax = meanSpectrumDb.length > 0 ? Math.max(...meanSpectrumDb) + 4 : 0;
 
   return (
     <div className="w-full h-full overflow-y-auto p-4 bg-[var(--bg-app)] space-y-4">
@@ -480,6 +680,49 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
           )}
         </div>
       </div>
+
+      {subTab === 'qa' && loading && qaProgress && (
+        <div
+          data-testid="clickqa-progress-card"
+          className="px-3 py-2 rounded-md bg-[var(--bg-surface)] border border-[var(--accent)]/40 space-y-1.5"
+        >
+          <div className="flex items-center justify-between gap-2 text-[11px] font-mono-num">
+            <span className="flex items-center gap-1.5 text-[var(--text-primary)] font-medium">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)]" />
+              {qaProgress.stage || 'Scanning clicks…'}
+            </span>
+            <div className="flex items-center gap-2">
+              <span className="text-[var(--accent)] font-semibold">
+                {qaProgress.pct.toFixed(0)}%
+              </span>
+              {qaProgress.eta_sec !== null && qaProgress.eta_sec > 0.5 && (
+                <span className="text-[var(--text-muted)]">
+                  ETA {qaProgress.eta_sec.toFixed(1)}s
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => void sonicBackend.cancelActiveOperation()}
+                className="px-2 py-0.5 rounded-xs bg-[var(--err)]/15 text-[var(--err)] border border-[var(--err)]/40 hover:bg-[var(--err)]/25 font-semibold"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+          <div
+            role="progressbar"
+            aria-valuenow={Math.round(qaProgress.pct)}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            className="w-full h-1.5 rounded-full bg-[var(--bg-app)] overflow-hidden"
+          >
+            <div
+              className="h-full bg-[var(--accent)] transition-[width] duration-150"
+              style={{ width: `${Math.max(2, Math.min(100, qaProgress.pct))}%` }}
+            />
+          </div>
+        </div>
+      )}
 
       {subTab === 'qa' && reclassSummary && (
         <div
@@ -1126,9 +1369,17 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
       {/* KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
         {[
-          ['Detected Clicks', String(clicks.length), 'SPICE Teager-Kaiser'],
+          [
+            'Detected Clicks',
+            totalClicksFound > clicks.length
+              ? `${totalClicksFound.toLocaleString()}`
+              : String(clicks.length),
+            totalClicksFound > clicks.length
+              ? `Displaying ${clicks.length.toLocaleString()} stratified (0–100%)`
+              : 'SPICE Teager-Kaiser',
+          ],
           ['Accepted', String(clicks.filter((c) => c.status === 'accepted').length), 'DetEdit QA'],
-          ['Vetoed Shrimp', String(vetoedShrimp), shrimpVetoEnabled ? 'Alpheidae masked' : 'Veto off'],
+          ['Vetoed Shrimp', vetoedShrimp.toLocaleString(), shrimpVetoEnabled ? 'Alpheidae masked' : 'Veto off'],
           ['Mean Peak Freq', `${meanPeakKhz.toFixed(1)} kHz`, `0–${nyqKhz.toFixed(0)} kHz`],
           ['Median ICI', `${iciStats.median.toFixed(1)} ms`, 'Inter-click interval'],
         ].map(([k, v, sub]) => (
@@ -1243,66 +1494,38 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
 
       {/* DetEdit 4-Panel Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {/* 1. Interactive Concatenated Click Spectra */}
+        {/* 1. Interactive Concatenated Click Spectra (Full-Width HiDPI Canvas) */}
         <div className="p-3.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border)] space-y-2">
           <div className="flex items-center justify-between text-[11px]">
             <span className="font-semibold text-[var(--text-primary)]">
               1 · Concatenated Click Spectra (Click column to inspect)
             </span>
-            <span className="font-mono-num text-[var(--text-muted)]">{clicks.length} clicks</span>
+            <span className="font-mono-num text-[var(--text-muted)]">
+              {panel1Clicks.length} cols · 0–{nyqKhz.toFixed(0)} kHz
+            </span>
           </div>
           {clicks.length === 0 ? (
-            <div className="h-36 flex items-center justify-center text-[11px] text-[var(--text-muted)] bg-[var(--canvas-bg)] border border-[var(--border)] rounded-xs">
+            <div className="h-44 flex items-center justify-center text-[11px] text-[var(--text-muted)] bg-[var(--canvas-bg)] border border-[var(--border)] rounded-xs">
               No clicks detected in current window.
             </div>
           ) : (
-            <svg viewBox="0 0 360 140" className="w-full h-36 rounded-xs bg-[var(--canvas-bg)] border border-[var(--border)]">
-              {clicks.slice(0, 45).map((clk, ci) => {
-                const colW = 360 / Math.max(1, Math.min(45, clicks.length));
-                const isSel = clk.id === activeClick?.id;
-                return (
-                  <g
-                    key={clk.id}
-                    className="cursor-pointer"
-                    onClick={() => setSelectedClickId(clk.id)}
-                  >
-                    <rect
-                      x={ci * colW}
-                      y={0}
-                      width={colW + 0.4}
-                      height={140}
-                      fill="transparent"
-                    />
-                    {clk.spectrumDb.map((db, ri) => {
-                      const norm = Math.max(0, Math.min(1, (db - specMin) / Math.max(1, specMax - specMin)));
-                      const cellH = 140 / Math.max(1, clk.spectrumDb.length);
-                      return (
-                        <rect
-                          key={ri}
-                          x={ci * colW}
-                          y={140 - (ri + 1) * cellH}
-                          width={colW + 0.4}
-                          height={cellH + 0.5}
-                          fill="var(--accent)"
-                          fillOpacity={0.1 + norm * 0.85}
-                        />
-                      );
-                    })}
-                    {isSel && (
-                      <rect
-                        x={ci * colW}
-                        y={0}
-                        width={colW}
-                        height={140}
-                        fill="none"
-                        stroke="var(--warn)"
-                        strokeWidth={1.5}
-                      />
-                    )}
-                  </g>
-                );
-              })}
-            </svg>
+            <div className="w-full h-44 rounded-xs overflow-hidden border border-[var(--border)] bg-[var(--canvas-bg)]">
+              <canvas
+                ref={panel1CanvasRef}
+                data-testid="clickqa-panel1-canvas"
+                className="w-full h-full block cursor-pointer"
+                onClick={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const padL = 38;
+                  const padR = 28;
+                  const pw = Math.max(1, rect.width - padL - padR);
+                  const frac = Math.max(0, Math.min(0.9999, (e.clientX - rect.left - padL) / pw));
+                  const idx = Math.floor(frac * panel1DisplayedRef.current.length);
+                  const chosen = panel1DisplayedRef.current[idx];
+                  if (chosen) setSelectedClickId(chosen.id);
+                }}
+              />
+            </div>
           )}
         </div>
 
@@ -1329,21 +1552,33 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
             )}
           </div>
           {clicks.length === 0 ? (
-            <div className="h-36 flex items-center justify-center text-center px-4 text-[11px] text-[var(--text-muted)] bg-[var(--canvas-bg)] border border-[var(--border)] rounded-xs">
+            <div className="h-44 flex items-center justify-center text-center px-4 text-[11px] text-[var(--text-muted)] bg-[var(--canvas-bg)] border border-[var(--border)] rounded-xs">
               No clicks detected in this window — try Entire File scope, a different preset, or check file Nyquist ({nyqKhz.toFixed(1)} kHz).
             </div>
           ) : (
-            <svg viewBox="0 0 360 140" className="w-full h-36 rounded-xs bg-[var(--canvas-bg)] border border-[var(--border)]">
+            <svg viewBox="0 0 560 156" className="w-full h-44 rounded-xs bg-[var(--canvas-bg)] border border-[var(--border)]">
+              {[0, 0.5, 1].map((frac) => {
+                const db = specMax - frac * (specMax - specMin);
+                const y = 14 + frac * 116;
+                return (
+                  <g key={frac}>
+                    <line x1="42" y1={y} x2="546" y2={y} stroke="var(--border)" strokeDasharray="2 2" />
+                    <text x="36" y={y + 3} textAnchor="end" fill="var(--text-muted)" fontSize="9">
+                      {db.toFixed(0)}
+                    </text>
+                  </g>
+                );
+              })}
               {meanSpectrumDb.length > 1 && (
                 <polyline
                   fill="none"
                   stroke="var(--accent)"
-                  strokeWidth="2"
+                  strokeWidth="2.2"
                   points={meanSpectrumDb
                     .map((db, i) => {
-                      const x = 16 + (i / (meanSpectrumDb.length - 1)) * 328;
-                      const y = 122 - ((db - specMin) / Math.max(1, specMax - specMin)) * 108;
-                      return `${x.toFixed(1)},${Math.max(8, Math.min(126, y)).toFixed(1)}`;
+                      const x = 42 + (i / (meanSpectrumDb.length - 1)) * 504;
+                      const y = 130 - ((db - specMin) / Math.max(1, specMax - specMin)) * 116;
+                      return `${x.toFixed(1)},${Math.max(10, Math.min(134, y)).toFixed(1)}`;
                     })
                     .join(' ')}
                 />
@@ -1352,20 +1587,22 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
                 <polyline
                   fill="none"
                   stroke="var(--warn)"
-                  strokeWidth="1.5"
-                  strokeDasharray="3 2"
+                  strokeWidth="1.6"
+                  strokeDasharray="4 2"
                   points={activeClick.spectrumDb
                     .map((db, i) => {
-                      const x = 16 + (i / (activeClick.spectrumDb.length - 1)) * 328;
-                      const y = 122 - ((db - specMin) / Math.max(1, specMax - specMin)) * 108;
-                      return `${x.toFixed(1)},${Math.max(8, Math.min(126, y)).toFixed(1)}`;
+                      const x = 42 + (i / (activeClick.spectrumDb.length - 1)) * 504;
+                      const y = 130 - ((db - specMin) / Math.max(1, specMax - specMin)) * 116;
+                      return `${x.toFixed(1)},${Math.max(10, Math.min(134, y)).toFixed(1)}`;
                     })
                     .join(' ')}
                 />
               )}
-              <text x="180" y="136" textAnchor="middle" fill="var(--text-muted)" fontSize="9">
-                Frequency (0 – {nyqKhz.toFixed(1)} kHz)
+              <text x="42" y="149" textAnchor="start" fill="var(--text-muted)" fontSize="9">0 kHz</text>
+              <text x="294" y="149" textAnchor="middle" fill="var(--text-muted)" fontSize="9">
+                Frequency (0 – {nyqKhz.toFixed(1)} kHz) · Blue=Mean · Amber=Selected
               </text>
+              <text x="546" y="149" textAnchor="end" fill="var(--text-muted)" fontSize="9">{nyqKhz.toFixed(0)} kHz</text>
             </svg>
           )}
         </div>
@@ -1377,30 +1614,36 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
               3 · Aligned Click Waveform (MSN)
             </span>
             <span className="font-mono-num text-[var(--text-muted)]">
-              {activeClick ? `${activeClick.speciesClass} · ${activeClick.peakFreqKhz} kHz` : '—'}
+              {activeClick ? `${activeClick.speciesClass} · ${activeClick.peakFreqKhz} kHz · t=${activeClick.peakTimeSec.toFixed(2)}s` : '—'}
             </span>
           </div>
           {!activeClick ? (
-            <div className="h-36 flex items-center justify-center text-center px-4 text-[11px] text-[var(--text-muted)] bg-[var(--canvas-bg)] border border-[var(--border)] rounded-xs">
+            <div className="h-44 flex items-center justify-center text-center px-4 text-[11px] text-[var(--text-muted)] bg-[var(--canvas-bg)] border border-[var(--border)] rounded-xs">
               Select a detected click to inspect its aligned time-series waveform (MSN).
             </div>
           ) : (
-            <svg viewBox="0 0 360 140" className="w-full h-36 rounded-xs bg-[var(--canvas-bg)] border border-[var(--border)]">
-              <line x1="10" y1="70" x2="350" y2="70" stroke="var(--border)" />
+            <svg viewBox="0 0 560 156" className="w-full h-44 rounded-xs bg-[var(--canvas-bg)] border border-[var(--border)]">
+              <line x1="36" y1="74" x2="548" y2="74" stroke="var(--border)" />
+              <text x="30" y="20" textAnchor="end" fill="var(--text-muted)" fontSize="9">+1</text>
+              <text x="30" y="77" textAnchor="end" fill="var(--text-muted)" fontSize="9">0</text>
+              <text x="30" y="134" textAnchor="end" fill="var(--text-muted)" fontSize="9">-1</text>
               {activeClick.waveform.length > 1 && (
                 <polyline
                   fill="none"
                   stroke="var(--accent)"
-                  strokeWidth="1.8"
+                  strokeWidth="2"
                   points={activeClick.waveform
                     .map((v, i) => {
-                      const x = 10 + (i / (activeClick.waveform.length - 1)) * 340;
-                      const y = 70 - v * 54;
+                      const x = 36 + (i / (activeClick.waveform.length - 1)) * 512;
+                      const y = 74 - v * 58;
                       return `${x.toFixed(1)},${y.toFixed(1)}`;
                     })
                     .join(' ')}
                 />
               )}
+              <text x="292" y="149" textAnchor="middle" fill="var(--text-muted)" fontSize="9">
+                Normalized Click Waveform Snippet (MSN · ±0.5 ms window)
+              </text>
             </svg>
           )}
         </div>
@@ -1416,20 +1659,33 @@ export const ClickQaView: React.FC<ClickQaViewProps> = ({
             </span>
           </div>
           {clicks.length < 2 ? (
-            <div className="h-36 flex items-center justify-center text-center px-4 text-[11px] text-[var(--text-muted)] bg-[var(--canvas-bg)] border border-[var(--border)] rounded-xs">
+            <div className="h-44 flex items-center justify-center text-center px-4 text-[11px] text-[var(--text-muted)] bg-[var(--canvas-bg)] border border-[var(--border)] rounded-xs">
               At least 2 detected clicks are needed to compute the Inter-Click Interval distribution.
             </div>
           ) : (
-            <svg viewBox="0 0 360 140" className="w-full h-36 rounded-xs bg-[var(--canvas-bg)] border border-[var(--border)]">
+            <svg viewBox="0 0 560 156" className="w-full h-44 rounded-xs bg-[var(--canvas-bg)] border border-[var(--border)]">
+              {[0, 0.5, 1].map((frac) => {
+                const cntVal = Math.round(maxIciCnt * (1 - frac));
+                const y = 14 + frac * 112;
+                return (
+                  <g key={frac}>
+                    <line x1="38" y1={y} x2="546" y2={y} stroke="var(--border)" strokeDasharray="2 2" />
+                    <text x="32" y={y + 3} textAnchor="end" fill="var(--text-muted)" fontSize="9">
+                      {cntVal}
+                    </text>
+                  </g>
+                );
+              })}
               {iciStats.counts.map((cnt, i) => {
-                const barW = 28;
-                const x = 18 + i * 36;
-                const h = (cnt / maxIciCnt) * 102;
+                const slotW = 504 / iciStats.bins.length;
+                const barW = Math.max(18, slotW - 10);
+                const x = 42 + i * slotW + (slotW - barW) * 0.5;
+                const h = (cnt / maxIciCnt) * 112;
                 return (
                   <g key={i}>
-                    <rect x={x} y={120 - h} width={barW} height={h} rx={2} fill="var(--accent)" fillOpacity={0.85} />
-                    <text x={x + barW / 2} y={133} textAnchor="middle" fill="var(--text-muted)" fontSize="8">
-                      ≤{iciStats.bins[i]}
+                    <rect x={x} y={126 - h} width={barW} height={h} rx={2} fill="var(--accent)" fillOpacity={0.85} />
+                    <text x={x + barW / 2} y={142} textAnchor="middle" fill="var(--text-muted)" fontSize="9">
+                      ≤{iciStats.bins[i]}ms
                     </text>
                   </g>
                 );

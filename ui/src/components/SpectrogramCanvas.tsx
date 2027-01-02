@@ -778,18 +778,32 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
       ctx.restore();
     }
 
-    // Draw Vetoed Candidates (dashed slate/amber outlines with collision-free veto reason badge)
+    // Draw Vetoed Candidates: ShrimpCavitation as subtle vertical amber impulse pins (never fake 26-30 kHz boxes!)
     if (vetoedCandidates && vetoedCandidates.length > 0 && yAxisUnit === 'Hz') {
       ctx.save();
       ctx.lineWidth = Math.max(1, dpr);
-      ctx.setLineDash([2 * dpr, 3 * dpr]);
       ctx.font = `${Math.round(9 * dpr)}px "JetBrains Mono", monospace`;
-      const showVetoLabels = vetoedCandidates.length <= 40;
+      const showVetoLabels = vetoedCandidates.length <= 24;
       const vetoLabelRects: Array<{ x: number; y: number; w: number; h: number }> = [];
       const bwHalfHz = Math.max(250, (activeFMax - activeFMin) * 0.04);
       for (let i = 0; i < vetoedCandidates.length; i++) {
         const vc = vetoedCandidates[i];
         if (vc.end_sec < viewStartSec || vc.start_sec > viewEndSec) continue;
+        const isShrimp = vc.veto_reason === 'shrimp_cavitation';
+        if (isShrimp) {
+          const xMid = (((vc.start_sec + vc.end_sec) * 0.5 - viewStartSec) / spanT) * w;
+          ctx.setLineDash([2 * dpr, 3 * dpr]);
+          ctx.strokeStyle = 'rgba(245, 158, 11, 0.42)';
+          ctx.beginPath();
+          ctx.moveTo(xMid, 0);
+          ctx.lineTo(xMid, h - 10 * dpr);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = 'rgba(245, 158, 11, 0.78)';
+          ctx.fillText('×', xMid - 2.5 * dpr, h - 2 * dpr);
+          continue;
+        }
+        ctx.setLineDash([2 * dpr, 3 * dpr]);
         const x = ((vc.start_sec - viewStartSec) / spanT) * w;
         const bw = Math.max(4 * dpr, ((vc.end_sec - vc.start_sec) / spanT) * w);
         const fHi = Math.min(activeFMax, vc.peak_freq_hz + bwHalfHz);
@@ -797,26 +811,23 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
         const yTop = freqToYNormFromTop(fHi) * h;
         const yBot = freqToYNormFromTop(fLo) * h;
         const bh = Math.max(6 * dpr, yBot - yTop);
-        const isShrimp = vc.veto_reason === 'shrimp_cavitation';
-        ctx.strokeStyle = isShrimp ? 'rgba(245, 158, 11, 0.78)' : 'rgba(148, 163, 184, 0.75)';
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.75)';
         ctx.strokeRect(x, yTop, bw, bh);
         if (showVetoLabels) {
           const shortReason =
-            vc.veto_reason === 'shrimp_cavitation'
-              ? 'Veto:Shrimp'
-              : vc.veto_reason === 'echo_lockout'
-                ? 'Veto:Echo'
-                : vc.veto_reason === 'clipped'
-                  ? 'Veto:Clip'
-                  : vc.veto_reason === 'harmonic_rejected'
-                    ? 'Veto:Harmonic'
-                    : vc.veto_reason === 'loner_click'
-                      ? 'Veto:Loner'
-                      : 'Veto';
+            vc.veto_reason === 'echo_lockout'
+              ? 'Veto:Echo'
+              : vc.veto_reason === 'clipped'
+                ? 'Veto:Clip'
+                : vc.veto_reason === 'harmonic_rejected'
+                  ? 'Veto:Harmonic'
+                  : vc.veto_reason === 'loner_click'
+                    ? 'Veto:Loner'
+                    : 'Veto';
           const tw = ctx.measureText(shortReason).width + 4 * dpr;
           const th = 11 * dpr;
           const lx = Math.max(0, Math.min(w - tw, x));
-          const ly = Math.max(0, yTop - th - 1 * dpr);
+          const ly = yTop < th + 4 * dpr ? Math.min(h - th, yTop + 2 * dpr) : yTop - th - 1 * dpr;
           const collides = vetoLabelRects.some(
             (r) =>
               lx < r.x + r.w + 4 * dpr &&
@@ -826,7 +837,7 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
           );
           if (!collides) {
             vetoLabelRects.push({ x: lx, y: ly, w: tw, h: th });
-            ctx.fillStyle = isShrimp ? 'rgba(245, 158, 11, 0.92)' : 'rgba(148, 163, 184, 0.9)';
+            ctx.fillStyle = 'rgba(148, 163, 184, 0.9)';
             ctx.fillText(shortReason, lx + 2 * dpr, ly + th - 2 * dpr);
           }
         }
@@ -867,50 +878,67 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
       (effectiveOverlayMode === 'auto' && visibleShortClicks > 35);
     const dimBoxesForContours = effectiveOverlayMode === 'contours';
 
-    // Draw detector hits (TP green / FP red when diffStatusByHitId provided, else dashed amber)
+    // Draw detector hits (when yAxisUnit === 'ms' Cepstrogram, draw subtle vertical time guide lines — NEVER Hz boxes!)
     if (hits.length > 0) {
       ctx.save();
-      ctx.globalAlpha = dimBoxesForContours ? 0.25 * effAlpha : effAlpha;
-      ctx.lineWidth = Math.max(1.25, 1.25 * dpr);
-      for (let i = 0; i < hits.length; i++) {
-        const hit = hits[i];
-        if (hit.tEnd < viewStartSec || hit.tStart > viewEndSec) continue;
-        const diffState = diffStatusByHitId?.[hit.id];
-        const col = diffState === 'tp' ? colOk : diffState === 'fp' ? colErr : colWarn;
-        const x = ((hit.tStart - viewStartSec) / spanT) * w;
-        const bw = Math.max(2 * dpr, ((hit.tEnd - hit.tStart) / spanT) * w);
-        const yTop = freqToYNormFromTop(hit.fHigh) * h;
-        const yBot = freqToYNormFromTop(hit.fLow) * h;
-        const bh = Math.max(3 * dpr, yBot - yTop);
-        const isShortClick = hit.tEnd - hit.tStart <= 0.05;
-        if (useTickMode && isShortClick) {
+      if (yAxisUnit === 'ms') {
+        ctx.strokeStyle = 'rgba(245, 158, 11, 0.35)';
+        ctx.lineWidth = 1 * dpr;
+        ctx.setLineDash([3 * dpr, 3 * dpr]);
+        const step = Math.max(1, Math.floor(hits.length / 80));
+        for (let i = 0; i < hits.length; i += step) {
+          const hit = hits[i];
+          if (hit.tEnd < viewStartSec || hit.tStart > viewEndSec) continue;
           const xMid = (((hit.tStart + hit.tEnd) * 0.5 - viewStartSec) / spanT) * w;
-          const pkF = hit.peakFreqHz ?? (hit.fLow + hit.fHigh) * 0.5;
-          const yPk = freqToYNormFromTop(pkF) * h;
-          ctx.setLineDash([]);
-          ctx.strokeStyle = col;
-          ctx.globalAlpha = (dimBoxesForContours ? 0.2 : 0.42) * effAlpha;
-          ctx.lineWidth = 1.25 * dpr;
           ctx.beginPath();
-          ctx.moveTo(xMid, yTop);
-          ctx.lineTo(xMid, yBot);
+          ctx.moveTo(xMid, 0);
+          ctx.lineTo(xMid, h);
           ctx.stroke();
-          ctx.globalAlpha = (dimBoxesForContours ? 0.35 : 0.92) * effAlpha;
-          ctx.beginPath();
-          ctx.arc(xMid, yPk, 2.8 * dpr, 0, Math.PI * 2);
-          ctx.fillStyle = col;
-          ctx.fill();
-          ctx.strokeStyle = contrastHalo;
-          ctx.lineWidth = 1.1 * dpr;
-          ctx.stroke();
-        } else {
-          ctx.strokeStyle = col;
-          ctx.setLineDash(diffState ? [] : [4 * dpr, 3 * dpr]);
-          ctx.lineWidth = Math.max(1.25, 1.25 * dpr);
-          ctx.strokeRect(x, yTop, bw, bh);
         }
+        ctx.restore();
+      } else {
+        ctx.globalAlpha = dimBoxesForContours ? 0.25 * effAlpha : effAlpha;
+        ctx.lineWidth = Math.max(1.25, 1.25 * dpr);
+        for (let i = 0; i < hits.length; i++) {
+          const hit = hits[i];
+          if (hit.tEnd < viewStartSec || hit.tStart > viewEndSec) continue;
+          const diffState = diffStatusByHitId?.[hit.id];
+          const col = diffState === 'tp' ? colOk : diffState === 'fp' ? colErr : colWarn;
+          const x = ((hit.tStart - viewStartSec) / spanT) * w;
+          const bw = Math.max(2 * dpr, ((hit.tEnd - hit.tStart) / spanT) * w);
+          const yTop = freqToYNormFromTop(hit.fHigh) * h;
+          const yBot = freqToYNormFromTop(hit.fLow) * h;
+          const bh = Math.max(3 * dpr, yBot - yTop);
+          const isShortClick = hit.tEnd - hit.tStart <= 0.05;
+          if (useTickMode && isShortClick) {
+            const xMid = (((hit.tStart + hit.tEnd) * 0.5 - viewStartSec) / spanT) * w;
+            const pkF = hit.peakFreqHz ?? (hit.fLow + hit.fHigh) * 0.5;
+            const yPk = freqToYNormFromTop(pkF) * h;
+            ctx.setLineDash([]);
+            ctx.strokeStyle = col;
+            ctx.globalAlpha = (dimBoxesForContours ? 0.2 : 0.42) * effAlpha;
+            ctx.lineWidth = 1.25 * dpr;
+            ctx.beginPath();
+            ctx.moveTo(xMid, yTop);
+            ctx.lineTo(xMid, yBot);
+            ctx.stroke();
+            ctx.globalAlpha = (dimBoxesForContours ? 0.35 : 0.92) * effAlpha;
+            ctx.beginPath();
+            ctx.arc(xMid, yPk, 2.8 * dpr, 0, Math.PI * 2);
+            ctx.fillStyle = col;
+            ctx.fill();
+            ctx.strokeStyle = contrastHalo;
+            ctx.lineWidth = 1.1 * dpr;
+            ctx.stroke();
+          } else {
+            ctx.strokeStyle = col;
+            ctx.setLineDash(diffState ? [] : [4 * dpr, 3 * dpr]);
+            ctx.lineWidth = Math.max(1.25, 1.25 * dpr);
+            ctx.strokeRect(x, yTop, bw, bh);
+          }
+        }
+        ctx.restore();
       }
-      ctx.restore();
     }
 
     // Draw Exact Rust Tracked Whistle/Contour Polylines (colormap-proof contrast halo + bright core)
@@ -997,6 +1025,19 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
 
     for (let oi = 0; oi < orderedSelIndices.length; oi++) {
       const sel = selections[orderedSelIndices[oi]];
+      if (yAxisUnit === 'ms') {
+        const xMid = (((sel.beginTimeSec + sel.endTimeSec) * 0.5 - viewStartSec) / spanT) * w;
+        ctx.save();
+        ctx.strokeStyle = sel.id === selectedRowId ? colAccent : 'rgba(56, 189, 248, 0.35)';
+        ctx.lineWidth = (sel.id === selectedRowId ? 1.8 : 1) * dpr;
+        ctx.setLineDash(sel.id === selectedRowId ? [] : [3 * dpr, 3 * dpr]);
+        ctx.beginPath();
+        ctx.moveTo(xMid, 0);
+        ctx.lineTo(xMid, h);
+        ctx.stroke();
+        ctx.restore();
+        continue;
+      }
       const x = ((sel.beginTimeSec - viewStartSec) / spanT) * w;
       const bw = Math.max(3 * dpr, ((sel.endTimeSec - sel.beginTimeSec) / spanT) * w);
       const yTop = freqToYNormFromTop(sel.highFreqHz) * h;
@@ -1046,7 +1087,7 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
         const tw = ctx.measureText(lbl).width + 6 * dpr;
         const th = 13 * dpr;
         const lx = Math.max(0, Math.min(w - tw, x));
-        const lyTop = Math.max(0, yTop - th - 2 * dpr);
+        const lyTop = yTop < th + 4 * dpr ? Math.min(h - th, yTop + 2 * dpr) : yTop - th - 2 * dpr;
         if (isSelected || canPlaceLabel(lx, lyTop, tw, th)) {
           if (isSelected) placedLabelRects.push({ x: lx, y: lyTop, w: tw, h: th });
           ctx.globalAlpha = 0.95;
@@ -1183,12 +1224,14 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
     const colOk = cs.getPropertyValue('--ok').trim() || '#22c55e';
     const colErr = cs.getPropertyValue('--err').trim() || '#ef4444';
 
+    let hasDensity = false;
     if (densityHistogram && densityHistogram.length > 0) {
       let maxBin = 0;
       for (let i = 0; i < densityHistogram.length; i++) {
         if (densityHistogram[i] > maxBin) maxBin = densityHistogram[i];
       }
       if (maxBin > 0) {
+        hasDensity = true;
         const bins = densityHistogram.length;
         const barW = Math.max(1, w / bins);
         ctx.fillStyle = colWarn;
@@ -1204,7 +1247,7 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
     }
 
     const tickW = Math.max(1.25 * dpr, 1.5);
-    if (hits.length > 0 && (!densityHistogram || densityHistogram.length === 0)) {
+    if (hits.length > 0 && !hasDensity) {
       ctx.fillStyle = colWarn;
       ctx.globalAlpha = 0.85;
       for (let i = 0; i < hits.length; i++) {
@@ -1216,8 +1259,12 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
     if (selections.length > 0) {
       for (let i = 0; i < selections.length; i++) {
         const sel = selections[i];
-        const x = (sel.beginTimeSec / totalDurationSec) * w;
         const isSel = sel.id === selectedRowId;
+        // Never paint 20,000 unreviewed auto-detector cyan ticks over the golden density sparkline!
+        if (hasDensity && sel.source === 'detector' && sel.status === 'unreviewed' && !isSel) {
+          continue;
+        }
+        const x = (sel.beginTimeSec / totalDurationSec) * w;
         ctx.fillStyle =
           sel.status === 'accepted' ? colOk : sel.status === 'rejected' ? colErr : colAccent;
         ctx.globalAlpha = isSel ? 1.0 : 0.85;
@@ -1791,10 +1838,12 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
               </>
             )}
             <div
+              data-testid="map-viewport-thumb"
               className="absolute top-0 bottom-0 bg-[var(--accent-soft)] border-x border-[var(--accent)] cursor-grab active:cursor-grabbing"
               style={{
                 left: `${(viewStartSec / totalDurationSec) * 100}%`,
-                width: `${Math.max(2, ((viewEndSec - viewStartSec) / totalDurationSec) * 100)}%`,
+                width: `${((viewEndSec - viewStartSec) / totalDurationSec) * 100}%`,
+                minWidth: '5px',
               }}
               onMouseDown={(e) => {
                 e.stopPropagation();
@@ -2179,7 +2228,11 @@ export const SpectrogramCanvas: React.FC<SpectrogramCanvasProps> = ({
                   ? 'dB cnt'
                   : dbUnitLabel.includes('dBFS')
                     ? 'dBFS'
-                    : dbUnitLabel}
+                    : dbUnitLabel === 'PCEN (AGC)'
+                      ? 'PCEN'
+                      : dbUnitLabel === 'Cepstrum (dB)'
+                        ? 'Cep dB'
+                        : dbUnitLabel}
             </span>
             <button
               type="button"

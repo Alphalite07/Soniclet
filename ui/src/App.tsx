@@ -294,7 +294,55 @@ export const App: React.FC = () => {
   const [goToError, setGoToError] = useState<string | null>(null);
   const [tile, setTile] = useState<SpectrogramTile | null>(null);
   const [ltsaTile, setLtsaTile] = useState<SpectrogramTile | null>(null);
+  const [ltsaTaveSec, setLtsaTaveSec] = useState<number | null>(null);
   const [waveform, setWaveform] = useState<WaveformData | null>(null);
+  const [lastDetectorConfig, setLastDetectorConfig] = useState<{
+    method: string;
+    lowHz: number;
+    highHz: number;
+    snrDb: number;
+  }>({ method: 'spice', lowHz: 10000, highHz: 47000, snrDb: 12 });
+
+  // Per-submode independent { minDb, maxDb } ranges so PCEN / Cepstrogram never poison STFT / Glass-Box
+  const dbBucketForSubmode = useCallback((sm: SubModeId): 'stft' | 'pcen' | 'cepstrogram' => {
+    if (sm === 'pcen') return 'pcen';
+    if (sm === 'cepstrogram') return 'cepstrogram';
+    return 'stft';
+  }, []);
+  const submodeDbRangesRef = useRef<Record<'stft' | 'pcen' | 'cepstrogram', { minDb: number; maxDb: number }>>({
+    stft: { minDb: params.minDb, maxDb: params.maxDb },
+    pcen: { minDb: -95, maxDb: -5 },
+    cepstrogram: { minDb: -50, maxDb: 0 },
+  });
+  const handleChangeSubmode = useCallback(
+    (next: SubModeId) => {
+      const curBucket = dbBucketForSubmode(submode);
+      submodeDbRangesRef.current[curBucket] = {
+        minDb: latestTileCtxRef.current.params.minDb,
+        maxDb: latestTileCtxRef.current.params.maxDb,
+      };
+      const nextBucket = dbBucketForSubmode(next);
+      const restored = submodeDbRangesRef.current[nextBucket];
+      if (curBucket !== nextBucket && restored) {
+        setParams((p) => ({ ...p, minDb: restored.minDb, maxDb: restored.maxDb }));
+      }
+      setSubmode(next);
+    },
+    [submode, dbBucketForSubmode],
+  );
+  const handleChangeParamsScoped = useCallback(
+    (patch: Partial<DspParams>) => {
+      setParams((p) => {
+        const next = { ...p, ...patch };
+        if (patch.minDb !== undefined || patch.maxDb !== undefined) {
+          const bucket = dbBucketForSubmode(latestTileCtxRef.current.submode);
+          submodeDbRangesRef.current[bucket] = { minDb: next.minDb, maxDb: next.maxDb };
+        }
+        return next;
+      });
+    },
+    [dbBucketForSubmode],
+  );
   const [viewStartSec, setViewStartSec] = useState(0);
   const [viewEndSec, setViewEndSec] = useState(6);
   const [playheadSec, setPlayheadSec] = useState(0);
@@ -580,38 +628,40 @@ export const App: React.FC = () => {
 
   const skipNextSessionSaveRef = useRef(false);
 
-  // Auto-persist session state across reloads (respects userSettings.autoSaveSession toggle)
+  // Auto-persist session state across reloads (debounced 400 ms so 20k detections never stall UI)
   useEffect(() => {
     if (skipNextSessionSaveRef.current) {
       skipNextSessionSaveRef.current = false;
       return;
     }
     if (!userSettings.autoSaveSession) return;
-    try {
-      if (typeof localStorage === 'undefined') return;
-      // A4: Uniformly strided 2,000-row subset spanning entire file when > 2000 selections
-      let persistedSelections = selections;
-      if (selections.length > 2000) {
-        const step = selections.length / 2000;
-        persistedSelections = Array.from(
-          { length: 2000 },
-          (_, i) => selections[Math.min(selections.length - 1, Math.floor(i * step))],
-        );
+    const timer = window.setTimeout(() => {
+      try {
+        if (typeof localStorage === 'undefined') return;
+        let persistedSelections = selections;
+        if (selections.length > 2000) {
+          const step = selections.length / 2000;
+          persistedSelections = Array.from(
+            { length: 2000 },
+            (_, i) => selections[Math.min(selections.length - 1, Math.floor(i * step))],
+          );
+        }
+        const snap: SavedSessionSnapshot = {
+          theme,
+          packId,
+          fileName: summary?.name,
+          params,
+          calibration: { ...calibration, tfText: null },
+          selections: persistedSelections,
+          ramLimitMb,
+          lastNativePath,
+        };
+        localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(snap));
+      } catch {
+        // Storage quota exceeded in private browsing; ignore without crashing
       }
-      const snap: SavedSessionSnapshot = {
-        theme,
-        packId,
-        fileName: summary?.name,
-        params,
-        calibration: { ...calibration, tfText: null },
-        selections: persistedSelections,
-        ramLimitMb,
-        lastNativePath,
-      };
-      localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(snap));
-    } catch {
-      // Storage quota exceeded in private browsing; ignore without crashing
-    }
+    }, 400);
+    return () => window.clearTimeout(timer);
   }, [
     userSettings.autoSaveSession,
     theme,
@@ -660,6 +710,8 @@ export const App: React.FC = () => {
       ch.postMessage({ requestSync: true });
       return () => ch.close();
     }
+    const syncedSelections =
+      selections.length > 2000 ? selections.slice(0, 2000) : selections;
     ch.onmessage = (ev: MessageEvent<{ requestSync?: boolean }>) => {
       if (ev.data?.requestSync) {
         ch.postMessage({
@@ -669,7 +721,7 @@ export const App: React.FC = () => {
           channel: activeChannel,
           params,
           calibration,
-          selections,
+          selections: syncedSelections,
           theme,
         } satisfies PopoutSyncPayload);
       }
@@ -681,7 +733,7 @@ export const App: React.FC = () => {
       channel: activeChannel,
       params,
       calibration,
-      selections,
+      selections: syncedSelections,
       theme,
     } satisfies PopoutSyncPayload);
     return () => ch.close();
@@ -1038,9 +1090,11 @@ export const App: React.FC = () => {
     const tMinN = Math.max(0, Math.min(0.999, (viewStartSec - activeTile.tStart) / tSpan));
     const tMaxN = Math.max(tMinN + 0.001, Math.min(1, (viewEndSec - activeTile.tStart) / tSpan));
     const { minDb, maxDb } = computeAutoDbRange(activeTile, fMinN, fMaxN, tMinN, tMaxN);
+    const bucket = dbBucketForSubmode(submode);
+    submodeDbRangesRef.current[bucket] = { minDb, maxDb };
     setParams((p) => ({ ...p, minDb, maxDb }));
     showToast(`Auto-dB calibrated: ${minDb} to ${maxDb} dB`, 'info');
-  }, [submode, summary?.durationSec, viewStartSec, viewEndSec, ltsaTile, freqMinHz, freqMaxHz, showToast]);
+  }, [submode, summary?.durationSec, viewStartSec, viewEndSec, ltsaTile, freqMinHz, freqMaxHz, showToast, dbBucketForSubmode]);
 
   const handleChangeRamLimitMb = useCallback(
     (mb: number) => {
@@ -1303,7 +1357,7 @@ export const App: React.FC = () => {
   // Dedicated cached full-file LTSA streaming effect (populates zero-blank-edge WebGL2 underlay on file load!)
   useEffect(() => {
     if (!summary) return;
-    const cacheKey = `${summary.id}|${summary.name}|${activeChannel}|${params.nfft}|${calVersion}`;
+    const cacheKey = `${summary.id}|${summary.name}|${activeChannel}|${params.nfft}|${calVersion}|${ltsaTaveSec ?? 'auto'}`;
     if (ltsaCacheKeyRef.current === cacheKey) return;
 
     const showLtsaProgress = submode === 'triton' || submode === 'ltsa';
@@ -1327,7 +1381,7 @@ export const App: React.FC = () => {
       }
 
       void sonicBackend
-        .computeFullLtsaStreaming(activeChannel, params.nfft, undefined, (ev) => {
+        .computeFullLtsaStreaming(activeChannel, params.nfft, ltsaTaveSec ?? undefined, (ev) => {
           if (!cancelled && showLtsaProgress) setActiveProgress(ev);
         })
         .then((nextLtsa) => {
@@ -1364,7 +1418,7 @@ export const App: React.FC = () => {
         setActiveProgress((prev) => (prev?.op === 'ltsa' ? null : prev));
       }
     };
-  }, [summary, activeChannel, params.nfft, calVersion, submode, logDiag]);
+  }, [summary, activeChannel, params.nfft, calVersion, ltsaTaveSec, submode, logDiag]);
 
   // Strict 1-in-flight latest-wins tile coalescer with 2x buffered preload, 60 ms post-completion cooldown & 65 ms settled refresh
   const INTERACTIVE_COOLDOWN_MS = 60;
@@ -1399,13 +1453,17 @@ export const App: React.FC = () => {
               req.dspMode,
               req.interactive,
             ),
-        sonicBackend.getWaveformAsync(req.channel, req.viewStartSec, req.viewEndSec, 600),
+        sonicBackend.getWaveformAsync(req.channel, req.viewStartSec, req.viewEndSec, 1000),
       ];
 
       void Promise.all(jobs)
         .then(async ([nextTile, nextWaveform]) => {
-          // Drop stale responses so rapid pans/zooms never snap backward
-          if (req.gen < tileGenRef.current || summaryRef.current?.id !== req.summaryId) {
+          // Drop stale responses OR responses from a previous submode so rapid pans/tab switches never poison state
+          if (
+            req.gen < tileGenRef.current ||
+            summaryRef.current?.id !== req.summaryId ||
+            req.submode !== latestTileCtxRef.current.submode
+          ) {
             return;
           }
           if (nextTile) {
@@ -1415,10 +1473,12 @@ export const App: React.FC = () => {
           }
           setWaveform(nextWaveform);
 
-          // Auto-calibrate minDb / maxDb from 5th and 99.5th percentiles once per newly loaded file
+          // Auto-calibrate minDb / maxDb from 5th and 99.5th percentiles once per newly loaded file (STFT bucket only!)
           if (autoRangeFileIdRef.current === req.summaryId && nextTile && nextTile.data.length > 0) {
             autoRangeFileIdRef.current = null;
             const { minDb, maxDb } = computeAutoDbRange(nextTile, 0, 1);
+            const bucket = dbBucketForSubmode(req.submode);
+            submodeDbRangesRef.current[bucket] = { minDb, maxDb };
             setParams((p) => ({ ...p, minDb, maxDb }));
           }
 
@@ -1552,7 +1612,7 @@ export const App: React.FC = () => {
         ) {
           // Already covered cleanly by the 2x buffered tile or full-file LTSA — 0 tile IPC needed!
           void sonicBackend
-            .getWaveformAsync(ctx.channel, ctx.viewStartSec, ctx.viewEndSec, 600)
+            .getWaveformAsync(ctx.channel, ctx.viewStartSec, ctx.viewEndSec, 1000)
             .then((wf) => setWaveform(wf))
             .catch(() => {});
           return;
@@ -1601,7 +1661,7 @@ export const App: React.FC = () => {
     ) {
       if (!isScrubbingRef.current) {
         void sonicBackend
-          .getWaveformAsync(activeChannel, viewStartSec, viewEndSec, 600)
+          .getWaveformAsync(activeChannel, viewStartSec, viewEndSec, 1000)
           .then((wf) => setWaveform(wf))
           .catch(() => {});
       }
@@ -1925,6 +1985,13 @@ export const App: React.FC = () => {
       const shouldReplace = opts?.replace ?? replaceDetections;
 
       setDetectorBusy(true);
+      const nyqCfg = Math.max(50, summary.sampleRateHz * 0.5);
+      setLastDetectorConfig({
+        method: det,
+        lowHz: opts?.lowHz ?? params.filterLowHz,
+        highHz: opts?.highHz ?? Math.min(nyqCfg, params.filterHighHz),
+        snrDb,
+      });
       setActiveProgress({
         op: 'detector',
         detector: det,
@@ -2092,6 +2159,12 @@ export const App: React.FC = () => {
         }
 
         setDetectorBusy(true);
+        setLastDetectorConfig({
+          method: detId,
+          lowHz,
+          highHz,
+          snrDb: detSnr,
+        });
         try {
           const detOut = await sonicBackend.runDetectorsAsync(
             detId,
@@ -2536,7 +2609,7 @@ export const App: React.FC = () => {
         label: `Workspace Submode → ${label}`,
         action: () => {
           setView('workspace');
-          setSubmode(id);
+          handleChangeSubmode(id);
         },
       })),
       {
@@ -3276,6 +3349,9 @@ export const App: React.FC = () => {
                 summary={summary}
                 tile={tile}
                 ltsaTile={ltsaTile}
+                ltsaTaveSec={ltsaTaveSec}
+                onChangeLtsaTaveSec={setLtsaTaveSec}
+                lastDetectorConfig={lastDetectorConfig}
                 waveform={waveform}
                 params={params}
                 pcenParams={pcenParams}
@@ -3301,8 +3377,8 @@ export const App: React.FC = () => {
                 activeProgress={activeProgress}
                 showOverlays={showOverlays}
                 replaceDetections={replaceDetections}
-                onChangeSubmode={setSubmode}
-                onChangeParams={(patch) => setParams((p) => ({ ...p, ...patch }))}
+                onChangeSubmode={handleChangeSubmode}
+                onChangeParams={handleChangeParamsScoped}
                 onChangePcenParams={handleChangePcenParams}
                 onChangeViewRange={(s, e) => {
                   setViewStartSec(s);
@@ -3359,7 +3435,12 @@ export const App: React.FC = () => {
                 onStepDetection={handleStepDetection}
                 onRunDetector={handleRunDetector}
                 onCancelDetector={() => void sonicBackend.cancelActiveOperation()}
-                onExportRaven={() => void sonicBackend.exportSelections('raven_tsv', selections)}
+                onExportRaven={() => {
+                  showToast(`Exporting ${selections.length.toLocaleString()} selections to Raven TSV…`, 'info');
+                  void sonicBackend
+                    .exportSelections('raven_tsv', selections)
+                    .then(() => showToast('Exported Raven TSV selection table.', 'ok'));
+                }}
                 onLoadDemo={(idx) => void handleLoadDemo(idx)}
                 onOpenFile={triggerOpenFile}
                 onInspectDetection={setMicroscopeTarget}
@@ -3520,9 +3601,12 @@ export const App: React.FC = () => {
                 selfTest={selfTest}
                 onChangeHubTab={setHubTab}
                 onRunSelfTest={() => void handleRunSelfTest()}
-                onExportReproPack={() =>
-                  void sonicBackend.exportReproducibilityPackZip(summary, params, calibration, selections)
-                }
+                onExportReproPack={() => {
+                  showToast('Building Reproducibility Pack (.zip)…', 'info');
+                  void sonicBackend
+                    .exportReproducibilityPackZip(summary, params, calibration, selections)
+                    .then(() => showToast('Exported Reproducibility Pack (.zip).', 'ok'));
+                }}
                 onOpenDocInTutorial={(docFile) => {
                   setTutorialPdf(docFile);
                   setTutorialMode('pdf');

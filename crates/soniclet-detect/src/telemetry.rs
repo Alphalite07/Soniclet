@@ -564,11 +564,15 @@ pub fn compute_detector_sanity_report(
         });
     }
 
-    if clipping_pct >= 0.5 {
+    let clipped_samples_count = clipping_report.map(|c| c.clipped_samples).unwrap_or(0);
+    if clipping_pct >= 0.01 && clipped_samples_count >= 100 {
         warnings.push(SanityWarning {
             code: "CLIPPING_HIGH".into(),
             severity: SanitySeverity::Warn,
-            title: format!("ADC Clipping Detected ({:.2}% samples saturated)", clipping_pct),
+            title: format!(
+                "ADC Clipping Detected ({:.2}% · {} samples saturated)",
+                clipping_pct, clipped_samples_count
+            ),
             detail: "Clipped peaks distort broadband spectra and click waveforms; dBpp received levels will be underestimated.".into(),
             suggested_action: "Enable Clipping Rejection".into(),
             action_param: None,

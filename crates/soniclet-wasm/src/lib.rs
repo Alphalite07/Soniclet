@@ -678,4 +678,59 @@ impl SonicletWasmEngine {
             .reclassify_clicks_offline(mode, params_json)
             .map_err(|e| JsValue::from_str(&e))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_viewport_telemetry(
+        &self,
+        channel: usize,
+        start_sec: f64,
+        end_sec: f64,
+        method: String,
+        low_hz: f64,
+        high_hz: f64,
+        snr_db: f64,
+        shrimp_veto: bool,
+    ) -> Result<String, JsValue> {
+        self.inner
+            .get_viewport_telemetry(
+                channel,
+                start_sec,
+                end_sec,
+                method,
+                low_hz,
+                high_hz,
+                snr_db,
+                shrimp_veto,
+            )
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn start_soundscape_job(
+        &mut self,
+        channel: usize,
+        selections_json: String,
+        welch_mode: Option<String>,
+    ) -> Result<String, JsValue> {
+        self.inner
+            .start_soundscape_job(channel, selections_json, welch_mode)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn step_soundscape_chunk(&mut self) -> Result<String, JsValue> {
+        self.inner
+            .step_soundscape_chunk()
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn cancel_soundscape_job(&mut self) -> Result<String, JsValue> {
+        self.inner
+            .cancel_soundscape_job()
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn finish_soundscape_job(&mut self) -> Result<String, JsValue> {
+        self.inner
+            .finish_soundscape_job()
+            .map_err(|e| JsValue::from_str(&e))
+    }
 }

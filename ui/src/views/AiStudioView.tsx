@@ -11,6 +11,7 @@ import {
   Play,
   SlidersHorizontal,
   Sparkles,
+  Square,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -19,6 +20,7 @@ import type {
   AiTrainOptions,
   AiTrainResult,
   AudioSummary,
+  ProgressEventPayload,
   SegmentationScanResult,
   SelectionRow,
 } from '../types/soniclet';
@@ -68,6 +70,7 @@ export const AiStudioView: React.FC<AiStudioViewProps> = ({
   const [modelType, setModelType] = useState<'agile_mlp' | 'spec_cnn' | 'rocca_rf'>('rocca_rf');
   const [epochs, setEpochs] = useState(15);
   const [training, setTraining] = useState(false);
+  const [aiProgress, setAiProgress] = useState<ProgressEventPayload | null>(null);
   const [result, setResult] = useState<AiTrainResult | null>(null);
   const [pcaPoints, setPcaPoints] = useState<AiTrainResult['pcaPoints']>([]);
   const [simHits, setSimHits] = useState<AiTrainResult['heldOutMatches']>([]);
@@ -104,6 +107,17 @@ export const AiStudioView: React.FC<AiStudioViewProps> = ({
     }
     setTraining(true);
     setAppliedBanner(null);
+    setAiProgress({
+      op: 'ai',
+      detector: nextType,
+      pct: 5,
+      processed_sec: 0,
+      total_sec: Math.max(1, epochs),
+      detections_so_far: 0,
+      eta_sec: 0,
+      stage: `Initializing ${nextType} training (${epochs} epochs)...`,
+      cancelled: false,
+    });
     try {
       const opts: AiTrainOptions = {
         use_pcen: usePcen,
@@ -111,7 +125,9 @@ export const AiStudioView: React.FC<AiStudioViewProps> = ({
         neg_ratio: negMining === 'off' ? 0 : negRatio,
         time_jitter_pct: timeJitter ? 25 : 0,
       };
-      const res = await sonicBackend.trainAiModel(nextType, selections, channel, epochs, opts);
+      const res = await sonicBackend.trainAiModel(nextType, selections, channel, epochs, opts, (ev) => {
+        setAiProgress(ev);
+      });
       setResult(res);
       setPcaPoints(res.pcaPoints);
       if (typeof res.optimalThreshold === 'number' && Number.isFinite(res.optimalThreshold)) {
@@ -134,7 +150,13 @@ export const AiStudioView: React.FC<AiStudioViewProps> = ({
       onLog?.(`AI training failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setTraining(false);
+      setAiProgress(null);
     }
+  };
+
+  const handleCancelAi = () => {
+    void sonicBackend.cancelActiveOperation();
+    setAiProgress((prev) => (prev ? { ...prev, stage: 'Cancelling AI job…', cancelled: true } : prev));
   };
 
   const runYawnMaskScan = async () => {
@@ -224,6 +246,7 @@ export const AiStudioView: React.FC<AiStudioViewProps> = ({
       onLog?.(`PCA/Similarity failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setTraining(false);
+      setAiProgress(null);
     }
   };
 
@@ -369,6 +392,49 @@ if __name__ == "__main__":
           </button>
         </div>
       </div>
+
+      {/* Live Progress Bar for AI Training & YAWN 2D Mask Scan */}
+      {(training || segBusy) && (
+        <div
+          data-testid="ai-progress-card"
+          className="px-3 py-2 rounded-md bg-[var(--bg-surface)] border border-[var(--accent)]/40 flex flex-wrap items-center gap-3 text-[11px]"
+        >
+          <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)] shrink-0" />
+          <div className="flex-1 min-w-[200px] space-y-1">
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="font-medium text-[var(--text-primary)] truncate">
+                {segBusy
+                  ? 'Running YAWN 2D Whistle Mask Segmentation...'
+                  : aiProgress?.stage || `Training ${modelType}...`}
+              </span>
+              <span className="font-mono-num text-[var(--accent)] font-semibold shrink-0">
+                {segBusy ? 'Active' : `${Math.round(aiProgress?.pct ?? 0)}%`}
+              </span>
+            </div>
+            <div
+              role="progressbar"
+              aria-valuenow={segBusy ? 50 : Math.round(aiProgress?.pct ?? 0)}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-label="AI Studio progress"
+              className="w-full h-1.5 rounded-full bg-[var(--bg-elevated)] overflow-hidden"
+            >
+              <div
+                className="h-full bg-[var(--accent)] transition-all duration-150"
+                style={{ width: `${segBusy ? 60 : Math.max(4, Math.min(100, aiProgress?.pct ?? 4))}%` }}
+              />
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleCancelAi}
+            className="px-2 py-1 rounded-sm border border-[var(--err)]/60 text-[var(--err)] hover:bg-[var(--err)]/10 text-[10.5px] font-semibold flex items-center gap-1 shrink-0"
+          >
+            <Square className="w-3 h-3" />
+            Cancel
+          </button>
+        </div>
+      )}
 
       {/* ONNX Model Loader + PAMGuard DL Framework + BirdNET Geo-Filter */}
       <div className="p-3.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border)] grid grid-cols-1 lg:grid-cols-3 gap-3 text-[11px]">

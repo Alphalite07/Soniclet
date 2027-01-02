@@ -178,6 +178,7 @@ interface GlassBoxPanelProps {
   overlayMode?: OverlayDisplayMode;
   activeProgress: ProgressEventPayload | null;
   dbUnitLabel?: string;
+  lastDetectorConfig?: { method: string; lowHz: number; highHz: number; snrDb: number };
   onChangeParams: (patch: Partial<DspParams>) => void;
   onChangeViewRange: (start: number, end: number) => void;
   onChangeFreqRange: (fMin: number, fMax: number) => void;
@@ -221,6 +222,7 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
   overlayMode = 'auto',
   activeProgress,
   dbUnitLabel = 'dBFS',
+  lastDetectorConfig,
   onChangeParams,
   onChangeViewRange,
   onChangeFreqRange,
@@ -241,6 +243,113 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
   const [sceneId, setSceneId] = useState(SYNTHETIC_SCENES[0].id);
   const [sceneSnrDb, setSceneSnrDb] = useState(12);
   const [sceneBusy, setSceneBusy] = useState(false);
+  const [showProofPicker, setShowProofPicker] = useState(
+    Boolean(syntheticSceneMeta || summary.demoIndex || summary.durationSec <= 30),
+  );
+  const [viewportTelemetry, setViewportTelemetry] = useState<DetectorTelemetryBundle | null>(null);
+
+  useEffect(() => {
+    setShowProofPicker(
+      Boolean(syntheticSceneMeta || summary.demoIndex || summary.durationSec <= 30),
+    );
+  }, [summary.id, summary.demoIndex, summary.durationSec, syntheticSceneMeta]);
+
+  // Count telemetry curve points currently inside [viewStartSec, viewEndSec]
+  const visibleTelemetryPts = useMemo(() => {
+    if (!telemetry || !telemetry.times_sec.length) return 0;
+    let cnt = 0;
+    for (let i = 0; i < telemetry.times_sec.length; i++) {
+      const t = telemetry.times_sec[i];
+      if (t >= viewStartSec && t <= viewEndSec) cnt++;
+    }
+    return cnt;
+  }, [telemetry, viewStartSec, viewEndSec]);
+
+  // Lock-free on-demand Viewport Telemetry for Track 3 & late-timestamp veto markers on long files!
+  useEffect(() => {
+    if (visibleTelemetryPts >= 24 && (!params.shrimpVetoEnabled || (telemetry?.vetoed_candidates.length ?? 0) > 0)) {
+      setViewportTelemetry(null);
+      return;
+    }
+    const method = telemetry?.method || lastDetectorConfig?.method || 'spice';
+    const nyq = Math.max(50, summary.sampleRateHz * 0.5);
+    const lowHz = lastDetectorConfig?.lowHz ?? Math.min(nyq * 0.3, 10000);
+    const highHz = lastDetectorConfig?.highHz ?? Math.min(nyq * 0.98, 47000);
+    const snrDb = lastDetectorConfig?.snrDb ?? 12;
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void sonicBackend
+        .getViewportTelemetry(
+          channel,
+          viewStartSec,
+          viewEndSec,
+          method,
+          lowHz,
+          highHz,
+          snrDb,
+          params.shrimpVetoEnabled,
+        )
+        .then((res) => {
+          if (!cancelled && res) {
+            setViewportTelemetry(res);
+          }
+        })
+        .catch(() => {});
+    }, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    summary.id,
+    summary.sampleRateHz,
+    channel,
+    viewStartSec,
+    viewEndSec,
+    visibleTelemetryPts,
+    telemetry?.method,
+    telemetry?.vetoed_candidates.length,
+    lastDetectorConfig?.method,
+    lastDetectorConfig?.lowHz,
+    lastDetectorConfig?.highHz,
+    lastDetectorConfig?.snrDb,
+    params.shrimpVetoEnabled,
+  ]);
+
+  const activeTelemetry: DetectorTelemetryBundle | null = useMemo(() => {
+    if (!viewportTelemetry) return telemetry;
+    if (!telemetry) return viewportTelemetry;
+    return {
+      ...telemetry,
+      times_sec: viewportTelemetry.times_sec.length > 0 ? viewportTelemetry.times_sec : telemetry.times_sec,
+      decision_curve:
+        viewportTelemetry.decision_curve.length > 0 ? viewportTelemetry.decision_curve : telemetry.decision_curve,
+      noise_floor_curve:
+        viewportTelemetry.noise_floor_curve.length > 0
+          ? viewportTelemetry.noise_floor_curve
+          : telemetry.noise_floor_curve,
+      threshold_curve:
+        viewportTelemetry.threshold_curve.length > 0
+          ? viewportTelemetry.threshold_curve
+          : telemetry.threshold_curve,
+      hysteresis_off_curve:
+        viewportTelemetry.hysteresis_off_curve.length > 0
+          ? viewportTelemetry.hysteresis_off_curve
+          : telemetry.hysteresis_off_curve,
+      vetoed_candidates:
+        viewportTelemetry.vetoed_candidates.length > 0
+          ? viewportTelemetry.vetoed_candidates
+          : telemetry.vetoed_candidates,
+      clipping_report: viewportTelemetry.clipping_report ?? telemetry.clipping_report,
+    };
+  }, [telemetry, viewportTelemetry]);
+
+  const showClippingBadge = Boolean(
+    activeTelemetry?.clipping_report &&
+      (activeTelemetry.clipping_report.clipped_fraction >= 0.0001 ||
+        activeTelemetry.clipping_report.clipped_samples >= 100),
+  );
 
   // GPU Split Curtain state (0 IPC & 0 texImage2D during drag!)
   const [splitMode, setSplitMode] = useState<SplitCurtainMode>('off');
@@ -370,14 +479,14 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
 
   // Live preview events derived from Track 3 draggable threshold offset (0 IPC!)
   const effectiveHits = useMemo(() => {
-    if (Math.abs(thresholdOffset) < 1e-3 || !telemetry || telemetry.times_sec.length < 2) {
+    if (Math.abs(thresholdOffset) < 1e-3 || !activeTelemetry || activeTelemetry.times_sec.length < 2) {
       return hits;
     }
     const out: DetectorHit[] = [];
     const n = Math.min(
-      telemetry.times_sec.length,
-      telemetry.decision_curve.length,
-      telemetry.threshold_curve.length,
+      activeTelemetry.times_sec.length,
+      activeTelemetry.decision_curve.length,
+      activeTelemetry.threshold_curve.length,
     );
     let inSeg = false;
     let segStart = 0;
@@ -385,11 +494,11 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
     const fLo = Math.max(freqMinHz, 20);
     const fHi = Math.max(fLo + 50, freqMaxHz);
     for (let i = 0; i < n; i++) {
-      const val = telemetry.decision_curve[i];
-      const thOn = telemetry.threshold_curve[i] + thresholdOffset;
+      const val = activeTelemetry.decision_curve[i];
+      const thOn = activeTelemetry.threshold_curve[i] + thresholdOffset;
       const thOff =
-        (telemetry.hysteresis_off_curve[i] ?? telemetry.threshold_curve[i]) + thresholdOffset;
-      const t = telemetry.times_sec[i];
+        (activeTelemetry.hysteresis_off_curve[i] ?? activeTelemetry.threshold_curve[i]) + thresholdOffset;
+      const t = activeTelemetry.times_sec[i];
       if (!inSeg && val >= thOn) {
         inSeg = true;
         segStart = t;
@@ -401,8 +510,8 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
           if (segEnd > segStart + 0.002) {
             out.push({
               id: `preview-${out.length}`,
-              detector: `${telemetry.method} (Δ${thresholdOffset >= 0 ? '+' : ''}${thresholdOffset.toFixed(1)})`,
-              label: `${telemetry.method} preview`,
+              detector: `${activeTelemetry.method} (Δ${thresholdOffset >= 0 ? '+' : ''}${thresholdOffset.toFixed(1)})`,
+              label: `${activeTelemetry.method} preview`,
               tStart: segStart,
               tEnd: segEnd,
               fLow: fLo,
@@ -416,7 +525,7 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
       }
     }
     return out;
-  }, [hits, telemetry, thresholdOffset, freqMinHz, freqMaxHz]);
+  }, [hits, activeTelemetry, thresholdOffset, freqMinHz, freqMaxHz]);
 
   const diffMetrics = useMemo(
     () => computeEventDiff(effectiveHits, activeRefEvents),
@@ -425,10 +534,10 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
 
   // Track 3 Y-axis bounds (computed cleanly in memo so left gutter w-11 matches Track 1 & 2 pixel-for-pixel!)
   const track3Bounds = useMemo(() => {
-    const shortUnit = (telemetry?.stat_unit || 'dB').includes('dB')
+    const shortUnit = (activeTelemetry?.stat_unit || 'dB').includes('dB')
       ? 'dB'
-      : (telemetry?.stat_unit || 'Stat').slice(0, 6);
-    if (!telemetry || telemetry.times_sec.length === 0 || telemetry.decision_curve.length === 0) {
+      : (activeTelemetry?.stat_unit || 'Stat').slice(0, 6);
+    if (!activeTelemetry || activeTelemetry.times_sec.length === 0 || activeTelemetry.decision_curve.length === 0) {
       return { yMin: 0, yMax: 20, baseThresh: 6, shortUnit, empty: true };
     }
     const spanT = Math.max(1e-6, viewEndSec - viewStartSec);
@@ -436,13 +545,13 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
     let yMax = -Infinity;
     let baseThreshSum = 0;
     let baseThreshCnt = 0;
-    const n = telemetry.times_sec.length;
+    const n = activeTelemetry.times_sec.length;
     for (let i = 0; i < n; i++) {
-      const t = telemetry.times_sec[i];
+      const t = activeTelemetry.times_sec[i];
       if (t < viewStartSec - spanT * 0.05 || t > viewEndSec + spanT * 0.05) continue;
-      const d = telemetry.decision_curve[i];
-      const nf = telemetry.noise_floor_curve[i];
-      const th = telemetry.threshold_curve[i];
+      const d = activeTelemetry.decision_curve[i];
+      const nf = activeTelemetry.noise_floor_curve[i];
+      const th = activeTelemetry.threshold_curve[i];
       if (Number.isFinite(d)) {
         if (d < yMin) yMin = d;
         if (d > yMax) yMax = d;
@@ -468,7 +577,7 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
     yMax += padY;
     const baseThresh = baseThreshCnt > 0 ? baseThreshSum / baseThreshCnt : (yMin + yMax) * 0.5;
     return { yMin, yMax, baseThresh, shortUnit, empty: false };
-  }, [telemetry, viewStartSec, viewEndSec, thresholdOffset]);
+  }, [activeTelemetry, viewStartSec, viewEndSec, thresholdOffset]);
 
   // Track 4 scatter points & Y-axis bounds (shared between canvas & w-11 left gutter!)
   const track4Data = useMemo(() => {
@@ -545,7 +654,7 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, w, h);
 
-    if (track3Bounds.empty || !telemetry) {
+    if (track3Bounds.empty || !activeTelemetry) {
       ctx.fillStyle = textMuted;
       ctx.font = `${Math.round(11 * dpr)}px "Inter", sans-serif`;
       ctx.textAlign = 'center';
@@ -569,16 +678,16 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
 
     const xOf = (t: number) => ((t - viewStartSec) / spanT) * pw;
     const yOf = (v: number) => padT + (1 - (v - yMin) / ySpan) * ph;
-    const n = telemetry.times_sec.length;
+    const n = activeTelemetry.times_sec.length;
 
     // Highlight regions where decision_curve exceeds shifted threshold
     ctx.fillStyle = 'rgba(34, 197, 94, 0.14)';
     for (let i = 0; i < n - 1; i++) {
-      const t0 = telemetry.times_sec[i];
-      const t1 = telemetry.times_sec[i + 1];
+      const t0 = activeTelemetry.times_sec[i];
+      const t1 = activeTelemetry.times_sec[i + 1];
       if (t1 < viewStartSec || t0 > viewEndSec) continue;
-      const d = telemetry.decision_curve[i];
-      const th = (telemetry.threshold_curve[i] ?? 0) + thresholdOffset;
+      const d = activeTelemetry.decision_curve[i];
+      const th = (activeTelemetry.threshold_curve[i] ?? 0) + thresholdOffset;
       if (Number.isFinite(d) && d >= th) {
         const x0 = Math.max(0, xOf(t0));
         const x1 = Math.min(pw, xOf(t1));
@@ -595,7 +704,7 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
       ctx.beginPath();
       let started = false;
       for (let i = 0; i < Math.min(n, arr.length); i++) {
-        const t = telemetry.times_sec[i];
+        const t = activeTelemetry.times_sec[i];
         if (t < viewStartSec || t > viewEndSec) continue;
         const v = arr[i] + offset;
         if (!Number.isFinite(v)) continue;
@@ -612,12 +721,12 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
       ctx.restore();
     };
 
-    drawSeries(telemetry.noise_floor_curve, textMuted, 1.1, [3, 3]);
-    if (telemetry.hysteresis_off_curve.length > 0) {
-      drawSeries(telemetry.hysteresis_off_curve, colWarn, 1.0, [2, 3], thresholdOffset);
+    drawSeries(activeTelemetry.noise_floor_curve, textMuted, 1.1, [3, 3]);
+    if (activeTelemetry.hysteresis_off_curve.length > 0) {
+      drawSeries(activeTelemetry.hysteresis_off_curve, colWarn, 1.0, [2, 3], thresholdOffset);
     }
-    drawSeries(telemetry.decision_curve, colAccent, 1.5);
-    drawSeries(telemetry.threshold_curve, colErr, 1.6, [5, 3], thresholdOffset);
+    drawSeries(activeTelemetry.decision_curve, colAccent, 1.5);
+    drawSeries(activeTelemetry.threshold_curve, colErr, 1.6, [5, 3], thresholdOffset);
 
     if (playheadSec >= viewStartSec && playheadSec <= viewEndSec) {
       const px = xOf(playheadSec);
@@ -628,7 +737,7 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
       ctx.lineTo(px, padT + ph);
       ctx.stroke();
     }
-  }, [telemetry, track3Bounds, viewStartSec, viewEndSec, playheadSec, thresholdOffset]);
+  }, [activeTelemetry, track3Bounds, viewStartSec, viewEndSec, playheadSec, thresholdOffset]);
 
   // Dragging threshold offset on Track 3 (pure local state, 0 Rust IPCs!)
   useEffect(() => {
@@ -753,43 +862,63 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
       {/* Compact Glass-Box Proof, Split Curtain & Live Visual Diff Bar */}
       <div className="shrink-0 px-2.5 py-1.5 border-b border-[var(--border)] bg-[var(--bg-surface)] flex flex-wrap items-center justify-between gap-2 text-[11px]">
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="flex items-center gap-1 font-semibold text-[var(--accent)]">
-            <FlaskConical className="w-3.5 h-3.5" />
-            Proof Scene
-          </span>
-          <select
-            aria-label="Synthetic Proof Scene"
-            value={sceneId}
-            onChange={(e) => setSceneId(e.target.value)}
-            className="bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1.5 py-0.5 text-[11px] text-[var(--text-primary)] max-w-[210px]"
-          >
-            {SYNTHETIC_SCENES.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.label}
-              </option>
-            ))}
-          </select>
-          <select
-            aria-label="Scene SNR dB"
-            value={sceneSnrDb}
-            onChange={(e) => setSceneSnrDb(Number(e.target.value))}
-            className="bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1.5 py-0.5 font-mono-num text-[11px] text-[var(--text-primary)]"
-          >
-            {[0, 6, 12, 20].map((v) => (
-              <option key={v} value={v}>
-                +{v} dB
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            disabled={sceneBusy}
-            onClick={() => void handleLoadSceneClick()}
-            className="px-2 py-0.5 rounded-sm bg-[var(--accent)] text-[var(--accent-text)] font-semibold hover:opacity-90 disabled:opacity-50 flex items-center gap-1"
-          >
-            {sceneBusy && <Loader2 className="w-3 h-3 animate-spin" />}
-            Load Scene
-          </button>
+          {showProofPicker ? (
+            <>
+              <button
+                type="button"
+                onClick={() => setShowProofPicker(false)}
+                className="flex items-center gap-1 font-semibold text-[var(--accent)] hover:underline"
+                title="Collapse Proof Scene picker"
+              >
+                <FlaskConical className="w-3.5 h-3.5" />
+                Proof Scene ▾
+              </button>
+              <select
+                aria-label="Synthetic Proof Scene"
+                value={sceneId}
+                onChange={(e) => setSceneId(e.target.value)}
+                className="bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1.5 py-0.5 text-[11px] text-[var(--text-primary)] max-w-[210px]"
+              >
+                {SYNTHETIC_SCENES.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.label}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Scene SNR dB"
+                value={sceneSnrDb}
+                onChange={(e) => setSceneSnrDb(Number(e.target.value))}
+                className="bg-[var(--bg-elevated)] border border-[var(--border)] rounded-sm px-1.5 py-0.5 font-mono-num text-[11px] text-[var(--text-primary)]"
+              >
+                {[0, 6, 12, 20].map((v) => (
+                  <option key={v} value={v}>
+                    +{v} dB
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={sceneBusy}
+                onClick={() => void handleLoadSceneClick()}
+                className="px-2 py-0.5 rounded-sm bg-[var(--accent)] text-[var(--accent-text)] font-semibold hover:opacity-90 disabled:opacity-50 flex items-center gap-1"
+              >
+                {sceneBusy && <Loader2 className="w-3 h-3 animate-spin" />}
+                Load Scene
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              data-testid="glassbox-proof-toggle"
+              onClick={() => setShowProofPicker(true)}
+              className="px-2 py-0.5 rounded-sm bg-[var(--bg-elevated)] border border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--accent)] hover:border-[var(--accent)]/50 flex items-center gap-1 text-[10.5px]"
+              title="Open Synthetic Proof Scene library"
+            >
+              <FlaskConical className="w-3 h-3 text-[var(--accent)]" />
+              Proof Scenes ▸
+            </button>
+          )}
 
           {/* GPU Split Curtain Switcher */}
           <div className="flex items-center gap-1 border-l border-[var(--border)] pl-2 ml-0.5">
@@ -899,7 +1028,7 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
       </div>
 
       {/* Synthetic Scene Physics Note Banner (if active) */}
-      {(syntheticSceneMeta || (telemetry?.nyquist_warnings && telemetry.nyquist_warnings.length > 0) || (telemetry?.clipping_report && telemetry.clipping_report.clipped_samples > 0)) && (
+      {(syntheticSceneMeta || (activeTelemetry?.nyquist_warnings && activeTelemetry.nyquist_warnings.length > 0) || showClippingBadge) && (
         <div className="shrink-0 px-3 py-1 border-b border-[var(--border)] bg-[var(--bg-elevated)]/70 flex flex-wrap items-center justify-between gap-2 text-[10.5px]">
           {syntheticSceneMeta && (
             <span className="text-[var(--text-secondary)]">
@@ -908,13 +1037,13 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
             </span>
           )}
           <div className="flex items-center gap-2 font-mono-num">
-            {telemetry?.clipping_report && telemetry.clipping_report.clipped_samples > 0 && (
+            {showClippingBadge && activeTelemetry?.clipping_report && (
               <span className="px-1.5 py-0.2 rounded-xs bg-[var(--err)]/15 text-[var(--err)] border border-[var(--err)]/40">
-                CLIPPING: {telemetry.clipping_report.clipped_samples} smps (
-                {(telemetry.clipping_report.clipped_fraction * 100).toFixed(2)}%)
+                CLIPPING: {activeTelemetry.clipping_report.clipped_samples} smps (
+                {(activeTelemetry.clipping_report.clipped_fraction * 100).toFixed(2)}%)
               </span>
             )}
-            {telemetry?.nyquist_warnings?.map((w, idx) => (
+            {activeTelemetry?.nyquist_warnings?.map((w, idx) => (
               <span
                 key={idx}
                 className="px-1.5 py-0.2 rounded-xs bg-[var(--warn-soft)] text-[var(--warn)]"
@@ -946,8 +1075,8 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
           selections={selections}
           selectedRowId={selectedRowId}
           hits={effectiveHits}
-          contours={telemetry?.accepted_contours}
-          vetoedCandidates={telemetry?.vetoed_candidates}
+          contours={activeTelemetry?.accepted_contours}
+          vetoedCandidates={activeTelemetry?.vetoed_candidates}
           groundTruth={activeRefEvents}
           diffStatusByHitId={diffMetrics?.statusByHitId}
           matchedGtIndices={diffMetrics?.matchedGtIndices}
@@ -993,20 +1122,20 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
       <div className="h-[104px] shrink-0 border-b border-[var(--border)] bg-[var(--bg-surface)] flex flex-col">
         <div className="h-5 shrink-0 px-2.5 border-b border-[var(--border)] flex items-center justify-between text-[10px] font-mono-num">
           <span className="text-[var(--text-primary)] font-semibold">
-            Track 3 · Why It Fired ({telemetry?.method ?? 'Idle'}) · Drag vertically to test threshold Δ
+            Track 3 · Why It Fired ({activeTelemetry?.method ?? 'Idle'}) · Drag vertically to test threshold Δ
           </span>
           <div className="flex items-center gap-2">
-            {telemetry && (
+            {activeTelemetry && (
               <span className="text-[var(--text-muted)]">
-                Vetoed: {telemetry.vetoed_candidates.length} · Contours:{' '}
-                {telemetry.accepted_contours.length}
+                Vetoed: {activeTelemetry.vetoed_candidates.length} · Contours:{' '}
+                {activeTelemetry.accepted_contours.length}
               </span>
             )}
             {Math.abs(thresholdOffset) >= 0.05 && (
               <>
                 <span className="text-[var(--warn)]">
                   ΔThresh {thresholdOffset >= 0 ? '+' : ''}
-                  {thresholdOffset.toFixed(1)} {telemetry?.stat_unit ?? 'dB'} ({effectiveHits.length} preview)
+                  {thresholdOffset.toFixed(1)} {activeTelemetry?.stat_unit ?? 'dB'} ({effectiveHits.length} preview)
                 </span>
                 <button
                   type="button"
@@ -1041,17 +1170,16 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
             data-testid="glassbox-decision-track"
             className="flex-1 min-w-0 relative cursor-ns-resize"
             onMouseDown={(e) => {
-              if (!telemetry || telemetry.times_sec.length === 0) return;
+              if (!activeTelemetry || activeTelemetry.times_sec.length === 0) return;
               e.preventDefault();
               setDraggingThresh(true);
             }}
             onMouseMove={(e) => {
-              if (!telemetry || telemetry.times_sec.length === 0) return;
+              if (!activeTelemetry || activeTelemetry.times_sec.length === 0) return;
               const rect = e.currentTarget.getBoundingClientRect();
               const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
               const tCur = viewStartSec + frac * (viewEndSec - viewStartSec);
-              // Binary search nearest time sample in telemetry.times_sec
-              const arr = telemetry.times_sec;
+              const arr = activeTelemetry.times_sec;
               let lo = 0;
               let hi = arr.length - 1;
               while (lo < hi) {
@@ -1062,9 +1190,9 @@ export const GlassBoxPanel: React.FC<GlassBoxPanelProps> = ({
               const idx = Math.max(0, Math.min(arr.length - 1, lo));
               setTrack3Hover({
                 t: arr[idx],
-                stat: telemetry.decision_curve[idx] ?? 0,
-                thresh: (telemetry.threshold_curve[idx] ?? 0) + thresholdOffset,
-                floor: telemetry.noise_floor_curve[idx] ?? 0,
+                stat: activeTelemetry.decision_curve[idx] ?? 0,
+                thresh: (activeTelemetry.threshold_curve[idx] ?? 0) + thresholdOffset,
+                floor: activeTelemetry.noise_floor_curve[idx] ?? 0,
               });
             }}
             onMouseLeave={() => setTrack3Hover(null)}

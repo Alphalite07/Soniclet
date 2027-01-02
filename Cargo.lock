@@ -4050,6 +4050,7 @@ name = "soniclet-desktop"
 version = "1.0.0"
 dependencies = [
  "chrono",
+ "rayon",
  "serde",
  "serde_json",
  "soniclet-ai",
@@ -4123,6 +4124,7 @@ dependencies = [
  "chrono",
  "getrandom 0.2.17",
  "js-sys",
+ "rayon",
  "serde",
  "serde_json",
  "soniclet-ai",

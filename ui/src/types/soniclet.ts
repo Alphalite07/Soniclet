@@ -212,7 +212,7 @@ export interface Localization2DInfo {
 export type DetectorScope = 'view' | 'range' | 'full';
 
 export interface ProgressEventPayload {
-  op: 'detector' | 'detect' | 'ltsa' | 'flowchart' | 'soundscape' | 'batch';
+  op: 'detector' | 'detect' | 'ltsa' | 'flowchart' | 'soundscape' | 'batch' | 'ai';
   detector: string;
   pct: number;
   processed_sec: number;
@@ -223,11 +223,15 @@ export interface ProgressEventPayload {
   stage: string;
   done?: boolean;
   cancelled?: boolean;
+  current_chunk?: number;
+  total_chunks?: number;
+  elapsed_ms?: number;
 }
 
 export interface DetectorRunOutput {
   hits: DetectorHit[];
   clicks: ClickQaItem[];
+  totalClassifiedClicksFound?: number;
   clickFreqsKhz: number[];
   vetoedShrimpCount: number;
   spermIpi: SpermIpiInfo | null;
