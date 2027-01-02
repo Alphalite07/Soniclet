@@ -45,15 +45,19 @@ def git_ls_files() -> set[str]:
 
 
 def check_engine_parity() -> tuple[bool, str]:
-    desktop = REPO_ROOT / "crates" / "soniclet-desktop" / "src" / "engine.rs"
-    wasm = REPO_ROOT / "crates" / "soniclet-wasm" / "src" / "engine.rs"
-    if not desktop.exists() or not wasm.exists():
-        return False, "Missing Desktop or WASM engine.rs"
-    h_d = sha256_lf(desktop)
-    h_w = sha256_lf(wasm)
-    if h_d != h_w:
-        return False, f"engine.rs mismatch: desktop={h_d[:12]} vs wasm={h_w[:12]}"
-    return True, f"LF-normalized SHA-256 identical ({h_d[:12]})"
+    shared = REPO_ROOT / "crates" / "soniclet-engine" / "src" / "lib.rs"
+    desktop_dup = REPO_ROOT / "crates" / "soniclet-desktop" / "src" / "engine.rs"
+    wasm_dup = REPO_ROOT / "crates" / "soniclet-wasm" / "src" / "engine.rs"
+    desktop_toml = (REPO_ROOT / "crates" / "soniclet-desktop" / "Cargo.toml").read_text(encoding="utf-8")
+    wasm_toml = (REPO_ROOT / "crates" / "soniclet-wasm" / "Cargo.toml").read_text(encoding="utf-8")
+    if not shared.exists():
+        return False, "Missing shared crates/soniclet-engine/src/lib.rs"
+    if desktop_dup.exists() or wasm_dup.exists():
+        return False, "Duplicate engine.rs found in soniclet-desktop or soniclet-wasm"
+    if "soniclet-engine" not in desktop_toml or "soniclet-engine" not in wasm_toml:
+        return False, "Both soniclet-desktop and soniclet-wasm must depend on soniclet-engine"
+    h_s = sha256_lf(shared)
+    return True, f"Single-source-of-truth shared soniclet-engine crate (SHA-256 {h_s[:12]})"
 
 
 def check_custom_protocol() -> tuple[bool, str]:

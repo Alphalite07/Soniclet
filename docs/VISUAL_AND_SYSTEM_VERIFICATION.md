@@ -3,7 +3,7 @@
 - **Software:** Soniclet `v1.0.0` (2027)
 - **Author:** Anbu Saravanan · ORCID [`0009-0009-1770-7700`](https://orcid.org/0009-0009-1770-7700)
 - **Archival DOI:** [`10.5281/zenodo.25562296`](https://doi.org/10.5281/zenodo.25562296)
-- **Verification Harness:** `scripts/verify_visual_truth.py --strict`, `scripts/verify_glassbox_m5.py`, `cargo test --workspace` (**221/221** passing)
+- **Verification Harness:** `scripts/verify_visual_truth.py --strict`, `scripts/verify_glassbox_m5.py`, `cargo test --workspace` (**198/198** passing)
 - **Data Policy:** All pixel-registration benchmarks, screenshots, and parity tests in this report use strictly deterministic pure-Rust synthetic proof scenes and public bundled demo recordings.
 
 ---
@@ -40,7 +40,7 @@ An automated headless Chromium visual audit (`scripts/verify_visual_truth.py`) c
 ## 3. Milestone 3 — Cross-Surface Parity, Export Round-Trip, Calibration & Live Self-Test Proofs
 
 ### 3.1 Four-Way Execution Surface Parity (`Desktop ↔ WASM ↔ CLI ↔ Flowchart DAG`)
-- **Desktop ↔ WebAssembly Engine Sync:** `crates/soniclet-desktop/src/engine.rs` and `crates/soniclet-wasm/src/engine.rs` are verified **byte-identical** (`SHA-256` equality enforced before every build and release), and both execute identical `19/19` Desktop and `18/18` WASM engine unit tests.
+- **Desktop ↔ WebAssembly Engine Sync:** Both `soniclet-desktop` and `soniclet-wasm` compile against the single-source-of-truth shared **`crates/soniclet-engine`** workspace crate (`24/24` engine unit tests, zero duplicated `engine.rs` files, enforced by `scripts/verify_repo_gates.py` Gate 1).
 - **Engine ↔ Flowchart DAG Parity (`milestone3_engine_flowchart_tf_calibration_and_ultrasonic_playback`):** Running `whistle` (`2500–14000 Hz`, `SNR = 6 dB`, `NFFT = 1024`, `overlap = 50%`) on the Crossing Whistles synthetic scene via `SonicletEngine::run_detector` vs `SonicletEngine::run_flowchart` (`AudioInput -> Spectrogram -> WhistleMoan -> SelectionSink`) yields **1-to-1 identical detection counts (`2 == 2`)** and matching timestamps/frequencies.
 - **CLI Binary ↔ Core Engine Parity (`milestone3_four_way_surface_parity_cli_matches_core_engine`):** Spawning the compiled `soniclet-cli detect --mode bled --low-hz 20 --high-hz 900 --snr-db 6 --json -` binary on a quantized 16-bit WAV of `baleen_sweep_and_long_call` matches `soniclet_detect::run_bled` 1-to-1 (`2 == 2` events, timestamps within `<= 0.15 s`).
 
@@ -69,10 +69,10 @@ An automated headless Chromium visual audit (`scripts/verify_visual_truth.py`) c
 
 | Verification Gate | Result |
 |---|---|
-| `cargo test --workspace` (all 11 crates + CLI parity/roundtrip + Desktop/WASM engine) | **221/221 PASSED** (`0` failed) |
+| `cargo test --workspace` (all 12 crates + CLI parity/roundtrip + shared `soniclet-engine`) | **198/198 PASSED** (`0` failed) |
 | `cargo clippy --workspace --all-targets -- -D warnings` | **0 warnings** |
 | `cargo clippy -p soniclet-wasm --target wasm32-unknown-unknown -- -D warnings` | **0 warnings** |
-| Desktop ↔ WASM `engine.rs` SHA-256 identity check | **Byte-identical** |
+| Desktop ↔ WASM shared `soniclet-engine` single-source-of-truth check | **Verified (0 duplicates)** |
 | `wasm-pack build crates/soniclet-wasm --target web --release` | **PASS** |
 | `ui`: `npx tsc --noEmit && npm run build` | **0 errors** |
 | `python scripts/verify_visual_truth.py --strict` (28 screenshots, 4 themes, HiDPI `dpr=2`) | **ALL STRICT GATES PASSED** (`0` console/page errors) |

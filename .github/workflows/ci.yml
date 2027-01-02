@@ -51,7 +51,7 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
 
-      - name: Run full workspace test suite (all 11 crates)
+      - name: Run full workspace test suite (all 12 crates)
         run: cargo test --workspace --verbose
 
       - name: Run workspace Clippy lints (zero warnings)
@@ -91,3 +91,66 @@ jobs:
       - name: Verify Cross-Layer Repo Gates
         if: runner.os == 'Linux'
         run: python scripts/verify_repo_gates.py
+
+  browser-e2e:
+    name: Browser, Visual Truth & Peer-Review E2E (ubuntu-latest)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install Rust toolchain (wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install wasm-pack
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+
+      - name: Build soniclet-wasm & soniclet-cli (release)
+        run: |
+          wasm-pack build crates/soniclet-wasm --release --target web --out-dir ../../ui/public/wasm
+          cargo build --release -p soniclet-cli
+
+      - name: Build UI bundle (ui/dist)
+        working-directory: ui
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm run build
+
+      - name: Setup Python 3.12 & Playwright Chromium
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Playwright & NumPy
+        run: |
+          python -m pip install --upgrade pip
+          pip install --quiet numpy scipy playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Run Independent Scientific Peer-Review Benchmarks (10/10)
+        run: python scripts/verify_peer_review_published_benchmarks.py
+
+      - name: Run Curious-Kid Chaos & Scientific Truth-Falsification Suite (10/10)
+        run: python scripts/verify_curious_kid_chaos_and_truth.py
+
+      - name: Run Glass-Box 120 FPS WebGL2 & Sanity Guard Suite (7/7)
+        run: python scripts/verify_glassbox_m5.py
+
+      - name: Run Strict Visual Truth Pixel-to-Physics Registration Suite (28/28)
+        run: python scripts/verify_visual_truth.py --out-dir /tmp/soniclet_visual_truth --strict
+
+      - name: Run 180 s / 96 kHz Long-File & Submode Regression Suite (11/11)
+        run: python scripts/verify_longfile_and_submodes.py

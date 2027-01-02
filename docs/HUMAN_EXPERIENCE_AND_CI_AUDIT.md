@@ -8,7 +8,7 @@
 
 ## 1. Executive Summary
 
-Passing unit tests and sub-pixel coordinate checks is necessary but not sufficient for a world-class scientific instrument. A disciplined **Human-Eyes Product & Field Bioacoustics Audit** uncovered **14 real-world usability, visual clarity, and coastal-reef physics flaws** that degraded real researcher workflows, alongside cross-platform GitHub Actions CI hazards. Every single item was diagnosed from first principles, fixed across Rust (`soniclet-detect`, `soniclet-desktop`, `soniclet-wasm`, `soniclet-cli`) and React/WebGL2 (`ui/src/`), locked with automated Playwright visual & Rust regression tests (**`221/221`** passing Rust workspace tests, **`0`** warnings), and verified green on live cross-platform GitHub Actions CI.
+Passing unit tests and sub-pixel coordinate checks is necessary but not sufficient for a world-class scientific instrument. A disciplined **Human-Eyes Product & Field Bioacoustics Audit** uncovered **14 real-world usability, visual clarity, and coastal-reef physics flaws** that degraded real researcher workflows, alongside cross-platform GitHub Actions CI hazards. Every single item was diagnosed from first principles, fixed across Rust (`soniclet-detect`, `soniclet-desktop`, `soniclet-wasm`, `soniclet-cli`) and React/WebGL2 (`ui/src/`), locked with automated Playwright visual & Rust regression tests (**`198/198`** passing Rust workspace tests, **`0`** warnings), and verified green on live cross-platform GitHub Actions CI.
 
 ---
 
@@ -59,6 +59,6 @@ Evaluating `tilt_db >= -11.0 && lf_peak_snr_db >= 4.0` monotonically post-SPICE 
 
 - **GitHub Actions CI (`ubuntu-latest`, `macos-latest`, `windows-latest`, GitHub Pages):**
   - Repaired `wasm-pack` cross-platform installation, macOS MHT timer jitter, Windows LRU hit flake, case-sensitive Linux Markdown/workflow paths, and `clippy::large_enum_variant`.
-  - Wired permanent automated cross-layer gates via [`scripts/verify_repo_gates.py`](../scripts/verify_repo_gates.py) (Desktop↔WASM LF-normalized `engine.rs` SHA-256 parity, `default = ["custom-protocol"]`, `71/71` Tauri IPC ↔ `58` UI `invoke()` 1-to-1 verification, case-exact links vs `git ls-files`, `0` privacy/local-path leaks, synchronized identity & **`221/221`** workspace test count).
+  - Wired permanent automated cross-layer gates via [`scripts/verify_repo_gates.py`](../scripts/verify_repo_gates.py) (Desktop↔WASM LF-normalized `engine.rs` SHA-256 parity, `default = ["custom-protocol"]`, `71/71` Tauri IPC ↔ `58` UI `invoke()` 1-to-1 verification, case-exact links vs `git ls-files`, `0` privacy/local-path leaks, synchronized identity & **`198/198`** workspace test count).
 - **Standalone Windows Bundle (`Soniclet-v1.0.0-windows-x86_64.zip`):**
   - Verified from an isolated temp directory outside the git repo: `soniclet-cli.exe` (`--version`, `verify --json -`, `presets`, `detect` across modes), bundled PDFs in `docs/`, and clean exit with zero external runtime dependencies.

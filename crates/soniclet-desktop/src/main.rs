@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio_thread;
-mod engine;
+use soniclet_engine as engine;
 
 use audio_thread::{AudioWorker, StreamPlayRequest};
 use engine::SonicletEngine;

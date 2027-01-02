@@ -10,6 +10,7 @@ members = [
     "crates/soniclet-cli",
     "crates/soniclet-audio",
     "crates/soniclet-ai",
+    "crates/soniclet-engine",
     "crates/soniclet-desktop",
     "crates/soniclet-wasm",
 ]
@@ -30,6 +31,7 @@ soniclet-detect = { path = "crates/soniclet-detect" }
 soniclet-store  = { path = "crates/soniclet-store" }
 soniclet-audio  = { path = "crates/soniclet-audio" }
 soniclet-ai     = { path = "crates/soniclet-ai" }
+soniclet-engine = { path = "crates/soniclet-engine" }
 
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }

@@ -236,16 +236,34 @@ pub fn compute_pcen_spectrogram(
         }
     }
 
-    let pcen_raw = compute_pcen_matrix(&mag_col_major, ntime, nfreq, sr, hop, cfg);
-
-    // Map PCEN [p05..p99.5] (excluding initial IIR warmup columns so startup transients cannot
-    // crush steady-state biological foreground calls) cleanly into [-100.0..0.0] for WebGL2.
-    let skip_cols = if ntime > 6 {
-        (ntime / 20).clamp(1, 4).min(ntime.saturating_sub(1))
+    // Reflection-pad a short warmup prefix before running `compute_pcen_matrix` so the
+    // first-order IIR background smoother reaches steady state before column 0 — eliminating
+    // the bright cold-start vertical stripe at t = 0 while leaving `compute_pcen_matrix`
+    // 100% bit-exact with `librosa.pcen`.
+    let pad_cols = if ntime > 2 {
+        let frames_per_sec = sr / (hop as f64);
+        ((2.5 * cfg.time_constant_sec * frames_per_sec).ceil() as usize)
+            .clamp(8, 256)
+            .min(ntime - 1)
     } else {
         0
     };
-    let mut sorted_vals: Vec<f64> = pcen_raw[(skip_cols * nfreq)..]
+    let pcen_raw = if pad_cols > 0 {
+        let mut padded = Vec::with_capacity((pad_cols + ntime) * nfreq);
+        for p in 0..pad_cols {
+            let src_col = pad_cols - p;
+            let base = src_col * nfreq;
+            padded.extend_from_slice(&mag_col_major[base..base + nfreq]);
+        }
+        padded.extend_from_slice(&mag_col_major);
+        let full = compute_pcen_matrix(&padded, pad_cols + ntime, nfreq, sr, hop, cfg);
+        full[(pad_cols * nfreq)..].to_vec()
+    } else {
+        compute_pcen_matrix(&mag_col_major, ntime, nfreq, sr, hop, cfg)
+    };
+
+    // Map PCEN [p05..p99.5] cleanly into [-100.0..0.0] for WebGL2.
+    let mut sorted_vals: Vec<f64> = pcen_raw
         .iter()
         .copied()
         .filter(|v| v.is_finite() && *v >= 0.0)
@@ -376,6 +394,36 @@ mod tests {
             "PCEN must emphasize transient 4 kHz call ({:.4}) over equal-amplitude stationary 1 kHz hum ({:.4})",
             call_val,
             hum_val
+        );
+    }
+
+    #[test]
+    fn pcen_spectrogram_has_no_cold_start_left_edge_band() {
+        let sr = 48_000.0;
+        let n = (sr * 3.0) as usize;
+        let mut sig = vec![0.0_f64; n];
+        let mut seed: u64 = 0x1234_5678_9ABC_DEF0;
+        for slot in &mut sig {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((seed >> 33) as f64 / (u32::MAX as f64)) * 2.0 - 1.0;
+            *slot = 0.02 * u;
+        }
+        let res = compute_pcen_spectrogram(&sig, sr, 1024, 75.0, &PcenConfig::default()).unwrap();
+        assert!(res.ntime > 40);
+        let left_slice = &res.pcen_display_db_f32[0..(8 * res.nfreq)];
+        let mid_start = (res.ntime / 2) * res.nfreq;
+        let mid_slice = &res.pcen_display_db_f32[mid_start..(mid_start + 8 * res.nfreq)];
+        let left_mean: f64 =
+            left_slice.iter().map(|&v| v as f64).sum::<f64>() / (left_slice.len() as f64);
+        let mid_mean: f64 =
+            mid_slice.iter().map(|&v| v as f64).sum::<f64>() / (mid_slice.len() as f64);
+        assert!(
+            (left_mean - mid_mean).abs() < 8.0,
+            "Reflection-warmed PCEN left edge ({:.2} dB) must match interior steady state ({:.2} dB)",
+            left_mean,
+            mid_mean
         );
     }
 }

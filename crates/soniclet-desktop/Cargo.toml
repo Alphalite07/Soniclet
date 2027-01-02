@@ -23,6 +23,7 @@ soniclet-detect.workspace = true
 soniclet-store.workspace = true
 soniclet-audio.workspace = true
 soniclet-ai.workspace = true
+soniclet-engine.workspace = true
 
 tauri.workspace = true
 tauri-plugin-dialog.workspace = true

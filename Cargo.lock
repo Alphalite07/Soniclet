@@ -4059,6 +4059,7 @@ dependencies = [
  "soniclet-core",
  "soniclet-detect",
  "soniclet-dsp",
+ "soniclet-engine",
  "soniclet-io",
  "soniclet-store",
  "tauri",
@@ -4087,6 +4088,25 @@ dependencies = [
  "realfft",
  "serde",
  "soniclet-core",
+]
+
+[[package]]
+name = "soniclet-engine"
+version = "1.0.0"
+dependencies = [
+ "chrono",
+ "rayon",
+ "serde",
+ "serde_json",
+ "soniclet-ai",
+ "soniclet-audio",
+ "soniclet-cache",
+ "soniclet-core",
+ "soniclet-detect",
+ "soniclet-dsp",
+ "soniclet-io",
+ "soniclet-store",
+ "web-time",
 ]
 
 [[package]]
@@ -4133,6 +4153,7 @@ dependencies = [
  "soniclet-core",
  "soniclet-detect",
  "soniclet-dsp",
+ "soniclet-engine",
  "soniclet-io",
  "soniclet-store",
  "wasm-bindgen",

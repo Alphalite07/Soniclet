@@ -1,4 +1,4 @@
-pub mod engine;
+pub use soniclet_engine as engine;
 
 use engine::SonicletEngine;
 use js_sys::Uint8Array;

@@ -17,6 +17,7 @@ soniclet-detect.workspace = true
 soniclet-store.workspace = true
 soniclet-audio.workspace = true
 soniclet-ai.workspace = true
+soniclet-engine.workspace = true
 
 serde.workspace = true
 serde_json.workspace = true

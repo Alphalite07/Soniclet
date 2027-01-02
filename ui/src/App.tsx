@@ -29,15 +29,11 @@ import {
 } from 'lucide-react';
 import { parseUrlLaunchConfig, sonicBackend } from './backend/SonicBackend';
 import { type CommandItem, CommandPalette } from './components/CommandPalette';
-import {
-  DetectionMicroscopeModal,
-  type MicroscopeTarget,
-} from './components/DetectionMicroscopeModal';
+import type { MicroscopeTarget } from './components/DetectionMicroscopeModal';
 import { DiagnosticsDrawer } from './components/DiagnosticsDrawer';
 import { PanelErrorBoundary } from './components/ErrorBoundary';
 import { InspectorDrawer } from './components/InspectorDrawer';
 import { SelectionDrawer } from './components/SelectionDrawer';
-import { SettingsModal } from './components/SettingsModal';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { DEMO_CLIPS, REGIONAL_PRESET_PACKS } from './data/presets';
 import type {
@@ -71,16 +67,41 @@ import type {
   WorkspaceTool,
 } from './types/soniclet';
 import { computeAutoDbRange } from './webgl/SpectrogramWebGL';
-import { AiStudioView } from './views/AiStudioView';
-import { BatchQueueView } from './views/BatchQueueView';
-import { ClickQaView } from './views/ClickQaView';
-import { FlowchartView } from './views/FlowchartView';
-import { LiveCaptureView } from './views/LiveCaptureView';
-import { ProofHubView } from './views/ProofHubView';
-import { SoundscapeView } from './views/SoundscapeView';
-import { TutorialView } from './views/TutorialView';
 import { WelcomeView } from './views/WelcomeView';
 import { WorkspaceView } from './views/WorkspaceView';
+
+const AiStudioView = React.lazy(() =>
+  import('./views/AiStudioView').then((m) => ({ default: m.AiStudioView })),
+);
+const BatchQueueView = React.lazy(() =>
+  import('./views/BatchQueueView').then((m) => ({ default: m.BatchQueueView })),
+);
+const ClickQaView = React.lazy(() =>
+  import('./views/ClickQaView').then((m) => ({ default: m.ClickQaView })),
+);
+const FlowchartView = React.lazy(() =>
+  import('./views/FlowchartView').then((m) => ({ default: m.FlowchartView })),
+);
+const LiveCaptureView = React.lazy(() =>
+  import('./views/LiveCaptureView').then((m) => ({ default: m.LiveCaptureView })),
+);
+const ProofHubView = React.lazy(() =>
+  import('./views/ProofHubView').then((m) => ({ default: m.ProofHubView })),
+);
+const SoundscapeView = React.lazy(() =>
+  import('./views/SoundscapeView').then((m) => ({ default: m.SoundscapeView })),
+);
+const TutorialView = React.lazy(() =>
+  import('./views/TutorialView').then((m) => ({ default: m.TutorialView })),
+);
+const SettingsModal = React.lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal })),
+);
+const DetectionMicroscopeModal = React.lazy(() =>
+  import('./components/DetectionMicroscopeModal').then((m) => ({
+    default: m.DetectionMicroscopeModal,
+  })),
+);
 
 const DEFAULT_DSP: DspParams = {
   nfft: 1024,
@@ -3334,6 +3355,13 @@ export const App: React.FC = () => {
               panelName={view.toUpperCase()}
               onErrorLog={(panel, msg) => logDiag(msg, 'error', `ErrorBoundary:${panel}`)}
             >
+            <React.Suspense
+              fallback={
+                <div className="w-full h-full flex items-center justify-center text-[11px] text-[var(--text-muted)]">
+                  Loading view…
+                </div>
+              }
+            >
             {view === 'welcome' && (
               <WelcomeView
                 onOpenFile={(f) => void handleOpenLocalFile(f)}
@@ -3620,6 +3648,7 @@ export const App: React.FC = () => {
             {view === 'tutorial' && (
               <TutorialView initialPdf={tutorialPdf} initialMode={tutorialMode} />
             )}
+            </React.Suspense>
             </PanelErrorBoundary>
           </main>
 
@@ -3740,25 +3769,29 @@ export const App: React.FC = () => {
         onClose={() => setPaletteOpen(false)}
       />
 
-      <SettingsModal
-        open={settingsOpen}
-        settings={{ ...userSettings, theme, ramLimitMb }}
-        telemetry={telemetry}
-        onSaveSettings={handleSaveSettings}
-        onChangeThemeLive={setTheme}
-        onChangeRamLimitMb={handleChangeRamLimitMb}
-        onClearCaches={handleClearCaches}
-        onClearSavedSession={handleClearSavedSession}
-        onClearCrashAndConsoleLogs={handleClearCrashAndConsoleLogs}
-        onResetSettingsDefaults={handleResetDefaults}
-        onFactoryReset={handleFactoryReset}
-        onNotify={showToast}
-        onClose={() => setSettingsOpen(false)}
-      />
+      <React.Suspense fallback={null}>
+        {settingsOpen && (
+          <SettingsModal
+            open={settingsOpen}
+            settings={{ ...userSettings, theme, ramLimitMb }}
+            telemetry={telemetry}
+            onSaveSettings={handleSaveSettings}
+            onChangeThemeLive={setTheme}
+            onChangeRamLimitMb={handleChangeRamLimitMb}
+            onClearCaches={handleClearCaches}
+            onClearSavedSession={handleClearSavedSession}
+            onClearCrashAndConsoleLogs={handleClearCrashAndConsoleLogs}
+            onResetSettingsDefaults={handleResetDefaults}
+            onFactoryReset={handleFactoryReset}
+            onNotify={showToast}
+            onClose={() => setSettingsOpen(false)}
+          />
+        )}
+      </React.Suspense>
 
       <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
 
-      {(() => {
+      {microscopeTarget && (() => {
         const microscopeItems: MicroscopeTarget[] =
           selections.length > 0
             ? selections.map((s) => ({
@@ -3780,40 +3813,40 @@ export const App: React.FC = () => {
                 detector: h.detector,
                 snrDb: h.snrDb,
               }));
-        const microscopeIdx = microscopeTarget
-          ? microscopeItems.findIndex((it) =>
-              microscopeTarget.selectionId
-                ? it.selectionId === microscopeTarget.selectionId
-                : Math.abs(it.tStart - microscopeTarget.tStart) < 1e-3 &&
-                  Math.abs(it.tEnd - microscopeTarget.tEnd) < 1e-3,
-            )
-          : -1;
+        const microscopeIdx = microscopeItems.findIndex((it) =>
+          microscopeTarget.selectionId
+            ? it.selectionId === microscopeTarget.selectionId
+            : Math.abs(it.tStart - microscopeTarget.tStart) < 1e-3 &&
+              Math.abs(it.tEnd - microscopeTarget.tEnd) < 1e-3,
+        );
         const microDbUnit = calibration.enabled
           ? 'dB re 1 µPa²/Hz'
           : summary?.sampleRepr?.startsWith('raw_adc')
             ? 'dB re cnt²/Hz'
             : 'dBFS/Hz';
         return (
-          <DetectionMicroscopeModal
-            target={microscopeTarget}
-            items={microscopeItems}
-            activeIndex={microscopeIdx}
-            onSelectIndex={(nextIdx) => {
-              const next = microscopeItems[nextIdx];
-              if (!next) return;
-              setMicroscopeTarget(next);
-              if (next.selectionId) setSelectedRowId(next.selectionId);
-            }}
-            channel={activeChannel}
-            colormap={params.colormap}
-            dbUnitLabel={microDbUnit}
-            onClose={() => setMicroscopeTarget(null)}
-            onPlayRange={(s, e) => handlePlayRange(s, e, false)}
-            onVerifySelection={(id, status) =>
-              pushSelectionHistory(selections.map((row) => (row.id === id ? { ...row, status } : row)))
-            }
-            onRelabelSelection={(id, sp) => handleUpdateSelection(id, { species: sp })}
-          />
+          <React.Suspense fallback={null}>
+            <DetectionMicroscopeModal
+              target={microscopeTarget}
+              items={microscopeItems}
+              activeIndex={microscopeIdx}
+              onSelectIndex={(nextIdx) => {
+                const next = microscopeItems[nextIdx];
+                if (!next) return;
+                setMicroscopeTarget(next);
+                if (next.selectionId) setSelectedRowId(next.selectionId);
+              }}
+              channel={activeChannel}
+              colormap={params.colormap}
+              dbUnitLabel={microDbUnit}
+              onClose={() => setMicroscopeTarget(null)}
+              onPlayRange={(s, e) => handlePlayRange(s, e, false)}
+              onVerifySelection={(id, status) =>
+                pushSelectionHistory(selections.map((row) => (row.id === id ? { ...row, status } : row)))
+              }
+              onRelabelSelection={(id, sp) => handleUpdateSelection(id, { species: sp })}
+            />
+          </React.Suspense>
         );
       })()}
 

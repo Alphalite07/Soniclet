@@ -1402,12 +1402,12 @@ export const ProofHubView: React.FC<ProofHubViewProps> = ({
                       Visual Truth Pixel-to-Physics Registration (V1–V14), 4-Way Surface Parity &amp; 5-Format Round-Trip
                     </div>
                     <div className="text-[10.5px] text-[var(--text-muted)]">
-                      221/221 Rust workspace tests · 20/20 live metrology &amp; AI self-test (73.8 ms native) · 44/44 complete 1-on-1 published-paper &amp; cross-tool proofs (All AI + All Features) · 28/28 strict Playwright WebGL2 visual registration captures (0 console/page errors) · Desktop ↔ WASM ↔ CLI ↔ Flowchart DAG parity &amp; 5-format archival export/re-import round-trip.
+                      198/198 Rust workspace tests · 20/20 live metrology &amp; AI self-test (73.8 ms native) · 44/44 complete 1-on-1 published-paper &amp; cross-tool proofs (All AI + All Features) · 28/28 strict Playwright WebGL2 visual registration captures (0 console/page errors) · Desktop ↔ WASM ↔ CLI ↔ Flowchart DAG parity &amp; 5-format archival export/re-import round-trip.
                     </div>
                   </div>
                 </div>
                 <span className="px-2 py-0.5 rounded-xs text-[10px] font-mono-num font-semibold bg-[var(--ok)]/15 text-[var(--ok)]">
-                  28/28 VISUAL · 221/221 TESTS
+                  28/28 VISUAL · 198/198 TESTS
                 </span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-[11px]">
@@ -1435,7 +1435,7 @@ export const ProofHubView: React.FC<ProofHubViewProps> = ({
                     <span className="font-mono-num text-[9.5px] text-[var(--ok)] font-semibold">4/4 MATCH</span>
                   </div>
                   <div className="text-[10px] text-[var(--text-muted)]">
-                    Byte-identical Desktop &amp; WASM engine.rs (SHA-256) · soniclet-cli detect ↔ Core Engine exact match · Engine ↔ Flowchart DAG exact parity
+                    Shared soniclet-engine crate (Desktop + WASM single source of truth) · soniclet-cli detect ↔ Core Engine exact match · Engine ↔ Flowchart DAG exact parity
                   </div>
                 </div>
                 <div className="p-2.5 rounded-xs bg-[var(--bg-elevated)] border border-[var(--border)] space-y-0.5">

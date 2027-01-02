@@ -405,7 +405,7 @@ def build_dossier_html(md_text: str) -> str:
       <span class="pill">25/25 External GT &amp; Visual Truth</span>
       <span class="pill">20/20 Live Self-Test</span>
       <span class="pill">ISO 18405 / MANTA HMS</span>
-      <span class="pill">221/221 Passing Tests</span>
+      <span class="pill">198/198 Passing Tests</span>
     </div>
     <div class="kpi-strip">
       <div class="kpi"><div class="val">7.105e-15 dB</div><div class="lbl">Welch PSD vs SciPy/Triton</div></div>
@@ -454,8 +454,8 @@ def build_chronicle_html(md_text: str) -> str:
     <h1>Soniclet v1.0.0 (2027)<br/>Engineering Chronicle</h1>
     <div class="sub">Genesis, Tauri v2 + React 19 + WebGL2 + React Flow Architecture, Arabian Sea &amp; Regional Marine Suite, 6 Visual Benchmarks, Honest Limitations &amp; 18-Question Viva Q&amp;A</div>
     <div>
-      <span class="pill">11-Crate Rust Core</span>
-      <span class="pill">221/221 Passing Tests</span>
+      <span class="pill">12-Crate Rust Core</span>
+      <span class="pill">198/198 Passing Tests</span>
       <span class="pill">44/44 Published-Paper Proof</span>
       <span class="pill">20/20 Self-Test • 25/25 External GT</span>
       <span class="pill">79 Verified References</span>
@@ -511,7 +511,7 @@ def build_literature_html(md_text: str) -> str:
       <span class="pill">11/11 AI &amp; ML Modules</span>
       <span class="pill">All 25+ Detector Modes</span>
       <span class="pill">5/5 Analytical Localizers</span>
-      <span class="pill">221/221 Passing Tests</span>
+      <span class="pill">198/198 Passing Tests</span>
     </div>
     <div class="kpi-strip">
       <div class="kpi"><div class="val">6.66e-16</div><div class="lbl">Jacobi PCA vs sklearn</div></div>

@@ -35,7 +35,7 @@ soniclet-cli verify --json -
 | **Detectors & PAMGuard Parity** | **10 / 10** | Frasier 2017, Au 1993, Au & Banks 1998, Versluis 2000, Lillis 2017, Gillespie 2013/2026, Webber 2022, Helble 2012, Zimmer 2005, Baumann-Pickering 2013, Kyhn 2013, Gordon 1991, Growcott 2011, Wilden 1998, Fitch 2002, Sun 2002, Sirovic 2004, Mellinger 2000, Wenz 1962 | `SciPy`, `NumPy`, Calibrated Ground Truth | **PASS** |
 | **Localization & Sonar Physics** | **6 / 6** | Knapp & Carter 1976, Spiesberger & Fristrup 1990, Wahlberg 2001, Rauch-Tung-Striebel 1965, Thode 2004, Nosal & Frazer 2006, Francois & Garrison 1982a/b, Mackenzie 1981 | `SciPy optimize`, Fisher CRLB, Exact Equations | **PASS** |
 | **Archival I/O & Cross-Surface** | **6 / 6** | Solsona-Berga 2020 (TPWS1.mat), Roch 2016 (Tethys XML), Gillespie 2008/2026 (.pgdf v6), Wiggins & Hildebrand 2007, Cortopassi 2006 (Raven TSV) | `scipy.io.loadmat`, `ElementTree`, `struct.unpack`, `scipy.io.wavfile` | **PASS** |
-| **Total** | **44 / 44** | **100% Live CrossRef-Verified DOIs & ISO/IEC Standards** | **0 Warnings · 0 Regressions · 221/221 Tests** | **ALL PASS** |
+| **Total** | **44 / 44** | **100% Live CrossRef-Verified DOIs & ISO/IEC Standards** | **0 Warnings · 0 Regressions · 198/198 Tests** | **ALL PASS** |
 
 ## 2. AI & Machine Learning Studio — Peer-Reviewed 1-on-1 Proof (11/11 PASS)
 

@@ -1,0 +1,24 @@
+[package]
+name = "soniclet-engine"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+soniclet-core.workspace = true
+soniclet-io.workspace = true
+soniclet-dsp.workspace = true
+soniclet-cache.workspace = true
+soniclet-detect.workspace = true
+soniclet-store.workspace = true
+soniclet-audio.workspace = true
+soniclet-ai.workspace = true
+
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+web-time.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon.workspace = true

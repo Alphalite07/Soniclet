@@ -487,7 +487,7 @@ pub struct SoundscapeJobState {
     pub single_chunk_reef: Option<ReefSnapEcology>,
 }
 
-/// Immutable, `Send + Sync` audio & DSP configuration snapshot cloned in < 5 µs so heavy DSP
+/// Immutable, `Send + Sync` audio & DSP configuration snapshot cloned in < 5 Âµs so heavy DSP
 /// (LTSA, Soundscape, Chunked Detectors, Viewport Telemetry, Zoomed Waveform, Tiles) runs
 /// completely lock-free without ever blocking the Tauri UI thread or Engine Mutex.
 #[derive(Clone)]
@@ -2338,7 +2338,10 @@ impl ReadOnlyAudioSnapshot {
             total_detections_found: job.ltsa_times.len(),
             eta_sec,
             stage: if job.done {
-                format!("Computing L05–L95, HMS & Diel ({} chunks)", job.chunks_run)
+                format!(
+                    "Computing L05â€“L95, HMS & Diel ({} chunks)",
+                    job.chunks_run
+                )
             } else {
                 format!(
                     "Chunk {}/{} ({:.1}/{:.1} s)",
@@ -4481,12 +4484,12 @@ impl ReadOnlyAudioSnapshot {
                 "click_classifier" | "pamguard_click" | "nbhf" | "beaked" => {
                     if m == "nbhf" && nyq < 110_000.0 {
                         format!(
-                            "NBHF Porpoise/Kogia requires Nyquist >= 110 kHz (file Nyquist is {:.1} kHz) — 0 matches",
+                            "NBHF Porpoise/Kogia requires Nyquist >= 110 kHz (file Nyquist is {:.1} kHz) â€” 0 matches",
                             nyq / 1000.0
                         )
                     } else if m == "beaked" && nyq < 25_000.0 {
                         format!(
-                            "Beaked Whale FM Sweep requires Nyquist >= 25 kHz (file Nyquist is {:.1} kHz) — 0 matches",
+                            "Beaked Whale FM Sweep requires Nyquist >= 25 kHz (file Nyquist is {:.1} kHz) â€” 0 matches",
                             nyq / 1000.0
                         )
                     } else if ultrasonic_blocked {
@@ -5265,7 +5268,7 @@ impl ReadOnlyAudioSnapshot {
                                 label: format!("ReefSnap_{:.0}/m", rate),
                                 detector: "ReefSnapEcology".into(),
                                 notes: format!(
-                                    "Bin #{}: {:.1} snaps/min, κ={:.2}, SPL {:.1} dB",
+                                    "Bin #{}: {:.1} snaps/min, Îº={:.2}, SPL {:.1} dB",
                                     i + 1,
                                     rate,
                                     sanitize_f64(eco.excess_kurtosis_2_20khz),
@@ -5275,7 +5278,7 @@ impl ReadOnlyAudioSnapshot {
                         }
                     }
                     let sum = format!(
-                        "Reef Snap Ecology: {:.1} snaps/min, 2-20 kHz SPL {:.1} dB, κ={:.2}, crepuscular {:.2}",
+                        "Reef Snap Ecology: {:.1} snaps/min, 2-20 kHz SPL {:.1} dB, Îº={:.2}, crepuscular {:.2}",
                         sanitize_f64(eco.mean_snaps_per_min),
                         sanitize_f64(eco.reef_spl_2_20khz_db),
                         sanitize_f64(eco.excess_kurtosis_2_20khz),
@@ -5723,7 +5726,7 @@ impl SonicletEngine {
         }
     }
 
-    /// Capture an immutable snapshot of the active audio source & DSP config in < 5 µs.
+    /// Capture an immutable snapshot of the active audio source & DSP config in < 5 Âµs.
     #[allow(dead_code)]
     pub fn snapshot(&self) -> Result<ReadOnlyAudioSnapshot, String> {
         let pager = self.require_pager()?;
@@ -6492,7 +6495,7 @@ impl SonicletEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn build_zero_detection_diagnostic(
+    pub fn build_zero_detection_diagnostic(
         method: &str,
         low_hz: f64,
         high_hz: f64,
