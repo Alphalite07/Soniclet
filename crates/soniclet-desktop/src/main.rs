@@ -1351,7 +1351,7 @@ fn load_workspace_file(path: String) -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| format!("Failed to read workspace '{path}': {e}"))
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, serde::Deserialize)]
 struct BatchFileResult {
     file: String,
     duration_sec: f64,
@@ -1422,46 +1422,209 @@ fn run_batch_paths(files: Vec<PathBuf>, method: String) -> Result<String, String
                     });
                     continue;
                 }
-                match temp.run_detector_chunked(
-                    method.clone(),
-                    0,
-                    0.0,
-                    dur.min(120.0),
-                    50.0_f64.min(nyq * 0.2),
-                    (nyq * 0.9).max(500.0),
-                    6.0,
-                    false,
-                    false,
-                    true,
-                    None,
-                ) {
-                    Ok(json) => {
-                        let parsed: Result<engine::DetectorRunResponse, _> =
-                            serde_json::from_str(&json);
-                        match parsed {
-                            Ok(r) => results.push(BatchFileResult {
+                let op = method.trim().to_ascii_lowercase();
+                match op.as_str() {
+                    "ltsa" | "batchltsa" => match temp.compute_full_ltsa_streaming(0, 1024, None) {
+                        Ok(bytes) => {
+                            let (cols, rows) = if bytes.len() >= 8 {
+                                (
+                                    u32::from_le_bytes(bytes[0..4].try_into().unwrap_or([0; 4]))
+                                        as usize,
+                                    u32::from_le_bytes(bytes[4..8].try_into().unwrap_or([0; 4]))
+                                        as usize,
+                                )
+                            } else {
+                                (0, 0)
+                            };
+                            results.push(BatchFileResult {
                                 file: fname,
                                 duration_sec: dur,
-                                detections_count: r.detections.len(),
-                                summary: r.summary,
+                                detections_count: cols,
+                                summary: format!("LTSA {cols}×{rows} ({dur:.1} s)"),
                                 error: None,
-                            }),
+                            });
+                        }
+                        Err(e) => results.push(BatchFileResult {
+                            file: fname,
+                            duration_sec: dur,
+                            detections_count: 0,
+                            summary: String::new(),
+                            error: Some(e),
+                        }),
+                    },
+                    "trihyb" | "hms" | "soundscape" => {
+                        match temp.compute_soundscape_and_diel_with_progress(
+                            0,
+                            "[]".into(),
+                            Some("median".into()),
+                            |_| {},
+                        ) {
+                            Ok(json) => {
+                                let parsed: Result<engine::SoundscapeDielResponse, _> =
+                                    serde_json::from_str(&json);
+                                match parsed {
+                                    Ok(sc) => results.push(BatchFileResult {
+                                        file: fname,
+                                        duration_sec: dur,
+                                        detections_count: sc.hms_bins.len(),
+                                        summary: format!(
+                                            "TriHyb HMS {} bands · ACI {:.1}",
+                                            sc.hms_bins.len(),
+                                            sc.ecoacoustic.aci
+                                        ),
+                                        error: None,
+                                    }),
+                                    Err(e) => results.push(BatchFileResult {
+                                        file: fname,
+                                        duration_sec: dur,
+                                        detections_count: 0,
+                                        summary: String::new(),
+                                        error: Some(e.to_string()),
+                                    }),
+                                }
+                            }
                             Err(e) => results.push(BatchFileResult {
                                 file: fname,
                                 duration_sec: dur,
                                 detections_count: 0,
                                 summary: String::new(),
-                                error: Some(e.to_string()),
+                                error: Some(e),
                             }),
                         }
                     }
-                    Err(e) => results.push(BatchFileResult {
-                        file: fname,
-                        duration_sec: dur,
-                        detections_count: 0,
-                        summary: String::new(),
-                        error: Some(e),
-                    }),
+                    "flowchart" => {
+                        let preset_json = temp
+                            .list_flowchart_presets()
+                            .ok()
+                            .and_then(|arr| {
+                                serde_json::from_str::<Vec<serde_json::Value>>(&arr).ok()
+                            })
+                            .and_then(|mut v| {
+                                if v.is_empty() {
+                                    None
+                                } else {
+                                    Some(v.remove(0).to_string())
+                                }
+                            });
+                        match preset_json {
+                            Some(gjson) => match temp.run_flowchart(gjson, 0, 0.0, dur) {
+                                Ok(json) => {
+                                    let parsed: Result<engine::FlowchartRunResponse, _> =
+                                        serde_json::from_str(&json);
+                                    match parsed {
+                                        Ok(r) => results.push(BatchFileResult {
+                                            file: fname,
+                                            duration_sec: dur,
+                                            detections_count: r.detections.len(),
+                                            summary: format!(
+                                                "Flowchart {} stages · {} detections ({:.1} ms)",
+                                                r.node_reports.len(),
+                                                r.detections.len(),
+                                                r.compute_ms
+                                            ),
+                                            error: None,
+                                        }),
+                                        Err(e) => results.push(BatchFileResult {
+                                            file: fname,
+                                            duration_sec: dur,
+                                            detections_count: 0,
+                                            summary: String::new(),
+                                            error: Some(e.to_string()),
+                                        }),
+                                    }
+                                }
+                                Err(e) => results.push(BatchFileResult {
+                                    file: fname,
+                                    duration_sec: dur,
+                                    detections_count: 0,
+                                    summary: String::new(),
+                                    error: Some(e),
+                                }),
+                            },
+                            None => results.push(BatchFileResult {
+                                file: fname,
+                                duration_sec: dur,
+                                detections_count: 0,
+                                summary: String::new(),
+                                error: Some("No flowchart presets available".into()),
+                            }),
+                        }
+                    }
+                    "decimate" => match temp.decimate_audio_wav_bytes(0, 4) {
+                        Ok(bytes) => results.push(BatchFileResult {
+                            file: fname,
+                            duration_sec: dur,
+                            detections_count: 1,
+                            summary: format!(
+                                "Decimated 4× WAV ready ({:.1} KB @ {:.1} kHz)",
+                                bytes.len() as f64 / 1024.0,
+                                (nyq * 2.0) / 4000.0
+                            ),
+                            error: None,
+                        }),
+                        Err(e) => results.push(BatchFileResult {
+                            file: fname,
+                            duration_sec: dur,
+                            detections_count: 0,
+                            summary: String::new(),
+                            error: Some(e),
+                        }),
+                    },
+                    _ => {
+                        let det_method = if op == "clips" {
+                            "bled".to_string()
+                        } else {
+                            method.clone()
+                        };
+                        match temp.run_detector_chunked(
+                            det_method,
+                            0,
+                            0.0,
+                            dur,
+                            50.0_f64.min(nyq * 0.2),
+                            (nyq * 0.9).max(500.0),
+                            6.0,
+                            false,
+                            false,
+                            true,
+                            None,
+                        ) {
+                            Ok(json) => {
+                                let parsed: Result<engine::DetectorRunResponse, _> =
+                                    serde_json::from_str(&json);
+                                match parsed {
+                                    Ok(r) => results.push(BatchFileResult {
+                                        file: fname,
+                                        duration_sec: dur,
+                                        detections_count: r.detections.len(),
+                                        summary: if op == "clips" {
+                                            format!(
+                                                "{} clip candidate(s) detected across {dur:.1} s",
+                                                r.detections.len()
+                                            )
+                                        } else {
+                                            r.summary
+                                        },
+                                        error: None,
+                                    }),
+                                    Err(e) => results.push(BatchFileResult {
+                                        file: fname,
+                                        duration_sec: dur,
+                                        detections_count: 0,
+                                        summary: String::new(),
+                                        error: Some(e.to_string()),
+                                    }),
+                                }
+                            }
+                            Err(e) => results.push(BatchFileResult {
+                                file: fname,
+                                duration_sec: dur,
+                                detections_count: 0,
+                                summary: String::new(),
+                                error: Some(e),
+                            }),
+                        }
+                    }
                 }
             }
             Err(e) => results.push(BatchFileResult {
@@ -1716,4 +1879,48 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Soniclet desktop application");
+}
+
+#[cfg(test)]
+mod batch_dispatch_tests {
+    use super::*;
+
+    #[test]
+    fn batch_process_paths_dispatches_ltsa_trihyb_flowchart_and_bled() {
+        let sr = 16_000u32;
+        let n = (sr * 2) as usize;
+        let mut pcm = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f64 / sr as f64;
+            pcm.push((0.25 * (2.0 * std::f64::consts::PI * 1000.0 * t).sin() * 32767.0) as i16);
+        }
+        let dir = std::env::temp_dir().join(format!("soniclet_batch_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let wav_path = dir.join("batch_probe.wav");
+        soniclet_io::xwav::write_xwav_i16(&wav_path, sr, 1, &pcm, None).unwrap();
+
+        for (op, expected_token) in [
+            ("ltsa", "LTSA"),
+            ("trihyb", "TriHyb HMS"),
+            ("flowchart", "Flowchart"),
+            ("decimate", "Decimated"),
+            ("bled", "BLED"),
+        ] {
+            let out = run_batch_paths(vec![wav_path.clone()], op.to_string()).unwrap();
+            let parsed: Vec<BatchFileResult> = serde_json::from_str(&out).unwrap();
+            assert_eq!(parsed.len(), 1);
+            assert!(
+                parsed[0].error.is_none(),
+                "Batch op '{op}' failed: {:?}",
+                parsed[0].error
+            );
+            assert!(
+                parsed[0].summary.contains(expected_token)
+                    || op == "bled" && !parsed[0].summary.is_empty(),
+                "Batch op '{op}' summary '{}' did not match expected '{expected_token}'",
+                parsed[0].summary
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -242,6 +242,8 @@ pub struct DetectorRunResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SelectionMetricsResponse {
     pub metrics: SelectionMetrics,
+    #[serde(default)]
+    pub snr_db: f64,
     pub ecoacoustic: EcoacousticIndices,
     pub decidecades: Vec<DecidecadeBand>,
     pub compute_ms: f64,
@@ -6836,19 +6838,47 @@ impl SonicletEngine {
             detrend_mean: true,
             window_len: None,
         };
-        let metrics = compute_selection_metrics(&samples, sr, &spec_cfg, &self.calibration, repr)
-            .map_err(|e| format!("Selection metrics failed: {e}"))?;
+        let mut metrics =
+            compute_selection_metrics(&samples, sr, &spec_cfg, &self.calibration, repr)
+                .map_err(|e| format!("Selection metrics failed: {e}"))?;
         let spec = compute_spectrogram(&samples, sr, &spec_cfg, &self.calibration, repr)
             .map_err(|e| format!("Selection spectrogram failed: {e}"))?;
+        let nyq = sr * 0.5;
+        let lo_f = low_hz.min(high_hz).clamp(0.0, nyq);
+        let hi_f = high_hz.max(low_hz).clamp(lo_f, nyq);
         let ecoacoustic = compute_ecoacoustic_indices(
             &spec,
             (20.0, 500.0),
-            (low_hz.max(500.0), high_hz.min(sr * 0.5).max(1000.0)),
+            (lo_f.max(500.0), hi_f.min(nyq).max(1000.0)),
             -50.0,
             10,
         );
         let welch = compute_welch_psd(&samples, sr, &spec_cfg, &self.calibration, repr)
             .map_err(|e| format!("Welch PSD failed: {e}"))?;
+
+        // Strictly restrict peak frequency and SNR to the user's drawn [lo_f, hi_f] frequency band
+        // so out-of-band tones or broadband RMS are never misreported as in-band SNR.
+        let mut band_dbs: Vec<f64> = Vec::new();
+        let mut best_freq = (lo_f + hi_f) * 0.5;
+        let mut best_db = f64::NEG_INFINITY;
+        for (&f, &db) in welch.freqs_hz.iter().zip(welch.psd_db.iter()) {
+            if f >= lo_f && f <= hi_f && db.is_finite() {
+                band_dbs.push(db);
+                if db > best_db {
+                    best_db = db;
+                    best_freq = f;
+                }
+            }
+        }
+        let snr_db = if !band_dbs.is_empty() && best_db > -180.0 {
+            metrics.peak_freq_hz = sanitize_f64(best_freq);
+            band_dbs.sort_by(|a, b| a.total_cmp(b));
+            let med = band_dbs[band_dbs.len() / 2];
+            sanitize_f64((best_db - med).max(0.0))
+        } else {
+            metrics.peak_freq_hz = sanitize_f64((lo_f + hi_f) * 0.5);
+            0.0
+        };
         let decidecades = compute_decidecade_bands(&welch.freqs_hz, &welch.psd_db);
 
         let compute_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -6856,6 +6886,7 @@ impl SonicletEngine {
 
         to_safe_json(&SelectionMetricsResponse {
             metrics,
+            snr_db,
             ecoacoustic,
             decidecades,
             compute_ms,
@@ -10463,5 +10494,57 @@ mod tests {
         let cancel_json = eng.cancel_soundscape_job().unwrap();
         let cancel_ev: ProgressEventPayload = serde_json::from_str(&cancel_json).unwrap();
         assert!(cancel_ev.cancelled && cancel_ev.done);
+    }
+
+    #[test]
+    fn selection_metrics_respects_drawn_frequency_band_and_real_snr() {
+        let sr = 48_000.0_f64;
+        let n = (sr * 3.0) as usize;
+        let mut pcm = vec![0.0_f64; n];
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        for (i, slot) in pcm.iter_mut().enumerate() {
+            let t = i as f64 / sr;
+            // Realistic -66 dBFS background noise floor so off-band 6-18 kHz is flat noise
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((seed >> 33) as f64 / (u32::MAX as f64)) * 2.0 - 1.0;
+            *slot = 0.5 * (2.0 * std::f64::consts::PI * 1_000.0 * t).sin() + 0.0005 * u;
+        }
+        let wav = encode_pcm16_wav(sr as u32, &pcm);
+        let mut eng = SonicletEngine::new("test");
+        eng.open_audio_bytes("sine_1k.wav".into(), wav).unwrap();
+
+        // Box drawn in EMPTY 6-18 kHz band must NOT report 1000 Hz or 81.3 dB broadband RMS
+        let empty_json = eng
+            .compute_selection_metrics(0, 0.5, 2.5, 6_000.0, 18_000.0)
+            .unwrap();
+        let empty_res: SelectionMetricsResponse = serde_json::from_str(&empty_json).unwrap();
+        assert!(
+            (6_000.0..=18_000.0).contains(&empty_res.metrics.peak_freq_hz),
+            "Off-band selection peak_freq_hz must stay inside [6000, 18000], got {}",
+            empty_res.metrics.peak_freq_hz
+        );
+        assert!(
+            empty_res.snr_db < 10.0,
+            "Off-band empty noise selection SNR must be < 10 dB, got {:.2} dB",
+            empty_res.snr_db
+        );
+
+        // Box drawn OVER 500-2000 Hz band must accurately report ~1000 Hz and high in-band SNR
+        let sig_json = eng
+            .compute_selection_metrics(0, 0.5, 2.5, 500.0, 2_000.0)
+            .unwrap();
+        let sig_res: SelectionMetricsResponse = serde_json::from_str(&sig_json).unwrap();
+        assert!(
+            (sig_res.metrics.peak_freq_hz - 1_000.0).abs() <= 60.0,
+            "In-band selection peak_freq_hz must be ~1000 Hz, got {}",
+            sig_res.metrics.peak_freq_hz
+        );
+        assert!(
+            sig_res.snr_db > 25.0,
+            "In-band 1000 Hz sine selection SNR must be > 25 dB, got {:.2} dB",
+            sig_res.snr_db
+        );
     }
 }

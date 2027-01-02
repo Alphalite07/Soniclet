@@ -986,6 +986,7 @@ export const App: React.FC = () => {
         void sonicBackend
           .setCalibration(next)
           .then(() => {
+            if (summary?.id) autoRangeFileIdRef.current = summary.id;
             setCalVersion((v) => v + 1);
             logDiag(
               next.enabled
@@ -1001,7 +1002,7 @@ export const App: React.FC = () => {
         return next;
       });
     },
-    [logDiag],
+    [logDiag, summary?.id],
   );
 
   const handleLoadTfFile = useCallback(
@@ -1016,6 +1017,7 @@ export const App: React.FC = () => {
             tfText: text,
             standard: 'Triton .tf',
           }));
+          if (summary?.id) autoRangeFileIdRef.current = summary.id;
           setCalVersion((v) => v + 1);
           logDiag(
             `Loaded Triton .tf '${name}' (${info.pointCount} pts, ${info.minHz.toFixed(0)}–${info.maxHz.toFixed(0)} Hz)`,
@@ -1027,7 +1029,7 @@ export const App: React.FC = () => {
           logDiag(`Failed to parse .tf '${name}': ${err instanceof Error ? err.message : String(err)}`, 'error', 'Metrology');
         });
     },
-    [logDiag],
+    [logDiag, summary?.id],
   );
 
   const handleClearTfFile = useCallback(() => {
@@ -1035,13 +1037,14 @@ export const App: React.FC = () => {
       .clearCalibration()
       .then(() => {
         setCalibration(DEFAULT_CAL);
+        if (summary?.id) autoRangeFileIdRef.current = summary.id;
         setCalVersion((v) => v + 1);
         logDiag('Unloaded calibration curve; reverted to Uncalibrated (dBFS)', 'info', 'Metrology');
       })
       .catch((err) => {
         logDiag(`Clear calibration failed: ${err instanceof Error ? err.message : String(err)}`, 'error', 'Metrology');
       });
-  }, [logDiag]);
+  }, [logDiag, summary?.id]);
 
   const handleChangeHpssMode = useCallback(
     (mode: HpssMode) => {
@@ -1074,7 +1077,7 @@ export const App: React.FC = () => {
         return next;
       });
     },
-    [logDiag],
+    [logDiag, summary?.id],
   );
 
   const handleAutoDb = useCallback(() => {

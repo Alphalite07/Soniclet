@@ -78,8 +78,18 @@ const BATCH_DSP_DEFAULTS: DspParams = {
   loopPlayback: false,
 };
 
-function opToDetectorMethod(op: BatchOperation): string {
+function opToBackendMethod(op: BatchOperation): string {
   switch (op) {
+    case 'BatchLTSA':
+      return 'ltsa';
+    case 'TriHyb HMS':
+      return 'trihyb';
+    case 'Flowchart':
+      return 'flowchart';
+    case 'Decimate':
+      return 'decimate';
+    case 'Batch Clips':
+      return 'clips';
     case 'SPICE Clicks':
       return 'spice';
     case 'Whistle & Moan':
@@ -190,12 +200,16 @@ export const BatchQueueView: React.FC<{
         if (item.nativePath && sonicBackend.isTauri) {
           const results = await sonicBackend.batchProcessNativeFiles(
             [item.nativePath],
-            opToDetectorMethod(item.operation),
+            opToBackendMethod(item.operation),
           );
           const r0 = results[0];
           const sumHits = r0?.detections_count ?? 0;
           totalHits += sumHits;
-          succeeded++;
+          if (r0?.error) {
+            failed++;
+          } else {
+            succeeded++;
+          }
           setQueue((prev) =>
             prev.map((q) =>
               q.id === item.id
@@ -213,20 +227,25 @@ export const BatchQueueView: React.FC<{
         } else if (item.folderPath && sonicBackend.isTauri) {
           const results = await sonicBackend.batchProcessFolder(
             item.folderPath,
-            opToDetectorMethod(item.operation),
+            opToBackendMethod(item.operation),
           );
           const sumHits = results.reduce((s, r) => s + r.detections_count, 0);
+          const errCount = results.filter((r) => Boolean(r.error)).length;
           totalHits += sumHits;
-          succeeded++;
+          if (errCount > 0 && errCount === results.length) {
+            failed++;
+          } else {
+            succeeded++;
+          }
           setQueue((prev) =>
             prev.map((q) =>
               q.id === item.id
                 ? {
                     ...q,
-                    status: 'done',
+                    status: errCount > 0 && errCount === results.length ? 'error' : 'done',
                     progress: 100,
                     hits: sumHits,
-                    summary: `${results.length} files processed (${sumHits} hits)`,
+                    summary: `${results.length} files processed (${sumHits} hits${errCount > 0 ? `, ${errCount} errors` : ''})`,
                   }
                 : q,
             ),
@@ -282,12 +301,13 @@ export const BatchQueueView: React.FC<{
             msg = `Exported ${clipHits.length} WAV clip(s) from ${res.hits.length} detections`;
           } else {
             const res = await sonicBackend.runDetectorsAsync(
-              opToDetectorMethod(item.operation),
+              opToBackendMethod(item.operation),
               0,
               0,
-              span,
+              loaded.durationSec,
               BATCH_DSP_DEFAULTS,
               6.0,
+              { fullFile: true },
             );
             hitCount = res.hits.length;
             msg = res.summary;

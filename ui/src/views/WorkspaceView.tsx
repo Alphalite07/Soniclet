@@ -1072,9 +1072,24 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   const triggerDetectorRun = () => {
     const safeStart = Math.max(0, Math.min(totalDur, rangeStartSec));
     const safeEnd = Math.max(safeStart + 0.1, Math.min(totalDur, rangeEndSec));
-    onRunDetector(detectorMethod, detectorSnrDb, {
-      lowHz: detLowHz,
-      highHz: detHighHz,
+    let safeLo = Number.isFinite(detLowHz) ? Math.max(0, Math.min(nyqHz, detLowHz)) : 0;
+    let safeHi = Number.isFinite(detHighHz) ? Math.max(0, Math.min(nyqHz, detHighHz)) : nyqHz;
+    if (safeLo > safeHi) {
+      [safeLo, safeHi] = [safeHi, safeLo];
+      setDetLowHz(safeLo);
+      setDetHighHz(safeHi);
+    }
+    if (safeHi <= safeLo + 1) {
+      safeHi = Math.min(nyqHz, safeLo + Math.max(50, nyqHz * 0.1));
+      setDetHighHz(safeHi);
+    }
+    const safeSnr = Number.isFinite(detectorSnrDb) ? Math.max(0.5, Math.min(60, detectorSnrDb)) : 6.0;
+    if (safeSnr !== detectorSnrDb) {
+      setDetectorSnrDb(safeSnr);
+    }
+    onRunDetector(detectorMethod, safeSnr, {
+      lowHz: safeLo,
+      highHz: safeHi,
       fullFile: detScope === 'full',
       scope: detScope,
       rangeStartSec: detScope === 'range' ? safeStart : undefined,

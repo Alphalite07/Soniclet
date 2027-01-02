@@ -187,7 +187,7 @@ enum Commands {
         pdf: Option<PathBuf>,
     },
 
-    /// Run the 14-check live Gold-Standard scientific self-test and optionally export PDF/JSON/BibTeX.
+    /// Run the 20-check live Gold-Standard scientific self-test and optionally export PDF/JSON/BibTeX.
     Verify {
         /// Export a pure-Rust PDF 1.4 Gold-Standard Verification Certificate.
         #[arg(long)]

@@ -302,6 +302,7 @@ interface RustSelectionMetricsResponse {
     center_freq_hz?: number;
     bw_90_hz?: number;
   };
+  snr_db?: number;
   compute_ms: number;
 }
 
@@ -1160,9 +1161,11 @@ export class SonicBackend {
       const peakFreqHz = Number.isFinite(parsed.metrics.peak_freq_hz)
         ? Math.round(parsed.metrics.peak_freq_hz)
         : Math.round((lowHz + highHz) * 0.5);
-      const snrDb = Number.isFinite(parsed.metrics.snr_db ?? parsed.metrics.spl_rms_db)
-        ? Number((parsed.metrics.snr_db ?? parsed.metrics.spl_rms_db ?? 0).toFixed(1))
-        : 0;
+      const rawSnr = parsed.snr_db ?? parsed.metrics.snr_db;
+      const snrDb =
+        typeof rawSnr === 'number' && Number.isFinite(rawSnr)
+          ? Number(Math.max(0, rawSnr).toFixed(1))
+          : 0;
       return { peakFreqHz, snrDb };
     } catch (err) {
       throw this.reportError('SelectionMetrics', err);

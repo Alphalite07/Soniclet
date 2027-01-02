@@ -3,7 +3,7 @@
 - **Software:** Soniclet `v1.0.0` (2027)
 - **Author:** Anbu Saravanan · ORCID [`0009-0009-1770-7700`](https://orcid.org/0009-0009-1770-7700)
 - **Archival DOI:** [`10.5281/zenodo.25562296`](https://doi.org/10.5281/zenodo.25562296)
-- **Verification Harness:** `scripts/verify_visual_truth.py --strict`, `scripts/verify_glassbox_m5.py`, `cargo test --workspace` (**218/218** passing)
+- **Verification Harness:** `scripts/verify_visual_truth.py --strict`, `scripts/verify_glassbox_m5.py`, `cargo test --workspace` (**221/221** passing)
 - **Data Policy:** All pixel-registration benchmarks, screenshots, and parity tests in this report use strictly deterministic pure-Rust synthetic proof scenes and public bundled demo recordings.
 
 ---
@@ -69,7 +69,7 @@ An automated headless Chromium visual audit (`scripts/verify_visual_truth.py`) c
 
 | Verification Gate | Result |
 |---|---|
-| `cargo test --workspace` (all 11 crates + CLI parity/roundtrip + Desktop/WASM engine) | **218/218 PASSED** (`0` failed) |
+| `cargo test --workspace` (all 11 crates + CLI parity/roundtrip + Desktop/WASM engine) | **221/221 PASSED** (`0` failed) |
 | `cargo clippy --workspace --all-targets -- -D warnings` | **0 warnings** |
 | `cargo clippy -p soniclet-wasm --target wasm32-unknown-unknown -- -D warnings` | **0 warnings** |
 | Desktop ↔ WASM `engine.rs` SHA-256 identity check | **Byte-identical** |

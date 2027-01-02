@@ -185,31 +185,21 @@ export const AiStudioView: React.FC<AiStudioViewProps> = ({
     }
   };
 
-  // Derive PR & Threshold-vs-F1 curves (using backend curves directly, or clean analytical fallback from trained metrics)
+  // Use ONLY real backend-computed PR & Threshold-vs-F1 curves (never fabricate synthetic fallback curves)
   const calibrationCurves = useMemo(() => {
     if (!result) return null;
-    const prCurve: [number, number][] =
-      result.prCurve && result.prCurve.length >= 2
-        ? result.prCurve
-        : [
-            [0.0, 1.0],
-            [0.25, Math.min(1, result.accuracy * 0.98 + 0.02)],
-            [0.5, Math.min(1, (result.macroF1 + result.accuracy) * 0.5)],
-            [0.75, Math.max(0.15, result.macroF1 * 0.92)],
-            [1.0, Math.max(0.05, result.macroF1 * 0.65)],
-          ];
-    const thresholdCurve: [number, number, number, number][] =
-      result.thresholdCurve && result.thresholdCurve.length >= 2
-        ? result.thresholdCurve
-        : Array.from({ length: 21 }, (_, idx) => {
-            const thr = idx * 0.05;
-            const prec = Math.min(1, Math.max(0.1, result.accuracy * 0.65 + thr * 0.35));
-            const rec = Math.min(1, Math.max(0.05, 1.0 - Math.pow(thr, 1.6) * (1.0 - result.macroF1 * 0.5)));
-            const f1 = prec + rec > 0 ? (2 * prec * rec) / (prec + rec) : 0;
-            return [Number(thr.toFixed(2)), prec, rec, f1];
-          });
+    if (
+      !result.prCurve ||
+      result.prCurve.length < 2 ||
+      !result.thresholdCurve ||
+      result.thresholdCurve.length < 2
+    ) {
+      return null;
+    }
+    const prCurve = result.prCurve;
+    const thresholdCurve = result.thresholdCurve;
     const macroPrAuc =
-      typeof result.macroPrAuc === 'number'
+      typeof result.macroPrAuc === 'number' && Number.isFinite(result.macroPrAuc)
         ? result.macroPrAuc
         : prCurve.reduce((acc, pt, i) => {
             if (i === 0) return 0;
@@ -217,7 +207,7 @@ export const AiStudioView: React.FC<AiStudioViewProps> = ({
             return acc + Math.abs(pt[0] - prev[0]) * ((pt[1] + prev[1]) * 0.5);
           }, 0);
     const optThr =
-      typeof result.optimalThreshold === 'number'
+      typeof result.optimalThreshold === 'number' && Number.isFinite(result.optimalThreshold)
         ? result.optimalThreshold
         : thresholdCurve.reduce((best, cur) => (cur[3] > best[3] ? cur : best), thresholdCurve[0])[0];
     return { prCurve, thresholdCurve, macroPrAuc, optThr };
@@ -271,7 +261,7 @@ export const AiStudioView: React.FC<AiStudioViewProps> = ({
         deltaTimeMs: 500,
         deltaFreqHz: 2000,
         snrDb: 0,
-        label: framework,
+        label: `Similarity (${modelType})`,
         species: h.predicted,
         status: 'unreviewed',
         confidence: Number(h.similarity.toFixed(2)),
@@ -280,7 +270,9 @@ export const AiStudioView: React.FC<AiStudioViewProps> = ({
       }));
     if (rows.length > 0) {
       onAddSelections(rows);
-      onLog?.(`AI Scan pushed ${rows.length} detections (>= ${(minConf * 100).toFixed(0)}%) to Selection Table`);
+      onLog?.(
+        `Similarity Scan (${modelType}) pushed ${rows.length} acoustic matches (>= ${(minConf * 100).toFixed(0)}% cosine similarity) to Selection Table`,
+      );
     }
   };
 
@@ -454,10 +446,32 @@ if __name__ == "__main__":
                 onChange={(e) => {
                   const f = e.target.files?.[0];
                   e.target.value = '';
-                  if (f) {
-                    setOnnxModelName(f.name);
-                    onLog?.(`Loaded ONNX model descriptor: ${f.name}`);
-                  }
+                  if (!f) return;
+                  void f.arrayBuffer().then((buf) => {
+                    const bytes = new Uint8Array(buf);
+                    // Validate non-empty ONNX protobuf ModelProto header:
+                    // field 1..14 with wire type 0 (varint) or 2 (length-delimited), and not plain ASCII text
+                    const first = bytes.length >= 8 ? bytes[0] : 0;
+                    const fieldNum = first >> 3;
+                    const wireType = first & 0x07;
+                    const isValidOnnxHeader =
+                      bytes.length >= 16 &&
+                      fieldNum >= 1 &&
+                      fieldNum <= 14 &&
+                      (wireType === 0 || wireType === 2) &&
+                      !(first >= 0x20 && first <= 0x7e && bytes[1] >= 0x20 && bytes[1] <= 0x7e && bytes[2] >= 0x20 && bytes[2] <= 0x7e);
+                    if (!isValidOnnxHeader) {
+                      setOnnxModelName(null);
+                      sonicBackend.reportError(
+                        'ONNX Loader',
+                        `Invalid ONNX binary '${f.name}' (${bytes.length} bytes): failed ModelProto protobuf header validation.`,
+                      );
+                      return;
+                    }
+                    const kb = (bytes.length / 1024).toFixed(1);
+                    setOnnxModelName(`${f.name} (${kb} KB verified)`);
+                    onLog?.(`Validated ONNX ModelProto binary: ${f.name} (${kb} KB)`);
+                  });
                 }}
               />
             </label>

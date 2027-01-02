@@ -2,7 +2,7 @@
 
 **Author:** Anbu Saravanan (ORCID: [`0009-0009-1770-7700`](https://orcid.org/0009-0009-1770-7700))  
 **DOI:** [`10.5281/zenodo.25562296`](https://doi.org/10.5281/zenodo.25562296)  
-**Workspace Verification:** `218/218` passing Rust workspace tests (`11` crates), `6/6` cross-layer repo gates (`scripts/verify_repo_gates.py`), `0` Desktop & `wasm32` Clippy warnings, `0` Rustdoc warnings, `7/7` Glass-Box Playwright E2E, `28/28` strict Visual Truth captures.
+**Workspace Verification:** `221/221` passing Rust workspace tests (`11` crates), `6/6` cross-layer repo gates (`scripts/verify_repo_gates.py`), `0` Desktop & `wasm32` Clippy warnings, `0` Rustdoc warnings, `7/7` Glass-Box Playwright E2E, `28/28` strict Visual Truth captures.
 
 ---
 
@@ -38,7 +38,7 @@
   3. **100% Desktop Tauri IPC Contract Parity:** `71/71` `#[tauri::command]` handlers registered in `tauri::generate_handler![...]` and `58` UI `invoke()` / `invokeTauri()` targets verified 1-to-1.
   4. Case-exact relative Markdown links and workflow file paths vs `git ls-files`.
   5. Zero local-path or private-recording filename leaks across all tracked text files (scrubbed all 6 historical SoundTrap filename references cleanly).
-  6. Exact identity invariants and synchronized `218/218` workspace test counts across documentation and PDF generators.
+  6. Exact identity invariants and synchronized `221/221` workspace test counts across documentation and PDF generators.
 
 ---
 
