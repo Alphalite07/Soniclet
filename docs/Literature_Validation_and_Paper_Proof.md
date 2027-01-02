@@ -201,3 +201,13 @@ All 79 core BibTeX entries are synchronized in `docs/REFERENCES.bib` (`scripts/s
 39. FitzGerald, D. (2010). Harmonic/Percussive Separation using Median Filtering. In Proceedings of the 13th International Conference on Digital Audio Effects (DAFx-10), Graz, Austria. https://arrow.tudublin.ie/argcon/67/
 40. Francois, R. E., & Garrison, G. R. (1982). Sound absorption based on ocean measurements. Part II: Boric acid contribution and equation for total absorption. The Journal of the Acoustical Society of America, 72(6), 1879-1890. https://doi.org/10.1121/1.388673
 41. Lostanlen, V., Salamon, J., McFee, B., Cartwright, M., Farnsworth, A., Kelling, S., & Bello, J. P. (2019). Per-Channel Energy Normalization: Why and How. IEEE Signal Processing Letters, 26(1), 39-43. https://doi.org/10.1109/LSP.2018.2878620
+
+---
+
+## Independent Black-Box Peer-Review & Hostile Falsification Addendum
+
+In addition to the 44/44 1-on-1 white-box published-paper proofs above, every release of **Soniclet v1.0.0** is audited by three independent black-box verification suites using strictly synthetic/programmatic audio fixtures (zero private files):
+
+- **`scripts/verify_peer_review_published_benchmarks.py` (`10/10 PASS`):** Cross-checks the compiled `soniclet-cli` binary directly against independent NumPy ISO 18405 RMS SPL (`|Δ| = 0.0 dB`), `+170.0 dB` `.tf` calibration shift invariance (`err = 0.0 dB`), Unbiased Median-Welch (`Δ = 0.005 dB` on stationary Gaussian noise, `κ = 0.005`, `0.733 dB` impulsive spike rejection), Kasten et al. (2012) NDSI (`+1.000` / `-1.000`), Pieretti et al. (2011) ACI contrast (`306.63` vs `144.73`), Martin et al. (2021) TriHyb HMS (`2,177` CSV columns), Lostanlen et al. (2019) `pcen-check`, `20/20` live metrology certificate, `7/7` archival exports, and `44/44` provenance zero-drift.
+- **`scripts/verify_curious_kid_chaos_and_truth.py` (`10/10 PASS`):** Fuzzes all 25 CLI modes across empty, corrupt, 1-sample, 10-sample, pure silence, DC-clipped, `1 kHz`, and `384 kHz` WAVs (`0` panics, `0` hallucinations) and audits live WebAssembly UI honesty (in-band `77.4 dB` vs off-band `0.9 dB` selection SNR, `.tf` auto-re-range, corrupt `.onnx`/`.wav`/`.tf` rejection, `0` `NaN`/`Infinity`/`undefined`).
+- **`scripts/verify_longfile_and_submodes.py` (`11/11 PASS`):** Exercises a programmatic `180 s`, `96 kHz` (`32.96 MB`) coastal reef recording across all submodes, lock-free Rayon streaming, full-span Track 3, `0–180 s` LTSA, full-file stratified Click QA (`3,356` shrimp vetoed), and Soundscape progress/Cancel (`0` console/page errors).

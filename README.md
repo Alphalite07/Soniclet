@@ -187,7 +187,7 @@ flowchart LR
 - `soniclet-store` — Bundled SQLite WAL, Raven TSV, Tethys XML (ITIS), ImageSet PNG, Audacity, CSV, JSON, Excel `.xlsx`, Zero-Font PDF 1.4, Reproducibility Pack `.zip`
 - `soniclet-audio` — Cross-platform `cpal` (Desktop) & Web Audio API (`wasm32`) playback with Speed Scaling, Heterodyne, `A/B` Bypass & live capture
 - `soniclet-ai` — Pure-Rust `tract-onnx`, BirdNET Geo-Filter, Agile MLP & 2D CNN trainers (**Zero-Leakage Hard-Negative Mining + `±25%` Time-Shift Jitter**, **Interactive `PR-AUC` & Threshold-vs-F1**), **2D Segmentation-Mask ONNX (`1.192e-07` vs `onnxruntime`)**, ONNX writer, PAMGuard DL & Visual Flowchart DAG (**26 node types**)
-- `soniclet-cli` — Multi-core headless CLI (`soniclet-cli`) + 14-check `soniclet-cli verify` self-test
+- `soniclet-cli` — Multi-core headless CLI (`soniclet-cli`) + 20-check `soniclet-cli verify` self-test
 - `soniclet-desktop` — Tauri v2 native desktop shell (`Soniclet`) with binary WebGL2 tile IPC & multi-monitor pop-outs
 - `soniclet-wasm` — `wasm-pack` WebAssembly engine powering the live GitHub Pages app
 
